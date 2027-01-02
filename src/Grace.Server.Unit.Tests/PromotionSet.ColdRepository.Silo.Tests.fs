@@ -242,7 +242,7 @@ type PromotionSetColdRepositoryTests() =
                                 }
 
                             let repositoryCreated =
-                                RepositoryEventType.Created("cold-repository", repositoryId, ownerId, organizationId, ObjectStorageProvider.Unknown)
+                                RepositoryEventType.Initialized("cold-repository", repositoryId, ownerId, organizationId, ObjectStorageProvider.Unknown)
 
                             if history <> ActivatedThenCreated then
                                 storage.Seed(
@@ -379,7 +379,7 @@ type PromotionSetColdRepositoryTests() =
 
                                     Assert.That(Result.isOk creation, Is.True, $"%A{creation}")
 
-                                    // The same activation received both calls, and Create saved the Repository once.
+                                    // The same activation received both calls, and Create recorded initialization and the start of access assignment.
                                     let activation = (snd (Seq.head calls)).Activation
 
                                     Assert.That(
@@ -391,12 +391,12 @@ type PromotionSetColdRepositoryTests() =
                                             ]
                                     )
 
-                                    Assert.That(saves, Is.EqualTo [ repositoryGrain ])
+                                    Assert.That(saves, Is.EqualTo [ repositoryGrain; repositoryGrain ])
 
                                     Assert.That(
                                         storage.Stored<List<RepositoryEvent>>(repositoryGrain).Value
                                         |> Seq.map (fun saved -> saved.Event),
-                                        Is.EqualTo [ repositoryCreated ]
+                                        Is.EqualTo [ repositoryCreated; RepositoryEventType.AccessStarted ]
                                     )
 
                                     // The name clear goes through the test client, while the catalog call goes through the silo.
@@ -542,7 +542,7 @@ type PromotionSetColdRepositoryTests() =
                                     Is.EqualTo((ownerId, organizationId, repositoryId))
                                 )
 
-                            // The read before Create, the write in Create, and the cold read all named one document in the
+                            // The read before Create, both creation writes, and the cold read all named one document in the
                             // Repository's own partition.
                             match retiredActivation with
                             | Some activation ->
@@ -553,7 +553,7 @@ type PromotionSetColdRepositoryTests() =
                                     documents,
                                     Is.EqualTo
                                         [
-                                            for operation in [ "read"; "write"; "read" ] -> operation, string repositoryId, documentId
+                                            for operation in [ "read"; "write"; "write"; "read" ] -> operation, string repositoryId, documentId
                                         ]
                                 )
                             | Option.None -> ()

@@ -96,12 +96,15 @@
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
+    <Compile Include="CompleteBranchPages.Tests.fs" />
     <Compile Include="RefusedField.Server.Tests.fs" />
+    <Compile Include="BranchEnumeration.Server.Tests.fs" />
     <Compile Include="ReminderList.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
+    <Compile Include="IncompleteQuery.Server.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />
@@ -159,6 +162,7 @@
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
     <Compile Include="WorkItem.CreateRace.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
+    <Compile Include="Attribution.Silo.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
     <Compile Include="WorkItem.Update.Silo.Tests.fs" />
@@ -177,6 +181,7 @@
     <Compile Include="ServerContract.Unit.Tests.fs" />
     <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="DeletedStateGeneration.Tests.fs" />
+    <Compile Include="RequestFailurePipeline.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -185,6 +190,7 @@
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="11.0.1" />
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
     <PackageReference Include="NUnit.Analyzers" Version="4.15.0">

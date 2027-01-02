@@ -3,6 +3,8 @@ namespace Grace.Server.Tests
 open Azure.Storage
 open Grace.Server.Security
 open Giraffe
+open Giraffe.EndpointRouting
+open Grace.Server.Unit.Tests
 open Azure.Storage.Blobs
 open Grace.Actors.Interfaces
 open Grace.Actors.PromotionSet
@@ -19,6 +21,7 @@ open Grace.Types.Visibility
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NUnit.Framework
@@ -129,7 +132,12 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse) =
+type RecomputeRepository
+    (
+        blobServer: InMemoryBlobServer,
+        ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse,
+        ?conflictModel: IConflictResolutionModelProvider
+    ) =
     let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
@@ -233,6 +241,10 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
 
     /// Observe actual Reference calls, including a read that would fail before returning a value.
     member val OnReferenceRead: ReferenceId -> unit = ignore with get, set
+
+    /// Observe metadata and Repository reads during report access.
+    member val OnArtifactRead: ArtifactId -> unit = ignore with get, set
+    member val OnRepositoryRead: RepositoryId -> unit = ignore with get, set
 
     /// The PromotionSet's saved events.
     member _.PromotionSetDocument = promotionSetDocument
@@ -461,7 +473,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                 |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                 |> box
             elif kind = typeof<IRepositoryActor> then
-                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ -> box (Task.FromResult repository))
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ ->
+                    this.OnRepositoryRead key
+                    box (Task.FromResult repository))
                 |> ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                 |> box
             elif kind = typeof<IReferenceActor> then
@@ -478,6 +492,8 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                 ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo args ->
                     match methodInfo.Name with
                     | "Get" ->
+                        this.OnArtifactRead key
+
                         box (
                             Task.FromResult(
                                 artifacts.TryGetValue key
@@ -555,7 +571,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                 let previousServices = Grace.Actors.Context.hostServiceProvider
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(model).BuildServiceProvider()
+                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(defaultArg conflictModel model).BuildServiceProvider()
 
                 try
                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -659,7 +675,6 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
 
             if expectedStatus = 400 then
                 let error = Utilities.deserialize<GraceError> body
-                Assert.That(error.Error, Is.EqualTo(ProposalRejected(stepId, "A.txt").Message))
                 Assert.That(error.CorrelationId, Is.EqualTo id)
                 return Error error, current
             else
@@ -908,6 +923,508 @@ type PromotionSetRecomputeBudgetTests() =
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
 
+    /// Route through Startup's actual RepositoryRead guard without starting a server or a pub-sub provider.
+    let artifactPipeline services =
+        let setting = Constants.EnvironmentVariables.GracePubSubSystem
+        let previous = Environment.GetEnvironmentVariable setting
+        let configuration = Grace.Server.ApplicationContext.Configuration()
+        let serverSettings = Grace.Server.ApplicationContext.pubSubSettings
+        let actorSettings = Grace.Actors.Context.pubSubSettings
+
+        try
+            Environment.SetEnvironmentVariable(setting, "none")
+            let startup = Grace.Server.Application.Startup(ConfigurationBuilder().Build())
+
+            ApplicationBuilder(services).UseRouting().UseEndpoints(fun builder -> builder.MapGiraffeEndpoints startup.Endpoints).Build()
+        finally
+            Environment.SetEnvironmentVariable(setting, previous)
+            Grace.Server.ApplicationContext.setConfiguration configuration
+            Grace.Server.ApplicationContext.loadContributorOwnedWorkEnabled ()
+            Grace.Server.ApplicationContext.setPubSubSettings serverSettings
+            Grace.Actors.Context.setPubSubSettings actorSettings
+
+    /// A caller without RepositoryRead must not learn whether a blocked step's report exists.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConflictReportDownloadChecksRepositoryReadBeforeReading() =
+        task {
+            let reads = ConcurrentQueue<string>()
+
+            let observe (context: HttpContext) =
+                if
+                    HttpMethods.IsGet context.Request.Method
+                    || HttpMethods.IsHead context.Request.Method
+                then
+                    reads.Enqueue context.Request.Method
+
+            use! blobs = InMemoryBlobServer.Start(observe)
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+
+            /// Make a real binary conflict so the report is written by the PromotionSet actor.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ "private.bin", text ], true), basedOn)
+
+            let original = promote Option.None "binary original"
+            repository.Main <- promote (Some original) "binary main"
+            let incoming = promote (Some original) "binary incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let previousLogger = Grace.Server.ApplicationContext.loggerFactory
+            Grace.Server.ApplicationContext.loggerFactory <- Abstractions.NullLoggerFactory.Instance
+
+            try
+                do!
+                    repository.Run(fun factory _ ->
+                        task {
+                            let! actor = repository.ActivatePromotionSet factory
+                            let! _ = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "blocked" "alice")
+                            let! reader = repository.ActivatePromotionSet factory
+                            let! dto = reader.Get "read"
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Blocked)
+
+                            let reportId =
+                                match (repository.PromotionSetDocument.Activate().State |> Seq.last).Event with
+                                | PromotionSetEventType.Blocked(_, Some id) -> id
+                                | _ -> failwith "Expected a saved conflict report."
+
+                            let scope = Grace.Types.Authorization.Scope.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)
+                            let grant = EntityNotFoundAnswers.assignment scope "RepositoryReader"
+                            use listener = new Diagnostics.DiagnosticListener "conflict-report"
+
+                            use services = ServiceCollection().AddLogging().AddRouting().AddSingleton(listener).AddGiraffe().BuildServiceProvider()
+
+                            let pipeline = artifactPipeline services
+
+                            /// Both callers use the same in-memory grants. Only the reader has a role.
+                            let send userId (configure: HttpContext -> unit) =
+                                task {
+                                    let context = EntityNotFoundAnswers.createContext [ grant ]
+                                    use provider = context.RequestServices :?> ServiceProvider
+                                    use body = context.Response.Body
+                                    let claim = Security.Claims.Claim(PrincipalMapper.GraceUserIdClaim, userId)
+                                    context.User <- Security.Claims.ClaimsPrincipal(Security.Claims.ClaimsIdentity([ claim ], "test"))
+                                    configure context
+
+                                    return!
+                                        EntityNotFoundAnswers.run
+                                            (fun _ ctx ->
+                                                task {
+                                                    do! pipeline.Invoke ctx
+                                                    return Some ctx
+                                                })
+                                            context
+                                }
+
+                            /// The Artifact guard resolves its scope from the query string.
+                            let download userId id =
+                                send userId (fun context ->
+                                    context.Request.Method <- "GET"
+                                    context.Request.Path <- PathString $"/artifact/{id}/download-uri"
+
+                                    context.Request.QueryString <-
+                                        QueryString $"?ownerId={dto.OwnerId}&organizationId={dto.OrganizationId}&repositoryId={dto.RepositoryId}")
+
+                            /// Supply the IDs normally resolved by ValidateIds and request the full conflict entry.
+                            let inspect userId =
+                                task {
+                                    let request = { BlockedCorrelationId = ""; Offset = 0; PageSize = 1; Path = "private.bin" }
+
+                                    let parameters =
+                                        Parameters.PromotionSet.GetPromotionSetParameters(
+                                            PromotionSetId = string dto.PromotionSetId,
+                                            ConflictInspection = Some request
+                                        )
+
+                                    use input = new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+
+                                    return!
+                                        send userId (fun context ->
+                                            context.Request.Method <- "POST"
+                                            context.Request.Path <- PathString "/promotion-set/get"
+                                            context.Request.ContentType <- "application/json"
+                                            context.Request.Body <- input
+
+                                            context.Items[nameof GraceIds] <-
+                                                { GraceIds.Default with
+                                                    OwnerId = dto.OwnerId
+                                                    OrganizationId = dto.OrganizationId
+                                                    RepositoryId = dto.RepositoryId
+                                                    OwnerIdString = string dto.OwnerId
+                                                    OrganizationIdString = string dto.OrganizationId
+                                                    RepositoryIdString = string dto.RepositoryId
+                                                    CorrelationId = EntityNotFoundAnswers.correlationId
+                                                })
+                                }
+
+                            let metadata = ResizeArray<Guid>()
+                            let repositories = ResizeArray<Guid>()
+                            repository.OnArtifactRead <- metadata.Add
+                            repository.OnRepositoryRead <- repositories.Add
+                            let before = reads.Count
+                            let missingId = Guid.NewGuid()
+                            let outsider = "report-outsider"
+                            let readerId = grant.Principal.PrincipalId
+                            let! denied = inspect outsider
+                            Assert.That(denied.Status, Is.EqualTo 200)
+                            let concealed = Utilities.deserialize<GraceReturnValue<PromotionSetDto>> denied.Body
+                            Assert.That(concealed.ReturnValue.PromotionSetId, Is.EqualTo Guid.Empty)
+                            Assert.That(concealed.Properties.ContainsKey "ConflictInspection", Is.False)
+                            Assert.That(denied.Body, Does.Not.Contain("private.bin").And.Not.Contain(string reportId))
+                            let! hidden = download outsider reportId
+                            let! absent = download outsider missingId
+                            let! missing = EntityNotFoundAnswers.missingEntityAnswer ()
+                            Assert.That(hidden.Status, Is.EqualTo 404)
+                            Assert.That(hidden, Is.EqualTo missing)
+                            Assert.That(absent, Is.EqualTo hidden)
+                            Assert.That(metadata, Is.Empty)
+                            Assert.That(repositories, Is.Empty)
+                            Assert.That(reads.Count, Is.EqualTo before)
+
+                            let! unknown = download readerId missingId
+                            Assert.That(unknown.Status, Is.EqualTo 400)
+                            Assert.That(EntityNotFoundAnswers.messageOf unknown.Body, Is.EqualTo "The artifact does not exist.")
+                            Assert.That(metadata.ToArray(), Is.EqualTo [| missingId |])
+                            Assert.That(repositories, Is.Empty)
+                            let! allowed = download readerId reportId
+                            Assert.That(allowed.Status, Is.EqualTo 200)
+                            Assert.That(metadata.ToArray(), Is.EqualTo [| missingId; reportId |])
+                            Assert.That(repositories.ToArray(), Is.EqualTo [| dto.RepositoryId |])
+                            Assert.That(reads.Count, Is.EqualTo before)
+                            let result = Utilities.deserialize<GraceReturnValue<Grace.Types.Artifact.ArtifactDownloadUriResult>> allowed.Body
+                            Assert.That(result.ReturnValue.ArtifactId, Is.EqualTo reportId)
+                            let uri = result.ReturnValue.DownloadUri
+                            Assert.That(uri.Authority, Is.EqualTo(blobs.Container(string dto.RepositoryId).Uri.Authority))
+                            let! payload = BlobClient(uri).DownloadContentAsync()
+                            use report = Text.Json.JsonDocument.Parse(payload.Value.Content.ToString())
+                            Assert.That(report.RootElement.GetProperty("promotionSetId").GetGuid(), Is.EqualTo dto.PromotionSetId)
+                            Assert.That(reads.Count, Is.EqualTo(before + 1))
+                            let! visible = inspect readerId
+                            Assert.That(visible.Status, Is.EqualTo 200)
+                            use json = Text.Json.JsonDocument.Parse visible.Body
+                            let inspection = json.RootElement.GetProperty("Properties").GetProperty("ConflictInspection")
+                            let page = Text.Json.JsonSerializer.Deserialize<ConflictInspection>(inspection.GetRawText(), Constants.JsonSerializerOptions)
+                            Assert.That(page.ReportStatus, Is.EqualTo "Available")
+                            Assert.That((List.exactlyOne page.Entries).RelativePath, Is.EqualTo "private.bin")
+                        }
+                        :> Task)
+            finally
+                Grace.Server.ApplicationContext.loggerFactory <- previousLogger
+        }
+
+    /// A decision for the previous input must leave the new block intact and direct the caller to its conflicts.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ChangedInputRefusesOldResolutionThroughHttp() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+            let path = "notes.bin"
+
+            /// Give both incoming Promotions a conflict at the same path with different bytes.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "binary original"
+            repository.Main <- promote (Some original) "binary main"
+            let first = promote (Some original) "binary first"
+            let replacement = promote (Some original) "binary replacement"
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        /// Read the current block without assuming its step or correlation ID.
+                        let inspect (actor: IPromotionSetActor) =
+                            task {
+                                let! page = actor.InspectConflicts { BlockedCorrelationId = ""; Offset = 0; PageSize = 1; Path = path } "inspect"
+                                return Option.get page
+                            }
+
+                        /// Updating inputs recomputes immediately.
+                        let update (input: ReferenceDto) correlation =
+                            task {
+                                let! actor = repository.ActivatePromotionSet factory
+                                let pointer = { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId }
+                                let! answer = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New correlation "alice")
+                                Assert.That(Result.isError answer, Is.True)
+                                return! inspect actor
+                            }
+
+                        let! previous = update first "first"
+
+                        let decision =
+                            {
+                                FilePath = path
+                                Accepted = true
+                                OverrideContentArtifactId = Some(repository.SupplyOverride(Encoding.UTF8.GetBytes "binary resolved"))
+                                SelectedVersion = Skippable.Skip
+                            }
+
+                        let! current = update replacement "replacement"
+                        let oldFile = List.exactlyOne previous.Entries
+                        let newFile = List.exactlyOne current.Entries
+                        Assert.That(newFile.IncomingSha256.Value, Is.Not.EqualTo oldFile.IncomingSha256.Value)
+                        Assert.That(current.BlockedCorrelationId, Is.Not.EqualTo previous.BlockedCorrelationId)
+                        let! actor = repository.ActivatePromotionSet factory
+                        let before = repository.PromotionSetDocument.Document
+
+                        let! refused, blocked =
+                            repository.ResolveThroughHttp(actor, "stale", previous.StepId, previous.BlockedCorrelationId, [ decision ], 400)
+
+                        Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        Assert.That(repository.PromotionSetDocument.Document, Is.EqualTo before)
+                        let! refreshed = inspect actor
+                        Assert.That(refreshed, Is.EqualTo current)
+
+                        match refused with
+                        | Ok _ -> Assert.Fail("Accepted the decision for the previous input.")
+                        | Error error ->
+                            Assert.That(error.Error, Does.Contain("current blocked step"))
+                            Assert.That(error.Error, Does.Contain($"grace promotion-set conflicts show --promotion-set {current.PromotionSetId}"))
+
+                        let! accepted, ready =
+                            repository.ResolveThroughHttp(actor, "current", refreshed.StepId, refreshed.BlockedCorrelationId, [ decision ], 200)
+
+                        Assert.That(Result.isOk accepted, Is.True)
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                    }
+                    :> Task)
+        }
+
+    /// Recomputing after a failed save must produce a readable report for the new block.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeRegeneratesMissingConflictReport() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+            let path = "notes.bin"
+
+            /// Each Promotion changes the same binary file.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "binary original"
+            repository.Main <- promote (Some original) "binary main"
+            let incoming = promote (Some original) "binary incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        /// Read from a fresh activation so only the saved block can identify the report.
+                        let inspect block =
+                            task {
+                                let! reader = repository.ActivatePromotionSet factory
+                                let request = { BlockedCorrelationId = block; Offset = 0; PageSize = 1; Path = path }
+                                let! inspected = reader.InspectConflicts request "inspect"
+                                let page = Option.get inspected
+                                Assert.That(page.BlockedCorrelationId, Is.EqualTo block)
+                                Assert.That((List.exactlyOne page.Entries).RelativePath, Is.EqualTo path)
+                                return reader, page
+                            }
+
+                        repository.AcceptReports <- false
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! first = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "first" "alice")
+                        Assert.That(Result.isError first, Is.True)
+                        let! reader, missing = inspect "first"
+                        Assert.That(missing.ReportStatus, Is.EqualTo "Not saved")
+
+                        repository.AcceptReports <- true
+                        let! retry = reader.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "retry" "alice")
+                        Assert.That(Result.isError retry, Is.True, "Saving the report must leave the binary conflict blocked.")
+                        let! _, regenerated = inspect "retry"
+                        Assert.That(regenerated.StepId, Is.EqualTo missing.StepId)
+                        Assert.That(regenerated.ReportStatus, Is.EqualTo "Available")
+                        Assert.That((List.exactlyOne regenerated.Entries).Analysis.Value.FilePath, Is.EqualTo path)
+                    }
+                    :> Task)
+        }
+
+    /// A corrected model configuration must let the same PromotionSet finish without submitting its inputs again.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeUsesSavedInputsAfterModelConfigurationIsCorrected() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts true
+            let path = "notes.txt"
+
+            /// Produce a short text conflict that requires a model proposal.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let configuration = ConfigurationBuilder().AddInMemoryCollection().Build()
+            configuration["Grace:PromotionSetModels:Provider"] <- "OpenRouter"
+            configuration["Grace:PromotionSetModels:OpenRouter:Model"] <- "fake"
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let previous = Grace.Actors.Context.hostServiceProvider
+                        let model = previous.GetRequiredService<IConflictResolutionModelProvider>()
+
+                        /// Rebuild the singleton from configuration. Only the test model may supply a proposal.
+                        let run command correlation =
+                            task {
+                                let selected =
+                                    match createProvider configuration with
+                                    | :? OpenRouterConflictResolutionModelProvider -> model
+                                    | :? NullConflictResolutionModelProvider as unavailable -> unavailable :> IConflictResolutionModelProvider
+                                    | _ -> failwith "Unexpected conflict resolution model provider."
+
+                                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(selected).BuildServiceProvider()
+
+                                try
+                                    Grace.Actors.Context.setHostServiceProvider services
+                                    let! actor = repository.ActivatePromotionSet factory
+                                    let! result = actor.Handle command (EventMetadata.New correlation "alice")
+                                    let! current = actor.Get "read"
+                                    return result, current
+                                finally
+                                    Grace.Actors.Context.setHostServiceProvider previous
+                            }
+
+                        let! first, unavailable = run (PromotionSetCommand.UpdateInputPromotions [ pointer ]) "submit"
+                        Assert.That(unavailable.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        Assert.That(unavailable.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                        let originalStep = List.exactlyOne unavailable.Steps
+                        let expectedMessage = $"Model resolution failed at step {originalStep.StepId}. Configure ApiKeyEnvVar."
+                        Assert.That(unavailable.StepsComputationError, Is.EqualTo(Some expectedMessage))
+
+                        match first with
+                        | Error error -> Assert.That(error.Error, Is.EqualTo expectedMessage)
+                        | Ok _ -> Assert.Fail("Expected the missing setting to block Recompute.")
+
+                        let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                        match saved.Event with
+                        | PromotionSetEventType.Blocked(reason, _) ->
+                            Assert.That(reason, Is.EqualTo(ModelApiKeyEnvVarMissing originalStep.StepId))
+                            use serializers = CounterOrleansSerialization.productionServices ()
+                            Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                        | _ -> Assert.Fail("Expected a saved Blocked event.")
+
+                        configuration["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- "SYNTHETIC_KEY_NAME"
+                        let! retry, ready = run (PromotionSetCommand.RecomputeStepsIfStale Option.None) "retry"
+                        Assert.That(Result.isOk retry, Is.True, $"%A{retry}")
+                        Assert.That(ready.PromotionSetId, Is.EqualTo unavailable.PromotionSetId)
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        Assert.That(ready.StepsComputationError.IsNone, Is.True)
+                        let step = List.exactlyOne ready.Steps
+                        Assert.That(step.StepId, Is.EqualTo originalStep.StepId)
+                        Assert.That(step.OriginalPromotion, Is.EqualTo pointer)
+                        Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                        let expected = repository.ExpectedFiles(Map.ofList [ path, "resolved main incoming" ])
+                        Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo expected)
+
+                        let submissions =
+                            repository.PromotionSetDocument.Activate().State
+                            |> Seq.choose (fun stored ->
+                                match stored.Event with
+                                | PromotionSetEventType.InputPromotionsUpdated inputs -> Some inputs
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(submissions, Is.EqualTo [ [ pointer ] ])
+                    }
+                    :> Task)
+        }
+
+    /// Only an explicit provider refusal identifies a conflict. The shared sentence must never contain either path or provider details.
+    [<TestCase("error")>]
+    [<TestCase("exception")>]
+    [<TestCase("unrelated")>]
+    [<TestCase("success")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeUsesProviderInputDecision(scenario: string) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let path = "private.txt"
+            let text side = String('x', 16000) + side
+            let requests = ResizeArray<ConflictResolutionModelRequest>()
+
+            let model =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = "fake"
+
+                    member _.SuggestResolution request =
+                        requests.Add request
+
+                        match request.FilePath = path, scenario with
+                        | true, "error" -> Task.FromResult(Error "Prompt is too long for private.txt at provider.example")
+                        | true, "exception" -> raise (InvalidOperationException("Input too long for private.txt at provider.example"))
+                        | true, "unrelated" -> Task.FromResult(Error "Response too long for private.txt at provider.example")
+                        | _ -> Task.FromResult(Ok { ProposedContent = Some(text "merged"); ShouldDelete = false; Confidence = 1.0; Explanation = Option.None })
+                }
+
+            let repository = RecomputeRepository(blobs, conflictModel = model)
+            repository.AllowConflicts true
+            let promote basedOn side = repository.Promote(repository.SaveTree(Map.ofList [ "first.txt", side; path, text side ], true), basedOn)
+            let original = promote Option.None "base"
+            repository.Main <- promote (Some original) "ours"
+            let incoming = promote (Some original) "theirs"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "input" "alice")
+                        let! dto = actor.Get "after"
+                        let step = List.exactlyOne dto.Steps
+                        Assert.That(requests.Count, Is.EqualTo 2)
+                        let request = requests[1]
+                        Assert.That(request.FilePath, Is.EqualTo path)
+                        Assert.That(request.BaseContent, Is.EqualTo(Some(text "base")))
+                        Assert.That(request.OursContent, Is.EqualTo(Some(text "ours")))
+                        Assert.That(request.TheirsContent, Is.EqualTo(Some(text "theirs")))
+
+                        if scenario = "success" then
+                            Assert.That(Result.isOk result, Is.True)
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Ready)
+
+                            Assert.That(
+                                repository.SavedFiles step.AppliedDirectoryVersionId,
+                                Is.EqualTo(repository.ExpectedFiles(Map.ofList [ "first.txt", text "merged"; path, text "merged" ]))
+                            )
+                        else
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+
+                            let expected =
+                                if scenario = "unrelated" then
+                                    $"Model resolution failed at step {step.StepId}."
+                                else
+                                    $"The model input for conflict 2 at step {step.StepId} is too long. Find item 2 in grace promotion-set conflicts show --promotion-set <id> --all and supply override content."
+
+                            Assert.That(dto.StepsComputationError, Is.EqualTo(Some expected))
+
+                            match result with
+                            | Error error -> Assert.That(error.Error, Is.EqualTo expected)
+                            | Ok _ -> Assert.Fail("Expected a blocked step.")
+
+                            let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                            match saved.Event with
+                            | PromotionSetEventType.Blocked(reason, _) ->
+                                Assert.That(reason.Message, Is.EqualTo expected)
+                                use serializers = CounterOrleansSerialization.productionServices ()
+                                Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                            | _ -> Assert.Fail("Expected the saved Blocked event.")
+
+                            let! inspection = actor.InspectConflicts { BlockedCorrelationId = ""; Offset = 0; PageSize = 100; Path = "" } "inspect"
+                            let page = Option.get inspection
+                            Assert.That(page.Reason, Is.EqualTo expected)
+                            Assert.That(page.Entries[1].RelativePath, Is.EqualTo path)
+                    }
+                    :> Task)
+        }
+
     /// A fresh activation must use the inspected report even if a second model answer would change the file.
     [<TestCase("text")>]
     [<TestCase("empty")>]
@@ -1109,14 +1626,26 @@ type PromotionSetRecomputeTreesTests() =
                     :> Task)
         }
 
-    /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
-    [<Test>]
+    /// A manual override must complete the step and preserve every byte after either policy or the provider blocks it.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ManualOverrideCompletesStepWithWholeFile() =
+    member _.ManualOverrideCompletesStepWithWholeFile(useModel: bool) =
         task {
             use! blobs = InMemoryBlobServer.Start()
-            let repository = RecomputeRepository blobs
-            repository.AllowConflicts false
+            let mutable attempts = 0
+
+            let model =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = "fake"
+
+                    member _.SuggestResolution _ =
+                        attempts <- attempts + 1
+                        Task.FromResult(Error "Input is too long.")
+                }
+
+            let repository = RecomputeRepository(blobs, conflictModel = model)
+            repository.AllowConflicts useModel
             let path = "notes.txt"
 
             /// Promote one version of the same text file.
@@ -1164,6 +1693,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(file.RelativePath, Is.EqualTo path)
                         Assert.That(repository.ReadTextBytes file, Is.EqualTo bytes)
                         Assert.That(file.Size, Is.EqualTo bytes.LongLength)
+                        Assert.That(attempts, Is.EqualTo(if useModel then 1 else 0))
                     }
                     :> Task)
         }
@@ -1379,6 +1909,12 @@ type PromotionSetRecomputeTreesTests() =
                             repository.AcceptReports <- true
 
                         let! review = run "review" (PromotionSetCommand.ResolveConflicts(stepId, initialId, [ rejectA; acceptB ]))
+
+                        if viaHttp then
+                            match fst review with
+                            | Error error -> Assert.That(error.Error, Is.EqualTo(ProposalRejected(stepId, "A.txt").Message))
+                            | Ok _ -> Assert.Fail("Expected the rejected proposal to remain blocked.")
+
                         let reviewedStep, rejection = block "review" review
                         Assert.That(reviewedStep, Is.EqualTo stepId)
                         Assert.That(rejection, Is.EqualTo(ProposalRejected(stepId, "A.txt")))

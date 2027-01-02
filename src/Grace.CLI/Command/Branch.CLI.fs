@@ -772,6 +772,7 @@ module Branch =
             Grace.CLI.LocalStateDb.validateCompleteStatusTree selectedStatus
             |> Result.map (fun () -> selectedStatus))
 
+
     /// Projects one WDU outcome into the public outcome name, message, and process exit status shared by human and JSON output.
     let internal projectHashSwitchOutcome outcome =
         match outcome with
@@ -1550,25 +1551,6 @@ module Branch =
     /// Models create reference command values passed between the parser and branch handlers.
     type CreateReferenceCommand = CreateReferenceParameters -> Task<GraceResult<String>>
 
-    /// Reads the remote repository root policy that ordinary version-control paths must exclude for one operation.
-    let private getCurrentLibraries ownerId ownerName organizationId organizationName repositoryId repositoryName correlationId =
-        task {
-            let parameters =
-                Grace.Shared.Parameters.Library.GetLibraryCatalogParameters(
-                    OwnerId = string ownerId,
-                    OwnerName = string ownerName,
-                    OrganizationId = string organizationId,
-                    OrganizationName = string organizationName,
-                    RepositoryId = string repositoryId,
-                    RepositoryName = string repositoryName,
-                    CorrelationId = correlationId
-                )
-
-            match! Grace.SDK.Libraries.GetCatalog parameters with
-            | Ok result -> return result.ReturnValue.Libraries
-            | Error error -> return raise (InvalidOperationException($"Error retrieving Library policy: {error.Error}"))
-        }
-
     /// Routes the create reference command from parsed options through validation, the SDK call, and result rendering.
     /// Builds the operations a save uses to recover from DirectoryVersions the server no longer has, scoped to the
     /// command's Grace ids.
@@ -1796,7 +1778,7 @@ module Branch =
                                     let mutable applyStatus = fun _ -> applyGraceStatusIncremental
                                     let mutable localDifferences = List<FileSystemDifference>()
 
-                                    match! getGraceWatchStatus () with
+                                    match! watchStatusForPublication () with
                                     | Some graceWatchStatus ->
                                         t0.Value <- 100.0
                                         t1.Value <- 100.0
@@ -1830,7 +1812,7 @@ module Branch =
                                         t0.Value <- 100.0
 
                                         t1.StartTask() // Scan for differences.
-                                        let! differences = stopOnFailedRead stopOnFileErrors (fun () -> scanForDifferences previousGraceStatus)
+                                        let! differences = stopOnFailedRead stopOnFileErrors (fun () -> scanForStatusUpdate previousGraceStatus)
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                         let! newFileVersions =
@@ -3668,16 +3650,6 @@ module Branch =
         /// Stores a parsed command value for handler execution.
         member val ReferenceId: string = String.Empty with get, set
 
-    /// Selects an observable reference whose root contributed to the directory-version closure selected for branch switch.
-    let internal trySelectSwitchDownloadReference (directoryIds: IEnumerable<DirectoryVersionId>) (references: ReferenceDto array) =
-        match directoryIds |> Seq.tryHead with
-        | None -> None
-        | Some selectedRootDirectoryId ->
-            references
-            |> Array.tryFindBack (fun referenceDto ->
-                referenceDto.ReferenceId <> ReferenceId.Empty
-                && referenceDto.DirectoryId = selectedRootDirectoryId)
-            |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
 
     /// Use the Reference that GetVersion confirmed for this root. Never use the echoed request or search Branch history.
     let internal hashSwitchReferenceId (version: GraceReturnValue<IEnumerable<DirectoryVersionId>>) =
@@ -4128,6 +4100,9 @@ module Branch =
 
                                         return renderOutput parseResult (GraceResult.Error error)
                                     else
+                                        let! libraries = workingTreeLibraries ()
+                                        use _libraryPolicy = beginLibraryPolicy libraries
+
                                         match validatedSelectedTreeStatus currentStatus directoryDtos with
                                         | Error validationError ->
                                             let error =
@@ -4137,6 +4112,9 @@ module Branch =
 
                                             return renderOutput parseResult (GraceResult.Error error)
                                         | Ok targetStatus ->
+                                            let original = targetStatus
+                                            let targetStatus = excludeSwitchLibraries original
+                                            use _source = Grace.CLI.LocalStateDb.beginSwitchSource referenceId original targetStatus
                                             let targetDirectories = targetStatus.Index.Values |> Seq.toArray
 
                                             let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds referenceId
@@ -4362,6 +4340,9 @@ module Branch =
                                                     (getCorrelationId parseResult)
                                             ))
                                 else
+                                    let! libraries = workingTreeLibraries ()
+                                    use _libraryPolicy = beginLibraryPolicy libraries
+
                                     match validatedSelectedTreeStatus currentStatus directoryDtos with
                                     | Error validationError ->
                                         return
@@ -4373,6 +4354,9 @@ module Branch =
                                                         (getCorrelationId parseResult)
                                                 ))
                                     | Ok targetStatus ->
+                                        let original = targetStatus
+                                        let targetStatus = excludeSwitchLibraries original
+                                        use _source = Grace.CLI.LocalStateDb.beginSwitchSource referenceId original targetStatus
                                         let targetDirectories = targetStatus.Index.Values |> Seq.toArray
 
                                         let getDownloadUriParameters =
@@ -4474,18 +4458,6 @@ module Branch =
                                                     WorkingDirectoryUpdateContracts.Request.create target operation preparedContent
                                                     |> Result.defaultWith invalidOp
                                                     |> ignore
-
-                                                    let! libraries =
-                                                        getCurrentLibraries
-                                                            configuration.OwnerId
-                                                            configuration.OwnerName
-                                                            configuration.OrganizationId
-                                                            configuration.OrganizationName
-                                                            configuration.RepositoryId
-                                                            configuration.RepositoryName
-                                                            (getCorrelationId parseResult)
-
-                                                    use _libraryPolicy = beginLibraryPolicy libraries
 
                                                     let! runOutcome =
                                                         WorkingDirectoryUpdate.run
@@ -4630,7 +4602,7 @@ module Branch =
 
                             let! differences =
                                 if currentBranch.SaveEnabled then
-                                    scanForDifferences newGraceStatus
+                                    scanForStatusUpdate newGraceStatus
                                 else
                                     List<FileSystemDifference>() |> returnTask
 
@@ -4808,7 +4780,13 @@ module Branch =
                                     Colors.Verbose
                                     $"In createSaveReference: BranchName: {branchDto.BranchName}; message: {message}; SaveEnabled = {branchDto.SaveEnabled}."
 
-                            if branchDto.SaveEnabled && not (canSkipSave arriving branchDto newGraceStatus) then
+                            // A filtered root is local only. An unchanged selection needs no automatic Save.
+                            if
+                                branchDto.SaveEnabled
+                                && (Grace.CLI.LocalStateDb.readSwitchSource (Current().GraceStatusFile) rootDirectoryId
+                                    |> Option.isNone)
+                                && not (canSkipSave arriving branchDto newGraceStatus)
+                            then
                                 match! createSaveReference newGraceStatus.Index[rootDirectoryId] message (getCorrelationId parseResult) with
                                 | Ok returnValue ->
                                     match boundaryBeforeArrivalSave with
@@ -4858,35 +4836,6 @@ module Branch =
                                 return Ok(showOutput, parseResult, parameters, branchDto)
                         }
 
-                    /// Resolves the caller-observable reference that owns the selected switch root before downloads request SAS URIs.
-                    let resolveDownloadReferenceForDirectoryIds (branch: BranchDto) (directoryIds: IEnumerable<DirectoryVersionId>) (parseResult: ParseResult) =
-                        task {
-                            let getReferencesParameters =
-                                GetReferencesParameters(
-                                    OwnerId = graceIds.OwnerIdString,
-                                    OwnerName = graceIds.OwnerName,
-                                    OrganizationId = graceIds.OrganizationIdString,
-                                    OrganizationName = graceIds.OrganizationName,
-                                    RepositoryId = graceIds.RepositoryIdString,
-                                    RepositoryName = graceIds.RepositoryName,
-                                    BranchId = $"{branch.BranchId}",
-                                    MaxCount = Int32.MaxValue,
-                                    CorrelationId = graceIds.CorrelationId
-                                )
-
-                            match! Branch.GetReferences getReferencesParameters with
-                            | Error error -> return Error error
-                            | Ok referencesReturnValue ->
-                                match trySelectSwitchDownloadReference directoryIds referencesReturnValue.ReturnValue with
-                                | Some referenceId -> return Ok referenceId
-                                | None ->
-                                    return
-                                        Error(
-                                            GraceError.Create
-                                                "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
-                                                (getCorrelationId parseResult)
-                                        )
-                        }
 
                     /// Seals the post-Save local SQLite status before selecting, downloading, or preparing a Reference target.
                     let sealSaveAdmission (t: ProgressTask) (showOutput, parseResult: ParseResult, parameters: SwitchParameters, currentBranch: BranchDto) =
@@ -4931,7 +4880,6 @@ module Branch =
                                     RepositoryName = graceIds.RepositoryName,
                                     BranchId = switchParameters.ToBranchId,
                                     BranchName = switchParameters.ToBranchName,
-                                    Sha256Hash = switchParameters.Sha256Hash,
                                     ReferenceId = switchParameters.ReferenceId,
                                     CorrelationId = graceIds.CorrelationId
                                 )
@@ -5012,7 +4960,7 @@ module Branch =
                                                         return Ok referenceReturnValue.ReturnValue.ReferenceId
                                             }
                                         else
-                                            resolveDownloadReferenceForDirectoryIds newBranch directoryIds parseResult
+                                            Task.FromResult(hashSwitchReferenceId returnValue)
 
                                     match downloadReferenceResult with
                                     | Error error -> return Error error
@@ -5339,7 +5287,8 @@ module Branch =
                                                 selectedReferenceTargetStatus newGraceStatus selectedDirectories
                                                 |> Result.defaultWith invalidOp
 
-                                            let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+                                            let! libraries = workingTreeLibraries ()
+                                            use _libraryPolicy = beginLibraryPolicy libraries
 
                                             match Grace.CLI.LocalStateDb.validateCompleteStatusTree targetStatus with
                                             | Error validationError ->
@@ -5350,6 +5299,11 @@ module Branch =
                                                             (getCorrelationId parseResult)
                                                     )
                                             | Ok() ->
+                                                let original = targetStatus
+                                                let targetStatus = excludeSwitchLibraries original
+                                                use _source = Grace.CLI.LocalStateDb.beginSwitchSource downloadReferenceId original targetStatus
+                                                let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                                 let getDownloadUriParameters =
                                                     Storage.GetDownloadUriParameters(
                                                         OwnerId = graceIds.OwnerIdString,
@@ -5431,18 +5385,6 @@ module Branch =
                                                                     targetDirectories
                                                                     manifest
                                                                 |> Result.defaultWith invalidOp
-
-                                                            let! libraries =
-                                                                getCurrentLibraries
-                                                                    configuration.OwnerId
-                                                                    configuration.OwnerName
-                                                                    configuration.OrganizationId
-                                                                    configuration.OrganizationName
-                                                                    configuration.RepositoryId
-                                                                    configuration.RepositoryName
-                                                                    (getCorrelationId parseResult)
-
-                                                            use _libraryPolicy = beginLibraryPolicy libraries
 
                                                             let! prior, recordBoundary =
                                                                 if newBranch.SaveEnabled && canSkipSave true newBranch targetStatus then
@@ -5559,6 +5501,28 @@ module Branch =
                                         || directoryIds |> Seq.exists (selected.Index.ContainsKey >> not)
                                     then
                                         raise (ReferenceSwitchValidationFailure "The server did not return the complete selected DirectoryVersion graph.")
+
+                                    let! libraries = workingTreeLibraries ()
+                                    use _libraryPolicy = beginLibraryPolicy libraries
+                                    let original = selected
+                                    let selected = excludeSwitchLibraries original
+                                    use _source = Grace.CLI.LocalStateDb.beginSwitchSource downloadReferenceId original selected
+
+                                    let newDirectoryVersionDtos =
+                                        if Array.isEmpty libraries then
+                                            newDirectoryVersionDtos |> Seq.toArray
+                                        else
+                                            let byPath =
+                                                selected.Index.Values
+                                                |> Seq.map (fun directory -> directory.RelativePath, directory)
+                                                |> dict
+
+                                            newDirectoryVersionDtos
+                                            |> Seq.choose (fun dto ->
+                                                match byPath.TryGetValue dto.DirectoryVersion.RelativePath with
+                                                | true, local -> Some { dto with DirectoryVersion = local.ToDirectoryVersion }
+                                                | _ -> None)
+                                            |> Seq.toArray
 
                                     let mutable isError = false
 

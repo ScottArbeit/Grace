@@ -65,13 +65,12 @@ type ApprovalRequestSerializationTests() =
                     ApprovalPolicyVersion = Some 3
                 }
             RequiredResponder = "user:alice"
-            Status = ApprovalRequestStatus.Superseded
+            Status = ApprovalRequestStatus.Rejected
             Decision = Some decision
             CreatedBy = UserId "reviewer"
             CreatedAt = Instant.FromUtc(2026, 12, 24, 10, 0, 1)
             ExpiresAt = Some(Instant.FromUtc(2026, 12, 25, 10, 0, 2))
             UpdatedAt = Some(Instant.FromUtc(2026, 12, 24, 10, 30, 6))
-            SupersededByApprovalRequestId = Some(Guid.NewGuid())
         }
 
     /// The request, its decision and every command survive both Orleans paths.
@@ -119,9 +118,6 @@ type ApprovalRequestSerializationTests() =
         check "ApprovalRequestDecision" decision
         check "ApprovalRequestCommand.Create" (ApprovalRequestCommand.Create request)
         check "ApprovalRequestCommand.RecordDecision" (ApprovalRequestCommand.RecordDecision decision)
-        check "ApprovalRequestCommand.Expire" ApprovalRequestCommand.Expire
-        check "ApprovalRequestCommand.Cancel" ApprovalRequestCommand.Cancel
-        check "ApprovalRequestCommand.Supersede" (ApprovalRequestCommand.Supersede(Guid.NewGuid()))
 
 /// Issue #1562: Apply on a Branch with one matching approval policy saves a pending ApprovalRequest, the responder that the
 /// policy names approves it, and the next Apply succeeds.

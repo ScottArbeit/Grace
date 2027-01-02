@@ -180,7 +180,7 @@ module Common =
             }
 
         /// Defines structured data exchanged by CLI helpers.
-        type DoctorCheckDto = { Id: string; Category: string; Title: string; Description: string; DefaultEnabled: bool; SupportsOffline: bool }
+        type DoctorCheckDto = { Id: string; Category: string; Title: string; Description: string; DefaultEnabled: bool }
 
         /// Defines structured data exchanged by CLI helpers.
         type DoctorCheckResultDto = { Id: string; Category: string; Title: string; Status: string; Severity: string; Summary: string }
@@ -195,7 +195,6 @@ module Common =
                 Status: string
                 ExitCode: int
                 Full: bool
-                Offline: bool
                 Strict: bool
                 ListOnly: bool
                 RequestedChecks: string array
@@ -854,18 +853,12 @@ module Common =
     /// Centralizes shared CLI redact webhook rule behavior used across command modules.
     let private redactWebhookRule (rule: WebhookRule) = { rule with Url = redactScopedOutboundUrl rule.Url; SigningSecretVersion = redactedValue }
 
-    /// Centralizes shared CLI redact approval policy behavior used across command modules.
-    let private redactApprovalPolicy (policy: ApprovalPolicy) = { policy with NotificationUrl = policy.NotificationUrl |> Option.map redactScopedOutboundUrl }
-
     /// Centralizes shared CLI redact json return value behavior used across command modules.
     let private redactJsonReturnValue<'T> (returnValue: 'T) =
         match box returnValue with
         | :? WebhookRule as rule -> box (redactWebhookRule rule)
         | :? (WebhookRule array) as rules -> box (rules |> Array.map redactWebhookRule)
         | :? (IEnumerable<WebhookRule>) as rules -> box (rules |> Seq.map redactWebhookRule |> Seq.toArray)
-        | :? ApprovalPolicy as policy -> box (redactApprovalPolicy policy)
-        | :? (ApprovalPolicy array) as policies -> box (policies |> Array.map redactApprovalPolicy)
-        | :? (IEnumerable<ApprovalPolicy>) as policies -> box (policies |> Seq.map redactApprovalPolicy |> Seq.toArray)
         | _ -> box returnValue
 
     /// Writes json stdout data through the CLI output contract.

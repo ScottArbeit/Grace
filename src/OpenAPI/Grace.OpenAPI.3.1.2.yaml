@@ -67,11 +67,7 @@ paths:
                   Name: Main branch release approval
                   Subject: promotion-set.apply
                   RequiredResponder: user:bob
-                  NotificationUrl: https://approvals.example.net/grace
-                  NotificationUrlSafety: publicHttps
-                  AcknowledgeUnsafeLocalDevelopment: false
                   TimeoutSeconds: 3600
-                  OnTimeout: Reject
       responses:
         '200':
           $ref: '#/components/responses/ApprovalPolicyResponse'
@@ -1351,7 +1347,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch.
-      description: Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
+      description: Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
       operationId: GetBranch
       requestBody:
         required: true
@@ -1386,7 +1382,7 @@ paths:
       tags:
         - Branches
       summary: Get the parent branch.
-      description: Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+      description: Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
       operationId: GetParentBranch
       requestBody:
         required: true
@@ -1421,7 +1417,7 @@ paths:
       tags:
         - Branches
       summary: Get a branch reference.
-      description: Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+      description: Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
       operationId: GetBranchReference
       requestBody:
         required: true
@@ -1498,7 +1494,7 @@ paths:
       tags:
         - Branches
       summary: Resolve a Connect materialization boundary.
-      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+      description: Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
       operationId: GetReferenceMaterializationBoundary
       requestBody:
         required: true
@@ -1627,7 +1623,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1663,7 +1658,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1699,7 +1693,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1735,7 +1728,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1771,7 +1763,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -1807,7 +1798,6 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
-                  FullSha: false
                   MaxCount: 50
       responses:
         '200':
@@ -3291,114 +3281,6 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
-  /repository/setStatus:
-    post:
-      tags:
-        - Repositories
-      summary: Set repository status.
-      description: Sets the repository operational status.
-      operationId: SetRepositoryStatus
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SetRepositoryStatusParameters'
-            examples:
-              setRepositoryStatus:
-                summary: Set repository status
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  Status: active
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
-  /repository/setDefaultServerApiVersion:
-    post:
-      tags:
-        - Repositories
-      summary: Set the default server API version.
-      description: Sets the default server API version clients should use for the repository.
-      operationId: SetRepositoryDefaultServerApiVersion
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SetDefaultServerApiVersionParameters'
-            examples:
-              setRepositoryDefaultServerApiVersion:
-                summary: Set default server API version
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  DefaultServerApiVersion: '2026-06-04'
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
-  /repository/setRecordSaves:
-    post:
-      tags:
-        - Repositories
-      summary: Set whether saves are recorded.
-      description: Sets the repository default for whether save references should be kept.
-      operationId: SetRepositoryRecordSaves
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RecordSavesParameters'
-            examples:
-              setRepositoryRecordSaves:
-                summary: Enable save recording
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  RecordSaves: true
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
   /repository/setDescription:
     post:
       tags:
@@ -4488,19 +4370,9 @@ components:
               example: promotion-set.apply
             RequiredResponder:
               type: string
-            NotificationUrl:
-              type: string
-              format: uri
-            NotificationUrlSafety:
-              $ref: '#/components/schemas/OutboundUrlSafety'
-            AcknowledgeUnsafeLocalDevelopment:
-              type: boolean
-              default: false
             TimeoutSeconds:
               type: integer
               nullable: true
-            OnTimeout:
-              $ref: '#/components/schemas/ApprovalTimeoutAction'
     UpdateApprovalPolicyParameters:
       $ref: '#/components/schemas/CreateApprovalPolicyParameters'
     ListApprovalPoliciesParameters:
@@ -4593,14 +4465,9 @@ components:
           $ref: '#/components/schemas/ApprovalScope'
         RequiredResponder:
           type: string
-        NotificationUrl:
-          $ref: '#/components/schemas/ScopedOutboundUrl'
-          nullable: true
         TimeoutSeconds:
           type: integer
           nullable: true
-        OnTimeout:
-          $ref: '#/components/schemas/ApprovalTimeoutAction'
         Status:
           $ref: '#/components/schemas/ApprovalPolicyStatus'
         CreatedBy:
@@ -4644,10 +4511,6 @@ components:
         UpdatedAt:
           $ref: '#/components/schemas/Instant'
           nullable: true
-        SupersededByApprovalRequestId:
-          type: string
-          format: uuid
-          nullable: true
     PromotionSetApprovalState:
       type: string
       enum:
@@ -4655,7 +4518,6 @@ components:
         - pending
         - approved
         - rejected
-        - expired
         - stale
     WebhookRuleParameters:
       allOf:
@@ -4939,13 +4801,11 @@ components:
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
-      description: 'Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.'
+      description: Branch selection and the ReferenceId used by Reference lookup and materialization.
       allOf:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
           properties:
-            Sha256Hash:
-              $ref: '#/components/schemas/Sha256HashOptionalPrefix'
             ReferenceId:
               $ref: '#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
@@ -4954,6 +4814,8 @@ components:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
           properties:
+            Sha256Hash:
+              $ref: '#/components/schemas/Sha256HashOptionalPrefix'
             Blake3Hash:
               $ref: '#/components/schemas/Blake3HashOptionalPrefix'
     CreateBranchParameters:
@@ -5070,7 +4932,7 @@ components:
             NewParentBranchName:
               $ref: '#/components/schemas/BranchName'
     GetReferenceParameters:
-      description: Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+      description: Selects one Reference by ReferenceId. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
     GetDiffsForReferenceTypeParameters:
@@ -5101,7 +4963,7 @@ components:
               minimum: 1
               example: 50
     GetBranchParameters:
-      description: Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+      description: Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -5431,14 +5293,10 @@ components:
           $ref: '#/components/schemas/RepositoryVisibility'
         RepositoryVisibility:
           $ref: '#/components/schemas/RepositoryVisibility'
-        RepositoryStatus:
-          $ref: '#/components/schemas/RepositoryStatus'
         Branches:
           type: array
           items:
             $ref: '#/components/schemas/BranchName'
-        DefaultServerApiVersion:
-          type: string
         DefaultBranchName:
           $ref: '#/components/schemas/BranchName'
         SaveDays:
@@ -5608,23 +5466,6 @@ components:
           properties:
             Visibility:
               $ref: '#/components/schemas/RepositoryVisibility'
-    SetRepositoryStatusParameters:
-      description: Parameters for the /repository/setStatus endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            Status:
-              $ref: '#/components/schemas/RepositoryStatus'
-    RecordSavesParameters:
-      description: Parameters for the /repository/setRecordSaves endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            RecordSaves:
-              type: boolean
-              example: true
     SetSaveDaysParameters:
       description: Parameters for the /repository/setSaveDays endpoint.
       allOf:
@@ -5657,15 +5498,6 @@ components:
               type: string
               maxLength: 2048
               example: Repository for release candidates.
-    SetDefaultServerApiVersionParameters:
-      description: Parameters for the /repository/setDefaultServerApiVersion endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            DefaultServerApiVersion:
-              type: string
-              example: '2026-06-04'
     SetRepositoryNameParameters:
       description: Parameters for the /repository/setName endpoint.
       allOf:
@@ -7202,23 +7034,6 @@ components:
       enum:
         - private
         - public
-    RepositoryStatus:
-      type: string
-      enum:
-        - active
-        - suspended
-        - closed
-        - deleted
-    OutboundUrlSafety:
-      type: string
-      enum:
-        - publicHttps
-        - localUnsafeDevOnly
-    ApprovalTimeoutAction:
-      type: string
-      enum:
-        - reject
-        - expire
     ApprovalScope:
       type: object
       properties:
@@ -7248,14 +7063,6 @@ components:
         ApprovalPolicyVersion:
           type: integer
           nullable: true
-    ScopedOutboundUrl:
-      type: object
-      properties:
-        Url:
-          type: string
-          format: uri
-        Safety:
-          $ref: '#/components/schemas/OutboundUrlSafety'
     ApprovalPolicyStatus:
       type: string
       enum:
@@ -7268,9 +7075,6 @@ components:
         - pending
         - approved
         - rejected
-        - expired
-        - cancelled
-        - superseded
     ApprovalDecision:
       type: string
       enum:
@@ -7290,6 +7094,11 @@ components:
           nullable: true
         ClientDecisionId:
           type: string
+    OutboundUrlSafety:
+      type: string
+      enum:
+        - publicHttps
+        - localUnsafeDevOnly
     WebhookScope:
       type: object
       properties:
@@ -7306,6 +7115,14 @@ components:
           type: string
           format: uuid
           nullable: true
+    ScopedOutboundUrl:
+      type: object
+      properties:
+        Url:
+          type: string
+          format: uri
+        Safety:
+          $ref: '#/components/schemas/OutboundUrlSafety'
     WebhookRetryPolicy:
       type: object
       properties:
@@ -8227,7 +8044,7 @@ components:
       format: uuid
       example: 33a4e36b-828f-4fae-9343-50b6560dc842
     GetReferenceMaterializationBoundaryParameters:
-      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+      description: Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
       allOf:
         - $ref: '#/components/schemas/BranchQueryParameters'
         - type: object
@@ -8551,9 +8368,6 @@ components:
         - $ref: '#/components/schemas/BranchParameters'
         - type: object
           properties:
-            FullSha:
-              type: boolean
-              example: false
             MaxCount:
               type: integer
               format: int32

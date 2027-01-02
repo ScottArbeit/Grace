@@ -720,6 +720,12 @@ type NotificationServerTests() =
             Assert.That(Subscriber.tryGetPromotionSetProjectionId actorOnly, Is.EqualTo(Option<PromotionSetId>.None))
             Assert.That(Subscriber.classifyPublicProjectionSource actorOnly, Is.EqualTo(Subscriber.UnestablishedPromotionSet)))
 
+    /// A subscriber with a mapped Grace user ID but no name gets credit for their work.
+    [<Test>]
+    member _.RecordedActorUsesMappedUserIdWhenNameIsAbsent() =
+        Assert.That(signedInSubscriber.Identity.Name, Is.Null)
+        Assert.That(Grace.Server.Attribution.recordedActor signedInSubscriber, Is.EqualTo("notification-subscriber"))
+
     /// Verifies that a conflict report's PromotionSet comes only from its creation stamp. The ConflictReport type alone
     /// does not establish actor ownership, so an unstamped conflict report is an independently created artifact.
     [<Test>]

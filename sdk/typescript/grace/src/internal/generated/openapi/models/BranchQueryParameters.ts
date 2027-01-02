@@ -14,7 +14,7 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.
+ * Branch selection and the ReferenceId used by Reference lookup and materialization.
  * @export
  * @interface BranchQueryParameters
  */
@@ -80,12 +80,6 @@ export interface BranchQueryParameters {
      */
     BranchName?: string;
     /**
-     * Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-     * @type {string}
-     * @memberof BranchQueryParameters
-     */
-    Sha256Hash?: string;
-    /**
      *
      * @type {string}
      * @memberof BranchQueryParameters
@@ -120,7 +114,6 @@ export function BranchQueryParametersFromJSONTyped(json: any, ignoreDiscriminato
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
-        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
         'ReferenceId': json['ReferenceId'] == null ? undefined : json['ReferenceId'],
     };
 }
@@ -146,7 +139,6 @@ export function BranchQueryParametersToJSONTyped(value?: BranchQueryParameters |
         'RepositoryName': value['RepositoryName'],
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
-        'Sha256Hash': value['Sha256Hash'],
         'ReferenceId': value['ReferenceId'],
     };
 }

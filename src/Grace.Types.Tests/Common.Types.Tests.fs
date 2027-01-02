@@ -513,6 +513,62 @@ type CommonTypesTests() =
         Assert.That(directoryRoundTrip.Sha256Hash, Is.EqualTo(directoryVersion.Sha256Hash))
         Assert.That(directoryRoundTrip.Blake3Hash, Is.EqualTo(directoryVersion.Blake3Hash))
 
+/// Checks the error text shown before the event metadata.
+[<Parallelizable(ParallelScope.All)>]
+module GraceErrorDisplayTests =
+    /// Keeps the operation and the exception, including its cause.
+    [<Test>]
+    let ``Error text includes the operation and both exception messages`` () =
+        let ex = Exception("Read failed", Exception("File missing"))
+        let error = GraceError.CreateWithException ex "Loading manifest" "example"
+        let text = error.ToString()
+        Assert.That(text, Does.StartWith("Error: Loading manifest"))
+        Assert.That(text, Does.Contain("Read failed"))
+        Assert.That(text, Does.Contain("File missing"))
+
+    /// An empty operation leaves the exception next to the error label.
+    [<Test>]
+    let ``An empty operation adds no blank line`` () =
+        let error = GraceError.CreateWithException (Exception("Read failed")) String.Empty "example"
+        Assert.That(error.ToString(), Does.StartWith($"Error: {serialize error.Exception}{Environment.NewLine}EventTime:"))
+
+    /// A plain error goes straight from the operation to the event metadata.
+    [<Test>]
+    let ``An error without an exception keeps its original message`` () =
+        let error = GraceError.Create "Loading manifest" "example"
+        Assert.That(error.ToString(), Does.StartWith($"Error: Loading manifest{Environment.NewLine}EventTime:"))
+
+/// Checks how an exception and its cause appear together.
+module ExceptionResponseDisplayTests =
+    /// Both representations of absence keep the outer text and the original line endings.
+    [<Test>]
+    let ``Absent inner exceptions have no label and retain the stored value`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed"))
+        let expected = $"Exception: {response.``exception``}{Environment.NewLine}{Environment.NewLine}"
+        Assert.That(response.ToString(), Is.EqualTo expected)
+        Assert.That(({ response with innerException = null }).ToString(), Is.EqualTo expected)
+        use json = JsonDocument.Parse(serialize response)
+        Assert.That(json.RootElement.GetProperty("innerException").GetString(), Is.EqualTo "null")
+
+    /// A real exception whose message is the word null still has a cause to display.
+    [<Test>]
+    let ``Present inner exceptions keep their complete text`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed", Exception("null")))
+
+        let expected =
+            $"Exception: {response.``exception``}{Environment.NewLine}{Environment.NewLine}Inner exception: {response.innerException}{Environment.NewLine}"
+
+        Assert.That(response.ToString(), Is.EqualTo expected)
+        Assert.That(response.innerException, Does.StartWith "Message: null")
+
+    /// The inner exception belongs under its own label, after the outer message.
+    [<Test>]
+    let ``Exception text identifies the inner exception`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed", Exception("File missing")))
+        let text = response.ToString()
+        Assert.That(text, Does.StartWith("Exception: Message: Read failed"))
+        Assert.That(text, Does.Contain("Inner exception: Message: File missing"))
+
 /// Checks the case names used for CLI option validation and the names formatted from union values.
 [<Parallelizable(ParallelScope.All)>]
 module UnionCaseNamesTests =
@@ -536,7 +592,6 @@ module UnionCaseNamesTests =
             [| typeof<SearchVisibility>; SearchVisibility.Names |]
             [| typeof<ReferenceType>; ReferenceType.Names |]
             [| typeof<RepositoryType>; RepositoryType.Names |]
-            [| typeof<RepositoryStatus>; RepositoryStatus.Names |]
             [| typeof<BranchPromotionMode>; BranchPromotionMode.Names |]
             [| typeof<ConflictResolutionPolicy>; ConflictResolutionPolicy.Names |]
             [| typeof<ReminderTypes>; ReminderTypes.Names |]

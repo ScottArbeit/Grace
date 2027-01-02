@@ -649,18 +649,14 @@ module CommandOutputContract =
             "repository.create", typeof<string>
             "repository.delete", typeof<string>
             "repository.set-allows-large-files", typeof<string>
-            "repository.set-anonymous-access", typeof<string>
             "repository.set-checkpoint-days", typeof<string>
             "repository.set-conflict-resolution-policy", typeof<string>
-            "repository.set-default-server-api-version", typeof<string>
             "repository.set-description", typeof<string>
             "repository.set-diff-cache-days", typeof<string>
             "repository.set-directory-version-cache-days", typeof<string>
             "repository.set-logical-delete-days", typeof<string>
             "repository.set-name", typeof<string>
-            "repository.set-record-saves", typeof<string>
             "repository.set-save-days", typeof<string>
-            "repository.set-status", typeof<string>
             "repository.set-visibility", typeof<string>
             "repository.undelete", typeof<string>
             "repository.get", typeof<Grace.Types.Repository.RepositoryDto>

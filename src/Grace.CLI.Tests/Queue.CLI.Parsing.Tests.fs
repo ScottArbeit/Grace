@@ -26,25 +26,31 @@ module QueueCommandParsingTests =
                 repositoryId.ToString()
             |]
 
-    /// Verifies that queue enqueue accepts numeric work item identifier.
-    [<Test>]
-    let ``queue enqueue accepts numeric work item identifier`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIds
-                    [|
-                        "queue"
-                        "enqueue"
-                        "--branch-id"
-                        branchId.ToString()
-                        "--promotion-set"
-                        Guid.NewGuid().ToString()
-                        "--work"
-                        "42"
-                    |]
-            )
+    /// Check the supported command and each retired spelling without invoking the handler.
+    [<TestCase("--work")>]
+    [<TestCase("--work-item-id")>]
+    [<TestCase("-w")>]
+    let ``queue enqueue rejects retired work item options`` (name: string) =
+        let args =
+            withIds
+                [|
+                    "queue"
+                    "enqueue"
+                    "--branch-id"
+                    branchId.ToString()
+                    "--promotion-set"
+                    "db51f945-2443-4a4e-a7c6-525dceef293d"
+                |]
 
-        parseResult.Errors.Count |> should equal 0
+        let root = GraceCommand.fullRootCommand.Value
+        root.Parse(args).Errors.Count |> should equal 0
+        let result = root.Parse(Array.append args [| name; "42" |])
+
+        Assert.That(
+            result.Errors
+            |> Seq.exists (fun error -> error.Message.Contains($"Unrecognized command or argument '{name}'")),
+            Is.True
+        )
 
     /// Verifies that enqueue without a PromotionSet stops at parsing and names the option to add.
     [<Test>]

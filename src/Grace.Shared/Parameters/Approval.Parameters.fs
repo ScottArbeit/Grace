@@ -25,11 +25,7 @@ module Approval =
         member val public Name = String.Empty with get, set
         member val public Subject = String.Empty with get, set
         member val public RequiredResponder = String.Empty with get, set
-        member val public NotificationUrl = String.Empty with get, set
-        member val public NotificationUrlSafety = OutboundUrlSafety.PublicHttps with get, set
-        member val public AcknowledgeUnsafeLocalDevelopment = false with get, set
         member val public TimeoutSeconds: Nullable<int> = Nullable() with get, set
-        member val public OnTimeout = ApprovalTimeoutAction.Reject with get, set
 
     /// Parameters for /approval/policy/list.
     type ListApprovalPoliciesParameters() =

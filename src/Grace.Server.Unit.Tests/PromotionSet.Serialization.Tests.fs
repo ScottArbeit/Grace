@@ -584,6 +584,9 @@ type PromotionSetSerializationTests() =
                         BinaryConflictRequiresManualOverride
                         ConflictsNotAllowedByPolicy step.StepId
                         ModelResolutionFailed step.StepId
+                        ModelApiKeyEnvVarMissing step.StepId
+                        ModelInputTooLong(step.StepId, 2)
+                        StoredVersionRequired step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
                         SavedProposalUnavailable step.StepId
@@ -700,6 +703,8 @@ type PromotionSetSerializationTests() =
       TestCase("changed-content");
       TestCase("three");
       TestCase("nested");
+      TestCase("metadata-error");
+      TestCase("upload-error");
       TestCase("mixed");
       TestCase("count");
       TestCase("escaped");
@@ -887,9 +892,16 @@ type PromotionSetSerializationTests() =
                         <| ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
                             if methodInfo.Name = "Get" then
                                 box (Task.FromResult reportMetadata)
-                            else
+                            elif methodInfo.Name = "Handle" then
                                 reports <- reports + 1
-                                failwith "Report unavailable")
+
+                                match scenario with
+                                | "metadata-error" -> box (Task.FromResult<GraceResult<string>>(Error(GraceError.Create "Metadata rejected" "first")))
+                                // Unknown storage gives the real upload helper an empty URI before any network access.
+                                | "upload-error" -> box (Task.FromResult<GraceResult<string>>(Ok(GraceReturnValue.Create "Created" "first")))
+                                | _ -> failwith "Report unavailable"
+                            else
+                                failwith methodInfo.Name)
                     )
                 else
                     failwith kind.Name)
@@ -1292,15 +1304,29 @@ type PromotionSetSerializationTests() =
 
                         Assert.That(reads, Is.EqualTo 6)
                         reportMetadata <- Some { metadata with RepositoryId = Guid.NewGuid() }
-                        let! foreign, _, _ = read "" CancellationToken.None
+                        let! foreign, foreignStatus, _ = read "" CancellationToken.None
+                        Assert.That(foreignStatus, Is.EqualTo "Unavailable")
                         Assert.That(foreign, Is.EqualTo nested.Value.Entries)
                         Assert.That(downloads, Is.EqualTo 2)
                         reportMetadata <- Some metadata
                         reportBlock <- "older"
-                        let! stale, _, _ = read "" CancellationToken.None
+                        let! stale, staleStatus, _ = read "" CancellationToken.None
+                        Assert.That(staleStatus, Is.EqualTo "Unavailable")
                         Assert.That(stale, Is.EqualTo nested.Value.Entries)
                         readable <- false
-                        let! recovered, _, _ = read "" CancellationToken.None
+
+                        // The summary records the link. Only a detail read checks the payload.
+                        let downloadsBeforeSummary = downloads
+
+                        let! _, summaryStatus, _ =
+                            (restarted :?> Grace.Actors.PromotionSet.PromotionSetActor)
+                                .ReadInventory({ request with PageSize = 0 }, details, "first", Some reportId, download, CancellationToken.None)
+
+                        Assert.That(summaryStatus, Is.EqualTo "Saved")
+                        Assert.That(downloads, Is.EqualTo downloadsBeforeSummary)
+                        let! recovered, recoveredStatus, _ = read "" CancellationToken.None
+                        Assert.That(downloads, Is.EqualTo(downloadsBeforeSummary + 1))
+                        Assert.That(recoveredStatus, Is.EqualTo "Unavailable")
                         Assert.That(recovered, Is.EqualTo nested.Value.Entries)
                         Assert.That(reads, Is.EqualTo 24)
                         let! _, _, recovery = read "" (CancellationToken true)
@@ -1309,70 +1335,105 @@ type PromotionSetSerializationTests() =
                         Assert.That(recursiveReads, Is.EqualTo previousRecursive)
                         inspectOnly <- false
 
+                    /// Run the Get handler against the active in-memory actor.
+                    let invoke (expectedStatus: int) allowed inspection =
+                        task {
+                            use activity = new Diagnostics.Activity("inspect")
+                            activity.Start() |> ignore
+
+                            let evaluator =
+                                { new IGracePermissionEvaluator with
+                                    member _.CheckForRouteAsync(_, _, _, _) = failwith "route"
+                                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
+                                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
+
+                                    member _.CheckAsync(_, _, op, resource) =
+                                        Assert.That(
+                                            resource,
+                                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(current.OwnerId, current.OrganizationId, repo))
+                                        )
+
+                                        let decision =
+                                            if allowed && op = Grace.Types.Authorization.Operation.RepositoryRead then
+                                                Grace.Types.Authorization.Allowed "read"
+                                            else
+                                                Grace.Types.Authorization.Denied "no access"
+
+                                        Task.FromResult(Decided decision)
+                                }
+
+                            use services =
+                                ServiceCollection()
+                                    .AddGiraffe()
+                                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                                    .BuildServiceProvider()
+
+                            let context = DefaultHttpContext()
+                            context.RequestServices <- services
+                            context.Request.Method <- "POST"
+                            context.Request.Path <- PathString "/promotion-set/get"
+                            context.Request.ContentType <- "application/json"
+                            context.Items[Constants.CorrelationId] <- "inspect"
+
+                            context.Items[nameof GraceIds] <-
+                                { GraceIds.Default with
+                                    OwnerId = current.OwnerId
+                                    OrganizationId = current.OrganizationId
+                                    RepositoryId = repo
+                                    RepositoryIdString = string repo
+                                    OwnerIdString = string current.OwnerId
+                                    OrganizationIdString = string current.OrganizationId
+                                    CorrelationId = "inspect"
+                                }
+
+                            let parameters = Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string id, ConflictInspection = inspection)
+                            context.Request.Body <- new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                            use output = new IO.MemoryStream()
+                            context.Response.Body <- output
+                            let! _ = Grace.Server.PromotionSet.Get earlyReturn context
+                            let body = Text.Encoding.UTF8.GetString(output.ToArray())
+                            Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
+                            return body
+                        }
+
+
+                    /// Read the saved block through the handler, including its reconstructed paths.
+                    let inspect block =
+                        task {
+                            let! body = invoke 200 true (Some { request with BlockedCorrelationId = block })
+                            use response = JsonDocument.Parse body
+                            let report = response.RootElement.GetProperty("Properties").GetProperty("ConflictInspection")
+                            let page = report.Deserialize<ConflictInspection>(Constants.JsonSerializerOptions)
+                            Assert.That(page.PromotionSetId, Is.EqualTo id)
+                            Assert.That(page.BlockedCorrelationId, Is.EqualTo block)
+                            Assert.That(page.StepId, Is.EqualTo details.StepId)
+                            Assert.That(page.ReportStatus, Is.EqualTo "Not saved")
+                            Assert.That(page.Complete, Is.True)
+                            Assert.That(page.Entries |> List.map (fun entry -> string entry.RelativePath), Is.EqualTo paths)
+                        }
+
+                    if scenario = "metadata-error" || scenario = "upload-error" then
+                        let operation =
+                            if scenario = "metadata-error" then
+                                "Failed to persist conflict artifact metadata"
+                            else
+                                "Conflict artifact metadata was created but payload upload failed"
+
+                        let failures =
+                            warnings
+                            |> Seq.filter (fun message -> message.Contains(operation))
+                            |> Seq.toArray
+
+                        Assert.That(failures.Length, Is.EqualTo(1), operation)
+                        Assert.That(failures[0], Does.Contain(string id))
+                        active <- restarted
+
+                        do! inspect "first"
+
                     if scenario = "three" then
                         active <- restarted
                         let before = document.Document.Value
-
-                        let invoke (expectedStatus: int) allowed inspection =
-                            task {
-                                use activity = new Diagnostics.Activity("inspect")
-                                activity.Start() |> ignore
-
-                                let evaluator =
-                                    { new IGracePermissionEvaluator with
-                                        member _.CheckForRouteAsync(_, _, _, _) = failwith "route"
-                                        member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
-                                        member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
-
-                                        member _.CheckAsync(_, _, op, resource) =
-                                            Assert.That(
-                                                resource,
-                                                Is.EqualTo(Grace.Types.Authorization.Resource.Repository(current.OwnerId, current.OrganizationId, repo))
-                                            )
-
-                                            let decision =
-                                                if allowed && op = Grace.Types.Authorization.Operation.RepositoryRead then
-                                                    Grace.Types.Authorization.Allowed "read"
-                                                else
-                                                    Grace.Types.Authorization.Denied "no access"
-
-                                            Task.FromResult(Decided decision)
-                                    }
-
-                                use services =
-                                    ServiceCollection()
-                                        .AddGiraffe()
-                                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                                        .AddSingleton<IGracePermissionEvaluator>(evaluator)
-                                        .BuildServiceProvider()
-
-                                let context = DefaultHttpContext()
-                                context.RequestServices <- services
-                                context.Request.Method <- "POST"
-                                context.Request.Path <- PathString "/promotion-set/get"
-                                context.Request.ContentType <- "application/json"
-                                context.Items[Constants.CorrelationId] <- "inspect"
-
-                                context.Items[nameof GraceIds] <-
-                                    { GraceIds.Default with
-                                        OwnerId = current.OwnerId
-                                        OrganizationId = current.OrganizationId
-                                        RepositoryId = repo
-                                        RepositoryIdString = string repo
-                                        OwnerIdString = string current.OwnerId
-                                        OrganizationIdString = string current.OrganizationId
-                                        CorrelationId = "inspect"
-                                    }
-
-                                let parameters = Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string id, ConflictInspection = inspection)
-                                context.Request.Body <- new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
-                                use output = new IO.MemoryStream()
-                                context.Response.Body <- output
-                                let! _ = Grace.Server.PromotionSet.Get earlyReturn context
-                                let body = Text.Encoding.UTF8.GetString(output.ToArray())
-                                Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
-                                return body
-                            }
 
                         reads <- 0
                         let! ordinary = invoke 200 false Option.None
@@ -1417,9 +1478,11 @@ type PromotionSetSerializationTests() =
                         Assert.That(reads, Is.EqualTo 3)
                         reads <- 0
                         let! summary = restarted.InspectConflicts { request with PageSize = 0 } "summary"
+                        Assert.That(summary.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(summary.Value.ReturnedCount, Is.EqualTo 100)
                         Assert.That(reads, Is.Zero)
                         let! page = restarted.InspectConflicts request "inspect"
+                        Assert.That(page.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(reads, Is.EqualTo 3)
                         let! tail = restarted.InspectConflicts { request with Offset = page.Value.NextOffset.Value } "next"
 
@@ -1429,6 +1492,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(detail.Value.Entries.Head.AccumulatedSha256.Value, Is.EqualTo(String.replicate 64 "e"))
                         unavailable <- true
                         let! partial = restarted.InspectConflicts request "missing"
+                        Assert.That(partial.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(partial.Value.Complete, Is.False)
                         Assert.That(partial.Value.AvailableCount, Is.EqualTo 100)
                         Assert.That(partial.Value.Recovery.Value, Does.Contain("accumulated"))
@@ -1439,6 +1503,10 @@ type PromotionSetSerializationTests() =
                     let! stale = restarted.InspectConflicts request "stale"
                     Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+
+                    if scenario = "metadata-error" || scenario = "upload-error" then
+                        Assert.That(reports, Is.EqualTo 2)
+                        do! inspect "retry"
 
                     if scenario = "nested" then
                         // Neither inspection nor recomputation may pick a winner from colliding siblings.

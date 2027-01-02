@@ -22,7 +22,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Stric
 from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import UUID
 from grace_sdk._generated.openapi.models.object_storage_provider import ObjectStorageProvider
-from grace_sdk._generated.openapi.models.repository_status import RepositoryStatus
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility
 from typing import Optional, Set
 from typing_extensions import Self
@@ -43,13 +42,11 @@ class RepositoryDto(BaseModel):
     storage_container_name: Optional[StrictStr] = Field(default=None, alias="StorageContainerName")
     repository_type: Optional[RepositoryVisibility] = Field(default=None, alias="RepositoryType")
     repository_visibility: Optional[RepositoryVisibility] = Field(default=None, alias="RepositoryVisibility")
-    repository_status: Optional[RepositoryStatus] = Field(default=None, alias="RepositoryStatus")
     branches: Optional[List[StrictStr]] = Field(default=None, alias="Branches")
-    default_server_api_version: Optional[StrictStr] = Field(default=None, alias="DefaultServerApiVersion")
     default_branch_name: Optional[StrictStr] = Field(default=None, alias="DefaultBranchName")
     save_days: Optional[Union[StrictFloat, StrictInt]] = Field(default=None, alias="SaveDays")
     checkpoint_days: Optional[Union[StrictFloat, StrictInt]] = Field(default=None, alias="CheckpointDays")
-    __properties: ClassVar[List[str]] = ["Class", "RepositoryId", "OwnerId", "OrganizationId", "RepositoryName", "ObjectStorageProvider", "StoragePoolId", "StorageAccountName", "StorageContainerName", "RepositoryType", "RepositoryVisibility", "RepositoryStatus", "Branches", "DefaultServerApiVersion", "DefaultBranchName", "SaveDays", "CheckpointDays"]
+    __properties: ClassVar[List[str]] = ["Class", "RepositoryId", "OwnerId", "OrganizationId", "RepositoryName", "ObjectStorageProvider", "StoragePoolId", "StorageAccountName", "StorageContainerName", "RepositoryType", "RepositoryVisibility", "Branches", "DefaultBranchName", "SaveDays", "CheckpointDays"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -113,9 +110,7 @@ class RepositoryDto(BaseModel):
             "StorageContainerName": obj.get("StorageContainerName"),
             "RepositoryType": obj.get("RepositoryType"),
             "RepositoryVisibility": obj.get("RepositoryVisibility"),
-            "RepositoryStatus": obj.get("RepositoryStatus"),
             "Branches": obj.get("Branches"),
-            "DefaultServerApiVersion": obj.get("DefaultServerApiVersion"),
             "DefaultBranchName": obj.get("DefaultBranchName"),
             "SaveDays": obj.get("SaveDays"),
             "CheckpointDays": obj.get("CheckpointDays")

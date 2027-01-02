@@ -22,8 +22,6 @@ pub enum PromotionSetApprovalState {
     Approved,
     #[serde(rename = "rejected")]
     Rejected,
-    #[serde(rename = "expired")]
-    Expired,
     #[serde(rename = "stale")]
     Stale,
 
@@ -36,7 +34,6 @@ impl std::fmt::Display for PromotionSetApprovalState {
             Self::Pending => write!(f, "pending"),
             Self::Approved => write!(f, "approved"),
             Self::Rejected => write!(f, "rejected"),
-            Self::Expired => write!(f, "expired"),
             Self::Stale => write!(f, "stale"),
         }
     }

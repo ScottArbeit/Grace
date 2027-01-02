@@ -142,14 +142,10 @@
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
         RepositoryVisibility:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility
-        RepositoryStatus:
-          $ref: Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryStatus
         Branches:
           type: array
           items:
             $ref: Shared.Components.OpenAPI.yaml#/components/schemas/BranchName
-        DefaultServerApiVersion:
-          type: string
         DefaultBranchName:
           $ref: Shared.Components.OpenAPI.yaml#/components/schemas/BranchName
         SaveDays:
