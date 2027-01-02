@@ -1,6 +1,8 @@
 namespace Grace.Server.Tests
 
 open Azure.Storage
+open Grace.Server.Security
+open Giraffe
 open Azure.Storage.Blobs
 open Grace.Actors.Interfaces
 open Grace.Actors.PromotionSet
@@ -56,7 +58,7 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
             let written = body.ToArray()
             response.Headers.ETag <- "\"1\""
             response.Headers.LastModified <- "Thu, 01 Jan 2026 00:00:00 GMT"
-            response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
+            response.Headers["x-ms-blob-type"] <- "BlockBlob"
 
             match context.Request.Method, blobs.TryGetValue path with
             | "PUT", _ ->
@@ -67,15 +69,16 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
                 | "blocklist" ->
                     let list = Xml.Linq.XDocument.Load(new MemoryStream(written))
 
-                    blobs[path] <- list.Root.Elements()
-                                   |> Seq.map (fun block -> blocks[$"{path}?{block.Value}"])
-                                   |> Array.concat
+                    blobs[path] <-
+                        list.Root.Elements()
+                        |> Seq.map (fun block -> blocks[$"{path}?{block.Value}"])
+                        |> Array.concat
                 | _ -> blobs[path] <- written
 
                 response.StatusCode <- 201
             | _, (false, _) ->
                 response.StatusCode <- 404
-                response.Headers[ "x-ms-error-code" ] <- "BlobNotFound"
+                response.Headers["x-ms-error-code"] <- "BlobNotFound"
             | "HEAD", (_, blob) -> response.ContentLength <- blob.LongLength
             | "GET", (_, blob) ->
                 let range =
@@ -99,7 +102,7 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
         :> Task
 
     /// Starts the server on a free loopback port.
-    static member Start() =
+    static member Start(?observe: HttpContext -> unit) =
         task {
             let blobs = ConcurrentDictionary<string, byte array>()
             let blocks = ConcurrentDictionary<string, byte array>()
@@ -107,7 +110,13 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
             builder.Logging.ClearProviders() |> ignore
             let app = builder.Build()
             app.Urls.Add "http://127.0.0.1:0"
-            app.Run(RequestDelegate(fun context -> InMemoryBlobServer.Answer(blobs, blocks, context)))
+
+            app.Run(
+                RequestDelegate(fun context ->
+                    observe |> Option.iter (fun record -> record context)
+                    InMemoryBlobServer.Answer(blobs, blocks, context))
+            )
+
             do! app.StartAsync()
             return new InMemoryBlobServer(app, blobs)
         }
@@ -120,7 +129,8 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer) =
+type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse) =
+    let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
     let mutable repository =
@@ -155,14 +165,13 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         )
 
     let promotionSetDocument: StoredGrainDocument<List<StoredPromotionSetEvent>> = jsonDocument ()
+    let artifacts = Dictionary<ArtifactId, Grace.Types.Artifact.ArtifactMetadata>()
 
     /// The SHA-256 and BLAKE3 hashes of a file's text.
     let hashes (text: string) =
         use stream = new MemoryStream(Encoding.UTF8.GetBytes text)
 
-        (computeHashesForFile stream "file")
-            .GetAwaiter()
-            .GetResult()
+        (computeHashesForFile stream "file").GetAwaiter().GetResult()
 
     let parentOf (path: string) =
         match path.LastIndexOf '/' with
@@ -173,11 +182,57 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
     let dispatch (grain: obj) (methodInfo: Reflection.MethodInfo) (arguments: obj array) =
         try
             methodInfo.Invoke(grain, arguments)
-        with
-        | :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+        with :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
+            raise ex.InnerException
+
+    /// Simulate a restart with the saved events but no report metadata in the test repository.
+    member _.ForgetReports() = artifacts.Clear()
+
+    /// A scripted reply from the test Artifact actor, before it records any metadata.
+    member val AcceptReports = true with get, set
+
+    /// Select the Repository's comparison lifetime without changing its saved files.
+    member _.DiffCacheDays
+        with set days = repository <- { repository with DiffCacheDays = days }
+
+    /// Read the saved report bytes without going through the actor's inspection projection.
+    member _.Report(id) =
+        let path = artifacts[id].BlobPath
+        Encoding.UTF8.GetString(blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{path}"])
+
+    /// Scores each proposal separately when a test needs mixed confidence in one step.
+    member val ScoreProposal: string -> float = fun _ -> 0.9 with get, set
+
+    /// Seed the raw Artifact separately from the compressed file that the actor must save.
+    member _.SupplyOverride(bytes: byte array) =
+        let id = Guid.NewGuid()
+        let path = $"overrides/{id}"
+        blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{path}"] <- Array.copy bytes
+
+        artifacts[id] <-
+            { Grace.Types.Artifact.ArtifactMetadata.Default with
+                ArtifactId = id
+                RepositoryId = repository.RepositoryId
+                BlobPath = path
+                Size = bytes.LongLength
+            }
+
+        id
+
+    /// Read the text payload named by the computed FileVersion.
+    member _.ReadTextBytes(file: FileVersion) =
+        let bytes = blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"]
+        use stream = new MemoryStream(bytes)
+        use zip = new GZipStream(stream, CompressionMode.Decompress)
+        use content = new MemoryStream()
+        zip.CopyTo content
+        content.ToArray()
 
     /// The Promotion that the receiving Branch currently holds.
     member val Main = ReferenceDto.Default with get, set
+
+    /// Observe actual Reference calls, including a read that would fail before returning a value.
+    member val OnReferenceRead: ReferenceId -> unit = ignore with get, set
 
     /// The PromotionSet's saved events.
     member _.PromotionSetDocument = promotionSetDocument
@@ -217,9 +272,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 use zip = new GZipStream(stored, CompressionLevel.Fastest, true)
                 zip.Write(bytes, 0, bytes.Length)
 
-            blobServer.Blobs[
-                $"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"
-            ] <- stored.ToArray()
+            blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{StorageKeys.wholeFileContentObjectKey file}"] <- stored.ToArray()
 
             uploadedFiles[(path, text)] <- file
             file
@@ -230,7 +283,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         let rec withParents path =
             seq {
                 yield path
-                if path <> "." then yield! withParents (parentOf path)
+
+                if path <> "." then
+                    yield! withParents (parentOf path)
             }
 
         let childPaths =
@@ -243,11 +298,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             |> Array.groupBy parentOf
             |> dict
 
-        let filesByPath =
-            tree
-            |> Seq.toArray
-            |> Array.groupBy (fun item -> parentOf item.Key)
-            |> dict
+        let filesByPath = tree |> Seq.toArray |> Array.groupBy (fun item -> parentOf item.Key) |> dict
 
         let itemsAt path (items: IDictionary<string, 'T array>) =
             match items.TryGetValue path with
@@ -275,10 +326,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                         path
                         sha256
                         blake3
-                        (List<DirectoryVersionId>(
-                            children
-                            |> Seq.map (fun child -> child.DirectoryVersionId)
-                        ))
+                        (List<DirectoryVersionId>(children |> Seq.map (fun child -> child.DirectoryVersionId)))
                         (List<FileVersion> files)
                         (files |> Array.sumBy (fun file -> file.Size))
 
@@ -375,19 +423,17 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 let document = this.DocumentFor id
 
                 let relationships =
-                    ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                    ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                         failwith $"Unexpected relationship call {methodInfo.Name}.")
 
                 let actor = Grace.Actors.DirectoryVersion.DirectoryVersionActor(document.Activate(), relationships)
                 let grainId = GrainId.Create(GrainType.Create "directoryversion", GrainIdKeyExtensions.CreateGuidKey id)
                 ActorTestHarness.attachGrain actor grainId factory ignore
 
-                (actor.OnActivateAsync CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+                (actor.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                 let grain =
-                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (dispatch actor)
+                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(dispatch actor)
                     |> ActorTestHarness.turnGated<IGatedDirectoryVersionActor> (SimulatedGrainTurns(string id, TimeSpan.FromSeconds 60.0)) grainId
 
                 grains[id] <- grain
@@ -407,7 +453,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 60.0)
 
             if kind = typeof<IBranchActor> then
-                ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetLatestPromotion" -> box (Task.FromResult ReferenceDto.Default)
                     | "Get" -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = this.Main })
@@ -415,20 +461,37 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                 |> box
             elif kind = typeof<IRepositoryActor> then
-                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult repository))
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ -> box (Task.FromResult repository))
                 |> ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                 |> box
             elif kind = typeof<IReferenceActor> then
-                ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ -> box (Task.FromResult references[key]))
+                ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ ->
+                    this.OnReferenceRead key
+                    box (Task.FromResult references[key]))
                 |> ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                 |> box
             elif kind = typeof<IReminderActor> then
-                ActorTestHarness.dispatchProxy<IReminderActor> (fun _ _ -> box Task.CompletedTask)
+                ActorTestHarness.dispatchProxy<IReminderActor>(fun _ _ -> box Task.CompletedTask)
                 |> ActorTestHarness.turnGated<IGatedReminderActor> turns grainId
                 |> box
             elif kind = typeof<IArtifactActor> then
-                ActorTestHarness.dispatchProxy<IArtifactActor> (fun _ _ ->
-                    box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>)))
+                ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo args ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        box (
+                            Task.FromResult(
+                                artifacts.TryGetValue key
+                                |> function
+                                    | true, metadata -> Some metadata
+                                    | _ -> Option.None
+                            )
+                        )
+                    | "Handle" when not this.AcceptReports -> box (Task.FromResult(Error(GraceError.Create "Report unavailable" "test"): GraceResult<string>))
+                    | "Handle" ->
+                        let command = unbox<Grace.Types.Artifact.ArtifactCommand> args[0]
+                        artifacts.Add(key, command.ToCreated().ToMetadata())
+                        box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>))
+                    | name -> failwith $"Unexpected Artifact call {name}.")
                 |> ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
                 |> box
             else
@@ -438,7 +501,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             ActorTestHarness.grainFactory (fun kind key ->
                 let key = unbox<Guid> key
 
-                if kind = typeof<IDirectoryVersionActor> then
+                if kind = typeof<IPromotionSetActor> && key = promotionSetId then
+                    box active
+                elif kind = typeof<IDirectoryVersionActor> then
                     box (this.DirectoryVersionGrain(key, factory.Value))
                 else
                     standIn key kind)
@@ -449,17 +514,28 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 member _.ProviderName = "test"
 
                 member _.SuggestResolution request =
-                    let resolution =
-                        match request.OursContent, request.TheirsContent with
-                        | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
-                        | _ -> Option.None
+                    match suggest with
+                    | Some answer -> Task.FromResult(Ok(answer request))
+                    | Option.None ->
+                        let resolution =
+                            match request.OursContent, request.TheirsContent with
+                            | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
+                            | _ -> Option.None
 
-                    Task.FromResult(Ok { ProposedContent = resolution; ShouldDelete = resolution.IsNone; Confidence = 0.9; Explanation = Option.None })
+                        Task.FromResult(
+                            Ok
+                                {
+                                    ProposedContent = resolution
+                                    ShouldDelete = resolution.IsNone
+                                    Confidence = this.ScoreProposal request.FilePath
+                                    Explanation = Option.None
+                                }
+                        )
             }
 
         /// Answers the newest DirectoryVersion for a path, and no Promotions, so the Branch's BasedOn supplies main.
         let database =
-            Grace.Server.Unit.Tests.RecordingReferenceContainer (fun query _ ->
+            Grace.Server.Unit.Tests.RecordingReferenceContainer(fun query _ ->
                 let path =
                     query.GetQueryParameters()
                     |> Seq.tryPick (fun struct (name, value) -> if name = "@relativePath" then Some(string value) else Option.None)
@@ -467,16 +543,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 lock gate (fun () ->
                     match path with
                     | Some path when newestByPath.ContainsKey path ->
-                        let events =
-                            documents[newestByPath[path]]
-                                .Activate()
-                                .State.ToArray()
+                        let events = documents[newestByPath[path]].Activate().State.ToArray()
 
-                        [
-                            [|
-                                box (Grace.Actors.Services.DirectoryVersionEventValue(State = events))
-                            |]
-                        ]
+                        [ [| box (Grace.Actors.Services.DirectoryVersionEventValue(State = events)) |] ]
                     | _ -> [ Array.empty ]))
 
         ActorTestHarness.withActorContext factory.Value (fun () ->
@@ -486,10 +555,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 let previousServices = Grace.Actors.Context.hostServiceProvider
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                use services =
-                    ServiceCollection()
-                        .AddSingleton<IConflictResolutionModelProvider>(model)
-                        .BuildServiceProvider()
+                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(model).BuildServiceProvider()
 
                 try
                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -513,6 +579,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                                     Option.None
                                 )
                             Metadata = EventMetadata.New "create" "alice"
+                            RecomputeIdentity = Skippable.Skip
                             BlockedDetails = Skippable.Skip
                         }
 
@@ -525,13 +592,88 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                     Grace.Actors.Context.setHostServiceProvider previousServices
             })
 
+    /// Submit a serialized decision list through the real handler with a public PromotionSet and no admin rights.
+    member _.ResolveThroughHttp(actor: IPromotionSetActor, id: string, stepId: Guid, blockedId: string, decisions, expectedStatus: int) =
+        task {
+            use activity = new Diagnostics.Activity("resolve")
+            activity.Start() |> ignore
+
+            let evaluator =
+                { new IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route lookup"
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility lookup"
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup"
+
+                    member _.CheckAsync(_, _, op, resource) =
+                        Assert.That(op, Is.EqualTo Grace.Types.Authorization.Operation.RepositoryAdmin)
+
+                        Assert.That(
+                            resource,
+                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId))
+                        )
+
+                        Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString $"/promotion-set/{promotionSetId}/resolve-conflicts"
+            context.Request.ContentType <- "application/json"
+            context.Items[Constants.CorrelationId] <- id
+
+            context.Items[nameof GraceIds] <-
+                { GraceIds.Default with
+                    OwnerId = repository.OwnerId
+                    OrganizationId = repository.OrganizationId
+                    RepositoryId = repository.RepositoryId
+                    OwnerIdString = string repository.OwnerId
+                    OrganizationIdString = string repository.OrganizationId
+                    RepositoryIdString = string repository.RepositoryId
+                    CorrelationId = id
+                }
+
+            let parameters =
+                Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                    PromotionSetId = string promotionSetId,
+                    StepId = string stepId,
+                    BlockedCorrelationId = blockedId,
+                    Decisions = decisions
+                )
+
+            use input = new MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+            use output = new MemoryStream()
+            context.Request.Body <- input
+            context.Response.Body <- output
+            let! _ = Grace.Server.PromotionSet.ResolveConflicts promotionSetId earlyReturn context
+            Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus)
+            let body = Encoding.UTF8.GetString(output.ToArray())
+            let! current = actor.Get "read"
+
+            if expectedStatus = 400 then
+                let error = Utilities.deserialize<GraceError> body
+                Assert.That(error.Error, Is.EqualTo(ProposalRejected(stepId, "A.txt").Message))
+                Assert.That(error.CorrelationId, Is.EqualTo id)
+                return Error error, current
+            else
+                return Ok(Utilities.deserialize<GraceReturnValue<string>> body), current
+        }
+
     /// Starts a PromotionSet activation from its saved events, as a restart does.
     member _.ActivatePromotionSet(factory: IGrainFactory) =
         task {
             let actor = PromotionSetActor(promotionSetDocument.Activate())
             ActorTestHarness.attachGrain actor (GrainId.Create("promotionset", string promotionSetId)) factory ignore
             do! actor.OnActivateAsync CancellationToken.None
-            return actor :> IPromotionSetActor
+            active <- actor :> IPromotionSetActor
+            return active
         }
 
 /// One Promotion in a generated case: its tree and the Promotion its own change starts from.
@@ -564,8 +706,7 @@ module RecomputeCases =
                  | 1 when path.Contains '/' ->
                      let removed = path[.. path.LastIndexOf '/']
 
-                     tree
-                     |> Map.filter (fun other _ -> not (other.StartsWith removed))
+                     tree |> Map.filter (fun other _ -> not (other.StartsWith removed))
                  | 2
                  | 3 -> tree.Add($"{path[.. path.LastIndexOf '/']}new{random.Next 3}/file{random.Next 3}.txt", text ())
                  | _ -> tree.Add(path, text ())))
@@ -576,9 +717,7 @@ module RecomputeCases =
         let promote (basedOn: PromotedTree option) tree =
             let root = repository.SaveTree(tree, random.Next 4 > 0)
 
-            let baseReference =
-                basedOn
-                |> Option.map (fun promotion -> promotion.Reference)
+            let baseReference = basedOn |> Option.map (fun promotion -> promotion.Reference)
 
             { Tree = tree; Base = basedOn; Reference = repository.Promote(root, baseReference) }
 
@@ -602,8 +741,7 @@ module RecomputeCases =
             ||> List.fold (fun earlier _ ->
                 let basedOn = if random.Next 4 = 0 then earlier[random.Next earlier.Length] else earlier.Head
 
-                promote (Some basedOn) (edit random basedOn.Tree)
-                :: earlier)
+                promote (Some basedOn) (edit random basedOn.Tree) :: earlier)
             |> List.rev
 
         let main =
@@ -629,15 +767,13 @@ module RecomputeCases =
     let applyChange allowConflicts (promotion: PromotedTree) (current: FileTexts) =
         let before = promotion.Base.Value.Tree
 
-        let paths =
-            Seq.append before.Keys promotion.Tree.Keys
-            |> Seq.distinct
+        let paths = Seq.append before.Keys promotion.Tree.Keys |> Seq.distinct
 
         (Some(current, false), paths)
         ||> Seq.fold (fun result path ->
             match result with
             | Option.None -> Option.None
-            | Some (tree, resolved) ->
+            | Some(tree, resolved) ->
                 let was, now, incoming = before.TryFind path, current.TryFind path, promotion.Tree.TryFind path
                 let set text = tree |> Map.change path (fun _ -> text)
 
@@ -670,9 +806,367 @@ module RecomputeCases =
         |> fst
         |> List.rev
 
+/// Checks the total time limit before a step can issue its first Reference read.
+type PromotionSetRecomputeBudgetTests() =
+
+    /// A failed read must never replace an expired budget. At the exact limit the read still runs.
+    [<TestCase(101L, 0, "Recompute exceeded total time budget (101 ms > 100 ms).")>]
+    [<TestCase(100L, 1, "Reference unavailable")>]
+    [<TestCase(99L, 1, "Reference unavailable")>]
+    member _.ChecksBudgetBeforeReadingProvenance(elapsed: int64, expectedReads: int, expectedReason: string) =
+        task {
+            let mutable reads = 0
+
+            // A Reference read would fail if the step started.
+            let hydrate () =
+                reads <- reads + 1
+                Task.FromResult(Error(GraceError.Create "Reference unavailable" "budget"))
+
+            let! result = hydrateWithinRecomputeBudget elapsed 100 "budget" hydrate
+            Assert.That(reads, Is.EqualTo(expectedReads))
+
+            match result with
+            | Error error -> Assert.That(error.Error, Is.EqualTo(expectedReason))
+            | Ok _ -> Assert.Fail("Expected the budget or the Reference read to fail.")
+        }
+
+    /// The first step consumes the budget. Only a computation still within the limit may read the second Promotion.
+    [<TestCase(11L, false)>]
+    [<TestCase(10L, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ChecksTotalBudgetBetweenSteps(firstStepMilliseconds: int64, expectSecondRead: bool) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+
+            // Each Promotion changes a different file, so both steps can complete without conflict.
+            let original = Map.ofList [ "a.txt", "old"; "b.txt", "old" ]
+
+            let main = repository.Promote(repository.SaveTree(original, true), Option.None)
+            let first = repository.Promote(repository.SaveTree(original.Add("a.txt", "first"), true), Some main)
+            let second = repository.Promote(repository.SaveTree(original.Add("b.txt", "second"), true), Some main)
+            repository.Main <- main
+            repository.AllowConflicts false
+
+            let inputs =
+                [ first; second ]
+                |> List.map (fun reference ->
+                    { BranchId = reference.BranchId; ReferenceId = reference.ReferenceId; DirectoryVersionId = reference.DirectoryId })
+                |> PromotionSetCommand.UpdateInputPromotions
+
+            let reads = ResizeArray<ReferenceId>()
+            let mutable elapsed = 0L
+
+            repository.OnReferenceRead <-
+                fun id ->
+                    reads.Add id
+
+                    if id = first.ReferenceId then
+                        elapsed <- firstStepMilliseconds
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let grain = actor :?> PromotionSetActor
+                        grain.RecomputeBudgetOverride <- Some(10, (fun () -> elapsed))
+                        let! answer = actor.Handle inputs (EventMetadata.New "budget" "alice")
+                        let document = repository.PromotionSetDocument
+                        let events = document.Activate().State
+
+                        let failures =
+                            events
+                            |> Seq.choose (fun stored ->
+                                match stored.Event with
+                                | PromotionSetEventType.RecomputeFailed(reason, _) -> Some reason
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(reads.Contains first.ReferenceId, Is.True)
+                        Assert.That(reads.Contains second.ReferenceId, Is.EqualTo(expectSecondRead))
+                        // InputPromotionsUpdated, RecomputeStarted and one terminal event.
+                        Assert.That(document.Writes, Is.EqualTo(3))
+
+                        let! reloaded = repository.ActivatePromotionSet factory
+                        let! dto = reloaded.Get "read-budget"
+
+                        if expectSecondRead then
+                            Assert.That(Result.isOk answer, Is.True, $"%A{answer}")
+                            Assert.That(failures, Is.Empty)
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                            Assert.That(dto.Steps.Length, Is.EqualTo(2))
+                        else
+                            let reason = "Recompute exceeded total time budget (11 ms > 10 ms)."
+                            Assert.That(Result.isError answer, Is.True)
+                            Assert.That(failures, Is.EqualTo([ reason ]))
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                            Assert.That(dto.StepsComputationError, Is.EqualTo(Some reason))
+                    })
+        }
+
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
+
+    /// A fresh activation must use the inspected report even if a second model answer would change the file.
+    [<TestCase("text")>]
+    [<TestCase("empty")>]
+    [<TestCase("delete")>]
+    [<TestCase("missing")>]
+    [<TestCase("override")>]
+    [<TestCase("threshold")>]
+    [<TestCase("retry")>]
+    [<TestCase("without inputs")>]
+    [<TestCase("cached")>]
+    [<TestCase("expired")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReviewedProposalSurvivesReactivation(scenario: string) =
+        task {
+            let reads = ConcurrentQueue<string>()
+            let reports = ConcurrentQueue<string>()
+
+            /// Count storage requests without capturing signed URLs.
+            let observe (context: HttpContext) =
+                if context.Request.Path.Value.Contains("grace-artifacts/") then
+                    reports.Enqueue context.Request.Method
+                elif context.Request.Method = "HEAD" then
+                    reads.Enqueue context.Request.Method
+
+            use! blobs = InMemoryBlobServer.Start(observe)
+            let path = "notes.txt"
+            let text = if scenario = "empty" then "" else "reviewed λ  \r\nsecond line\n"
+            let proposal = if scenario = "delete" then Option.None else Some text
+            let automatic = scenario = "threshold"
+            let mutable calls = 0
+
+            /// The second suggestion would delete reviewed text or replace a reviewed deletion.
+            let suggest (request: ConflictResolutionModelRequest) =
+                Assert.That(request.FilePath, Is.EqualTo path)
+                calls <- calls + 1
+
+                let answer =
+                    if calls = 1 then proposal
+                    elif proposal.IsSome then Option.None
+                    else Some "unreviewed"
+
+                { ProposedContent = answer; ShouldDelete = answer.IsNone; Confidence = (if automatic then 0.5 else 0.25); Explanation = Some "test" }
+
+            let repository = RecomputeRepository(blobs, suggest)
+
+            if scenario = "expired" then
+                repository.DiffCacheDays <- 0.0f
+
+            repository.AllowConflicts true
+
+            /// Keep a sibling so deleting the conflict must leave the rest of the tree intact.
+            let promote basedOn content = repository.Promote(repository.SaveTree(Map.ofList [ path, content; "keep.txt", "keep" ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            let inputKeys = blobs.Blobs.Keys |> Seq.toArray
+            let mutable reviewed = Option.None
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! first = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "blocked" "alice")
+                        Assert.That(Result.isOk first, Is.EqualTo automatic)
+                        Assert.That(calls, Is.EqualTo 1)
+                        // Only the model needs the three inputs. Writing the report must not fetch them again.
+                        Assert.That(reads.Count, Is.LessThanOrEqualTo 3)
+                        Assert.That(reports.ToArray(), Is.EqualTo [| "PUT" |])
+
+                        if not automatic then
+                            let! reader = repository.ActivatePromotionSet factory
+                            let! blocked = reader.Get "before"
+                            Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            let! events = reader.GetEvents "history"
+
+                            match (Seq.last events).Event with
+                            | PromotionSetEventType.Blocked(_, Some id) ->
+                                reviewed <- Some id
+                                let report = repository.Report id
+                                Assert.That(report, Does.Not.Contain "reviewed λ")
+                                Assert.That(report, Does.Not.Contain "second line")
+                                Assert.That(report, Does.Not.Contain "\"incoming\"")
+                            | _ -> Assert.Fail "Missing review report."
+
+                            if scenario = "without inputs" then
+                                for key in inputKeys do
+                                    blobs.Blobs.TryRemove key |> ignore
+
+                            let request = { Path = path; Offset = 0; PageSize = 0; BlockedCorrelationId = "" }
+                            let! inspected = reader.InspectConflicts request "inspect"
+                            let page = Option.get inspected
+                            Assert.That(page.ReportStatus, Is.EqualTo "Available")
+                            Assert.That(page.BlockedCorrelationId, Is.EqualTo "blocked")
+                            let entry = List.exactlyOne page.Entries
+                            Assert.That(entry.RelativePath, Is.EqualTo path)
+                            let observed = entry.Analysis.Value.ProposedResolution.Value
+                            Assert.That(observed.ModelResolution, Is.EqualTo "test")
+                            Assert.That(observed.Confidence, Is.EqualTo 0.25)
+
+                            if scenario = "without inputs" then
+                                Assert.That(entry.Analysis.Value.OriginalHunks, Is.Empty)
+                            else
+                                let hunk = List.exactlyOne entry.Analysis.Value.OriginalHunks
+                                Assert.That(hunk.OursContent, Is.EqualTo "main")
+                                Assert.That(hunk.TheirsContent, Is.EqualTo "incoming")
+
+                            let expected =
+                                proposal
+                                |> Option.map ConflictProposal.Text
+                                |> Option.defaultValue ConflictProposal.Delete
+
+                            Assert.That(Skippable.toOption observed.Proposal, Is.EqualTo(Some expected))
+
+                            if scenario = "cached" || scenario = "expired" then
+                                for key in inputKeys do
+                                    blobs.Blobs.TryRemove key |> ignore
+
+                                let! again = reader.InspectConflicts request "read-again"
+                                let restored = (List.exactlyOne again.Value.Entries).Analysis.Value
+                                Assert.That(restored.OriginalHunks.IsEmpty, Is.EqualTo((scenario = "expired")))
+                                Assert.That(restored.ProposedResolution, Is.EqualTo(Some observed))
+
+                            if scenario = "missing" then
+                                repository.ForgetReports()
+
+                            let replacement =
+                                if scenario = "override" then
+                                    Some(repository.SupplyOverride(Encoding.UTF8.GetBytes "manual"))
+                                else
+                                    Option.None
+
+                            let decision = { FilePath = path; Accepted = true; OverrideContentArtifactId = replacement; SelectedVersion = Skippable.Skip }
+                            reads.Clear()
+                            reports.Clear()
+                            let mutable blockId = page.BlockedCorrelationId
+
+                            if scenario = "retry" then
+                                repository.AcceptReports <- false
+
+                                let! refused =
+                                    reader.Handle
+                                        (PromotionSetCommand.ResolveConflicts(page.StepId, blockId, [ decision ]))
+                                        (EventMetadata.New "first-try" "alice")
+
+                                Assert.That(Result.isError refused, Is.True)
+                                repository.AcceptReports <- true
+                                let! restarted = repository.ActivatePromotionSet factory
+                                let! retry = restarted.InspectConflicts request "inspect-again"
+                                Assert.That(retry.Value.ReportStatus, Is.EqualTo "Available")
+                                Assert.That(retry.Value.Entries, Is.EqualTo page.Entries)
+                                blockId <- retry.Value.BlockedCorrelationId
+
+                            let! resolver = repository.ActivatePromotionSet factory
+
+                            let! result =
+                                resolver.Handle
+                                    (PromotionSetCommand.ResolveConflicts(page.StepId, blockId, [ decision ]))
+                                    (EventMetadata.New "resolve" "alice")
+
+                            match result with
+                            | Error error when scenario = "missing" -> Assert.That(error.Error, Does.Contain "saved conflict proposal is unavailable")
+                            | _ -> Assert.That(Result.isOk result && scenario <> "missing", Is.True, $"%A{result}")
+
+                        let! saved = repository.ActivatePromotionSet factory
+                        let! state = saved.Get "after"
+                        Assert.That(calls, Is.EqualTo 1)
+
+                        if scenario = "text" then
+                            Assert.That(reads, Is.Empty)
+                            Assert.That(reports.ToArray(), Is.EqualTo [| "GET"; "PUT" |])
+
+                        if scenario = "missing" then
+                            Assert.That(state.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        else
+                            Assert.That(state.Status, Is.EqualTo PromotionSetStatus.Ready)
+                            let step = List.exactlyOne state.Steps
+                            Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                            let record = repository.Report step.ConflictSummaryArtifactId.Value
+                            Assert.That(record, Does.Contain(string step.AppliedDirectoryVersionId))
+
+                            if not automatic then
+                                Assert.That(record, Does.Contain(string reviewed.Value))
+                                Assert.That(record, Does.Contain "alice")
+
+                            let files = (repository.Saved step.AppliedDirectoryVersionId).Files
+                            let names = files |> Seq.map (fun file -> file.RelativePath) |> Seq.toList
+
+                            if scenario = "delete" then
+                                Assert.That(names, Is.EqualTo [ "keep.txt" ])
+                            else
+                                let file = files |> Seq.find (fun file -> file.RelativePath = path)
+                                Assert.That(record, Does.Contain file.Blake3Hash)
+                                let expected = if scenario = "override" then "manual" else text
+                                Assert.That(repository.ReadTextBytes file, Is.EqualTo(Encoding.UTF8.GetBytes expected))
+                    }
+                    :> Task)
+        }
+
+    /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ManualOverrideCompletesStepWithWholeFile() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+            let path = "notes.txt"
+
+            /// Promote one version of the same text file.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) (String('i', 12001))
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let text = String('m', 12000) + "\r\nfinal line Ω  \n"
+            let bytes = Encoding.UTF8.GetBytes text
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! first = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "blocked" "alice")
+                        let! blocked = actor.Get "before"
+                        Assert.That(Result.isError first, Is.True)
+                        Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        let stepId = (List.exactlyOne blocked.Steps).StepId
+
+                        let decision =
+                            {
+                                FilePath = path
+                                Accepted = true
+                                OverrideContentArtifactId = Some(repository.SupplyOverride bytes)
+                                SelectedVersion = Skippable.Skip
+                            }
+
+                        let! restarted = repository.ActivatePromotionSet factory
+
+                        let! result =
+                            restarted.Handle (PromotionSetCommand.ResolveConflicts(stepId, "blocked", [ decision ])) (EventMetadata.New "resolve" "alice")
+
+                        Assert.That(Result.isOk result, Is.True, $"%A{result}")
+                        let! saved = repository.ActivatePromotionSet factory
+                        let! ready = saved.Get "after"
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        let step = List.exactlyOne ready.Steps
+                        Assert.That(step.StepId, Is.EqualTo stepId)
+                        Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                        let file = (repository.Saved step.AppliedDirectoryVersionId).Files |> Seq.exactlyOne
+                        Assert.That(file.RelativePath, Is.EqualTo path)
+                        Assert.That(repository.ReadTextBytes file, Is.EqualTo bytes)
+                        Assert.That(file.Size, Is.EqualTo bytes.LongLength)
+                    }
+                    :> Task)
+        }
 
     /// Each step must apply exactly its own Promotion's change to the result of the step before it, whatever Promotion it
     /// was based on. That holds after a step conflicts, after storage rejects a save part way and the PromotionSet is
@@ -713,9 +1207,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(promotionSet.Status, Is.EqualTo PromotionSetStatus.Blocked, $"{where}: %A{answer}")
 
                         let blocked =
-                            (repository.PromotionSetDocument.Activate().State
-                             |> Seq.last)
-                                .BlockedDetails
+                            (repository.PromotionSetDocument.Activate().State |> Seq.last).BlockedDetails
                             |> Skippable.toOption
                             |> Option.get
 
@@ -748,7 +1240,7 @@ type PromotionSetRecomputeTreesTests() =
                             current <- step.AppliedDirectoryVersionId
 
                 do!
-                    repository.Run (fun factory _ ->
+                    repository.Run(fun factory _ ->
                         task {
                             /// Runs one command on a new activation.
                             let handle correlationId allowConflicts (main: PromotedTree) command =
@@ -791,12 +1283,169 @@ type PromotionSetRecomputeTreesTests() =
             for outcome in outcomes do
                 TestContext.Out.WriteLine $"{outcome.Key}: {outcome.Value}"
 
-            for outcome in
-                [
-                    "blocked"
-                    "save rejected"
-                    "NoConflicts"
-                    "AutoResolved"
-                ] do
+            for outcome in [ "blocked"; "save rejected"; "NoConflicts"; "AutoResolved" ] do
                 Assert.That(outcomes.GetValueOrDefault outcome, Is.GreaterThan 5, $"Too few cases reached '{outcome}'.")
+        }
+
+    /// Reject A above the threshold and accept B below it. Only this attempt carries those decisions.
+    [<TestCase(true, true, TestName = "RejectedProposalViaHttpWithExactOverride")>]
+    [<TestCase(true, false, TestName = "RejectedProposalCanBeReplacedWithExplicitContent")>]
+    [<TestCase(false, false, TestName = "PlainRecomputeForgetsRejectionAndAcceptance")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RejectedProposalBlocksReview(useOverride: bool, viaHttp: bool) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts true
+            let calls = ConcurrentQueue<string>()
+            let mutable scoreB = 0.25
+
+            repository.ScoreProposal <-
+                fun path ->
+                    calls.Enqueue path
+                    if path = "B.txt" then scoreB else 0.9
+
+            /// Change both files on each side of the same base.
+            let promote basedOn side =
+                let tree = Map.ofList [ "A.txt", $"{side} A"; "B.txt", $"{side} B" ]
+                repository.Promote(repository.SaveTree(tree, true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+
+            let inputs =
+                PromotionSetCommand.UpdateInputPromotions
+                    [
+                        { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+                    ]
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        /// Replay saved events before each command and count only this attempt's proposals.
+                        let run id command =
+                            task {
+                                calls.Clear()
+                                let! actor = repository.ActivatePromotionSet factory
+
+                                match command with
+                                | PromotionSetCommand.ResolveConflicts(stepId, blocked, decisions) when viaHttp ->
+                                    return! repository.ResolveThroughHttp(actor, id, stepId, blocked, decisions, if id = "review" then 400 else 200)
+                                | _ ->
+                                    let! answer = actor.Handle command (EventMetadata.New id "alice")
+                                    let! current = actor.Get "read"
+                                    return answer, current
+                            }
+
+                        /// Require a new saved block for the reviewed step, even when the previous attempt also blocked.
+                        let block (id: string) (answer: GraceResult<string>, current: PromotionSetDto) =
+                            Assert.That(current.Status, Is.EqualTo PromotionSetStatus.Blocked, id)
+                            Assert.That(Result.isError answer, Is.True, id)
+                            let last = repository.PromotionSetDocument.Activate().State |> Seq.last
+                            Assert.That(last.Metadata.CorrelationId, Is.EqualTo id)
+                            let details = last.BlockedDetails |> Skippable.toOption |> Option.get
+                            Assert.That(details.StepId, Is.EqualTo (List.exactlyOne current.Steps).StepId)
+
+                            match last.Event with
+                            | PromotionSetEventType.Blocked(reason, _) -> details.StepId, reason
+                            | other -> failwith $"Expected a saved block, got %A{other}."
+
+                        let! initial = run "initial" inputs
+                        let stepId, reason = block "initial" initial
+                        let below = ConfidenceBelowThreshold(stepId, 0.25, 0.5)
+                        Assert.That(reason, Is.EqualTo below)
+                        Assert.That(calls.ToArray(), Is.EquivalentTo [| "A.txt"; "B.txt" |])
+
+                        let acceptB = { FilePath = "B.txt"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
+                        let rejectA = { FilePath = "A.txt"; Accepted = false; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
+
+                        let reportId () =
+                            match (repository.PromotionSetDocument.Activate().State |> Seq.last).Event with
+                            | PromotionSetEventType.Blocked(_, Some id) -> id
+                            | _ -> failwith "Missing blocked report."
+
+                        let originalReport = reportId ()
+                        let mutable initialId = "initial"
+
+                        if useOverride && not viaHttp then
+                            repository.AcceptReports <- false
+                            let! refused = run "reject-no-report" (PromotionSetCommand.ResolveConflicts(stepId, initialId, [ rejectA; acceptB ]))
+                            let _, originalReason = block "reject-no-report" refused
+                            Assert.That(originalReason, Is.EqualTo below)
+                            Assert.That(reportId (), Is.EqualTo originalReport)
+                            Assert.That(calls, Is.Empty)
+                            initialId <- "reject-no-report"
+                            repository.AcceptReports <- true
+
+                        let! review = run "review" (PromotionSetCommand.ResolveConflicts(stepId, initialId, [ rejectA; acceptB ]))
+                        let reviewedStep, rejection = block "review" review
+                        Assert.That(reviewedStep, Is.EqualTo stepId)
+                        Assert.That(rejection, Is.EqualTo(ProposalRejected(stepId, "A.txt")))
+                        Assert.That(calls.ToArray(), Does.Not.Contain "A.txt")
+                        Assert.That(rejection.Message, Does.Contain "A.txt")
+                        Assert.That(rejection.Message, Does.Contain("reject").IgnoreCase)
+                        let rejectionId = reportId ()
+                        let rejectionRecord = repository.Report rejectionId
+                        Assert.That(rejectionRecord, Does.Contain(string originalReport))
+
+                        let decisions =
+                            (Grace.Shared.Utilities.deserialize<{| manualDecisions: {| filePath: string; accepted: bool |} list |}> rejectionRecord)
+                                .manualDecisions
+
+                        Assert.That(decisions |> List.map (fun d -> d.filePath, d.accepted), Is.EquivalentTo [ ("A.txt", false); ("B.txt", true) ])
+
+                        let overrideText = "reviewer's A\n"
+
+                        let! completed =
+                            task {
+                                if useOverride then
+                                    let replaceA =
+                                        { rejectA with
+                                            Accepted = true
+                                            OverrideContentArtifactId = Some(repository.SupplyOverride(Encoding.UTF8.GetBytes overrideText))
+                                        }
+
+                                    if viaHttp then
+                                        return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "review", [ replaceA; acceptB ]))
+                                    else
+                                        let decisions = [ replaceA; acceptB; { rejectA with FilePath = null } ]
+                                        repository.AcceptReports <- false
+                                        let! refused = run "override-no-report" (PromotionSetCommand.ResolveConflicts(stepId, "review", decisions))
+                                        let _, priorReason = block "override-no-report" refused
+                                        Assert.That(priorReason, Is.EqualTo rejection)
+                                        Assert.That(reportId (), Is.EqualTo rejectionId)
+                                        Assert.That(calls, Is.Empty)
+                                        repository.AcceptReports <- true
+                                        return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "override-no-report", decisions))
+                                else
+                                    let plain = PromotionSetCommand.RecomputeStepsIfStale Option.None
+                                    let! retry = run "plain" plain
+                                    let _, retryReason = block "plain" retry
+                                    Assert.That(retryReason, Is.EqualTo below)
+                                    Assert.That(calls.ToArray(), Is.EquivalentTo [| "A.txt"; "B.txt" |])
+                                    scoreB <- 0.95
+                                    return! run "automatic" plain
+                            }
+
+                        let answer, current = completed
+                        Assert.That(Result.isOk answer, Is.True, $"%A{answer}")
+                        Assert.That(current.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        let step = List.exactlyOne current.Steps
+
+                        if useOverride then
+                            Assert.That(repository.Report step.ConflictSummaryArtifactId.Value, Does.Contain(string rejectionId))
+                            Assert.That(calls.ToArray(), Is.Empty)
+
+                            let file =
+                                (repository.Saved step.AppliedDirectoryVersionId).Files
+                                |> Seq.find (fun f -> f.RelativePath = "A.txt")
+
+                            Assert.That(repository.ReadTextBytes file, Is.EqualTo(Encoding.UTF8.GetBytes overrideText))
+
+                        let expectedA = if useOverride then overrideText else "resolved main A incoming A"
+                        let expected = Map.ofList [ "A.txt", expectedA; "B.txt", "resolved main B incoming B" ]
+                        Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo(repository.ExpectedFiles expected))
+                    }
+                    :> Task)
         }

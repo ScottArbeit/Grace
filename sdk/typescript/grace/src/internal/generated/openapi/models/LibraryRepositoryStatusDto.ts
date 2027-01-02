@@ -48,7 +48,7 @@ export interface LibraryRepositoryStatusDto {
      * @type {Date}
      * @memberof LibraryRepositoryStatusDto
      */
-    LastCompletedAt: Date;
+    LastCompletedAt: Date | null;
 }
 
 /**
@@ -77,7 +77,7 @@ export function LibraryRepositoryStatusDtoFromJSONTyped(json: any, ignoreDiscrim
         'RepositoryId': json['RepositoryId'],
         'LibraryCatalogVersion': json['LibraryCatalogVersion'],
         'PendingOperationCount': json['PendingOperationCount'],
-        'LastCompletedAt': (new Date(json['LastCompletedAt'])),
+        'LastCompletedAt': (json['LastCompletedAt'] == null ? null : new Date(json['LastCompletedAt'])),
     };
 }
 
@@ -96,6 +96,6 @@ export function LibraryRepositoryStatusDtoToJSONTyped(value?: LibraryRepositoryS
         'RepositoryId': value['RepositoryId'],
         'LibraryCatalogVersion': value['LibraryCatalogVersion'],
         'PendingOperationCount': value['PendingOperationCount'],
-        'LastCompletedAt': value['LastCompletedAt'].toISOString(),
+        'LastCompletedAt': value['LastCompletedAt'] == null ? value['LastCompletedAt'] : value['LastCompletedAt'].toISOString(),
     };
 }

@@ -6,6 +6,8 @@ open Grace.Shared.Parameters.Validation
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Validation
+open Grace.Types.Automation
+open Microsoft.AspNetCore.SignalR.Client
 open NUnit.Framework
 open System
 open System.Net
@@ -83,10 +85,7 @@ type ValidationResultRouteIntegrationTests() =
                     promotionSetId
                     promotionSetStepId
                     1
-                    [|
-                        firstArtifactId.ToString()
-                        secondArtifactId.ToString()
-                    |]
+                    [| firstArtifactId.ToString(); secondArtifactId.ToString() |]
 
             let! recorded = ValidationResultIntegrationHelpers.recordBodyAsync correlationId parameters
             let query = Grace.Actors.Services.validationResultQuery (Guid.Parse repositoryId) (Guid.Parse promotionSetId) 1
@@ -120,7 +119,7 @@ type ValidationResultRouteIntegrationTests() =
                 {
                     Name = parameters.ValidationName
                     Version = parameters.ValidationVersion
-                    ExecutionMode = ValidationExecutionMode.Synchronous
+                    ExecutionMode = ValidationExecutionMode.AsyncCallback
                     RequiredForApply = true
                 }
 
@@ -151,9 +150,7 @@ type ValidationResultRouteIntegrationTests() =
             second.Status <- "Skipped"
             let! body = ValidationResultIntegrationHelpers.recordBodyAsync (generateCorrelationId ()) second
 
-            let skipped =
-                (deserialize<GraceReturnValue<ValidationResultDto>> body)
-                    .ReturnValue
+            let skipped = (deserialize<GraceReturnValue<ValidationResultDto>> body).ReturnValue
 
             Assert.That(skipped.Output.Status, Is.EqualTo(ValidationStatus.Skipped))
             let! host = AspireTestHost.startAsync testUserId
@@ -168,4 +165,108 @@ type ValidationResultRouteIntegrationTests() =
                     :> Task)
 
             Assert.That(Grace.Actors.Services.remainingValidations (Guid.Parse promotionSetId) 2 [ required ] [ skipped ], Is.EqualTo([ required ]))
+        }
+
+/// Exercise the callback and both manual Apply requests against one isolated Branch.
+[<NonParallelizable>]
+type RequiredCallbackTests() =
+    /// Read all result IDs for the exact attempt that Apply checks.
+    let resultIds repository promotion attempt =
+        task {
+            let! host = AspireTestHost.startAsync testUserId
+            use client = AspireTestHost.createCosmosClient host
+            let container = client.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+            let query = Grace.Actors.Services.validationResultQuery repository promotion attempt
+            use iterator = container.GetItemQueryIterator<Grace.Actors.Services.ActorIdValue>(query)
+            let ids = ResizeArray<Guid>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for row in page do
+                    ids.Add(Guid.Parse row.id)
+
+            return ids.ToArray()
+        }
+
+    /// A callback request leaves Apply blocked until the caller reports a Pass for the requested attempt.
+    [<Test>]
+    member _.ManualApplyWaitsForRequiredCallbackPass() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let repository = Guid.Parse repositoryId
+            let! branch, promotion, inputs = EventingIntegrationHelpers.prepareVisiblePromotionSetAsync ()
+            let branchId, promotionId = string branch.BranchId, string promotion
+            let setId = string (Guid.NewGuid())
+            let name = $"required-{Guid.NewGuid():N}"
+            let create = ValidationSetIntegrationHelpers.createParameters repositoryId setId branchId name
+
+            create.Rules <-
+                [
+                    { EventTypes = [ AutomationEventType.PromotionSetStepsUpdated ]; BranchNameGlob = branch.BranchName }
+                ]
+
+            let definition = List.exactlyOne create.Validations
+            let! _ = ValidationSetIntegrationHelpers.postOkBodyAsync "/validation-set/create" create
+
+            try
+                use connection = NotificationHubTestHelpers.createConnection true
+                let requested = TaskCompletionSource<AutomationEventEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                use subscription =
+                    connection.On<AutomationEventEnvelope>(
+                        "NotifyAutomationEvent",
+                        Action<AutomationEventEnvelope>(fun envelope ->
+                            if
+                                envelope.RepositoryId = repository
+                                && envelope.EventType = AutomationEventType.ValidationRequested
+                                && envelope.ActorId = setId
+                            then
+                                requested.TrySetResult(envelope) |> ignore)
+                    )
+
+                use timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes 2.)
+                do! connection.StartAsync(timeout.Token)
+                do! connection.InvokeAsync("RegisterRepository", repository, timeout.Token)
+                let! _ = PromotionSetIntegrationHelpers.postOkAsync "/promotion-set/update-input-promotions" inputs
+                let! envelope = requested.Task.WaitAsync(timeout.Token)
+                use payload = System.Text.Json.JsonDocument.Parse(envelope.DataJson)
+                let data = payload.RootElement
+                let! current = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionId branchId
+                let attempt = current.StepsComputationAttempt
+                Assert.That(data.GetProperty("promotionSetId").GetGuid(), Is.EqualTo promotion)
+                Assert.That(data.GetProperty("stepsComputationAttempt").GetInt32(), Is.EqualTo attempt)
+                Assert.That(data.GetProperty("validationName").GetString(), Is.EqualTo name)
+                Assert.That(data.GetProperty("validationVersion").GetString(), Is.EqualTo definition.Version)
+                let! before = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                let expected = $"Required validations have not passed for StepsComputationAttempt {attempt}: {name}:{definition.Version}."
+                let! refusal = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionId expected
+                Assert.That((deserialize<GraceError> refusal).Error, Is.EqualTo expected)
+                let! blocked = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(blocked.LatestPromotion.ReferenceId, Is.EqualTo before.LatestPromotion.ReferenceId)
+                let! automatic = resultIds repository promotion attempt
+                Assert.That(automatic, Is.Empty, "Requesting validation must not record a result.")
+
+                let resultId = Guid.NewGuid()
+                let record = ValidationResultIntegrationHelpers.recordParameters repositoryId (string resultId) setId promotionId String.Empty attempt [||]
+                record.ValidationName <- name
+                record.ValidationVersion <- definition.Version
+                let! body = ValidationResultIntegrationHelpers.recordBodyAsync record.CorrelationId record
+                let saved = (deserialize<GraceReturnValue<ValidationResultDto>> body).ReturnValue
+                Assert.That(saved.Output.Status, Is.EqualTo ValidationStatus.Pass)
+                let! recorded = resultIds repository promotion attempt
+                Assert.That(recorded, Is.EqualTo [| resultId |])
+                // Recording a Pass must leave the same attempt waiting for a manual Apply.
+                let! waiting = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionId branchId
+                Assert.That(waiting.Status, Is.EqualTo Grace.Types.PromotionSet.PromotionSetStatus.Ready)
+                Assert.That(waiting.StepsComputationAttempt, Is.EqualTo attempt)
+                let! unapplied = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(unapplied.LatestPromotion.ReferenceId, Is.EqualTo before.LatestPromotion.ReferenceId)
+                let! terminal = EventingIntegrationHelpers.applyVisiblePromotionSetAsync promotion
+                let! applied = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(applied.LatestPromotion.ReferenceId, Is.EqualTo terminal)
+                Assert.That(terminal, Is.Not.EqualTo before.LatestPromotion.ReferenceId)
+            finally
+                ValidationSetIntegrationHelpers.deleteAsync repositoryId setId
+                |> fun cleanup -> cleanup.GetAwaiter().GetResult() |> ignore
         }

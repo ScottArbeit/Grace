@@ -32,7 +32,6 @@ open Orleans.Configuration
 open Orleans.Persistence
 open Orleans.Persistence.Cosmos
 open Orleans.Runtime
-open Orleans.Hosting
 open Orleans.Serialization
 open Orleans.Storage
 open System
@@ -48,7 +47,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Grace.Actors
-open System.Runtime.CompilerServices
 open Microsoft.AspNetCore.Builder
 open System.Diagnostics
 open System.Globalization
@@ -62,6 +60,14 @@ module OrleansFsharpFix =
 
 /// Configures the shared actor store independently of the Library stores.
 module internal ActorStorage =
+    /// Build the actor store serializer without opening a connection.
+    let clientOptions () =
+        CosmosClientOptions(
+            ApplicationName = "Grace.Server",
+            LimitToEndpoint = false,
+            UseSystemTextJsonSerializerWithOptions = Grace.Actors.BranchStorage.options
+        )
+
     /// Observe both executor overloads before Orleans replaces the SDK exception with text.
     let configureSizeDiagnostics (options: CosmosGrainStorageOptions) =
         let inner = options.OperationExecutor
@@ -78,14 +84,90 @@ module internal ActorStorage =
 /// Contains Grace Server program behavior and supporting helpers.
 module Program =
 
-    [<InternalsVisibleTo("Host")>]
-    [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
-    do ()
+    /// Bind the receipt to the configured deployment without putting configuration values in the Blob name.
+    let internal completionScope (configuration: IConfiguration) =
+        let values =
+            [|
+                EnvironmentVariables.OrleansServiceId
+                EnvironmentVariables.OrleansClusterId
+                EnvironmentVariables.AzureCosmosDBDatabaseName
+                EnvironmentVariables.AzureCosmosDBContainerName
+            |]
+            |> Array.map (fun key -> configuration[getConfigKey key])
+
+        if values |> Array.exists String.IsNullOrWhiteSpace then
+            invalidOp "Missing Recompute completion scope."
+
+        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(values)
+        |> System.Security.Cryptography.SHA256.HashData
+        |> Convert.ToHexString
+
+    /// Use only the existing private ZIP container. Do not create a container or change access on shutdown.
+    let private saveCompletion (configuration: IConfiguration) (token: CancellationToken) (instance: Guid) =
+        task {
+            let name = configuration[getConfigKey EnvironmentVariables.ZipFileContainerName]
+
+            if String.IsNullOrWhiteSpace name then
+                invalidOp "Missing Recompute completion container."
+
+            let container = Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
+            let receipt = Grace.Actors.RecomputeCompletion.Receipt(completionScope configuration, instance)
+
+            /// A write which lost its reply may have succeeded. Never replace the old object.
+            let create (path: string) (body: string) =
+                let options =
+                    Azure.Storage.Blobs.Models.BlobUploadOptions(Conditions = Azure.Storage.Blobs.Models.BlobRequestConditions(IfNoneMatch = Azure.ETag.All))
+
+                container.GetBlobClient(path).UploadAsync(BinaryData(body), options, token) :> Task
+
+            /// A missing or inaccessible record leaves completion unconfirmed.
+            let read (path: string) =
+                task {
+                    let! response = container.GetBlobClient(path).DownloadContentAsync(token)
+                    return Some(response.Value.Content.ToString())
+                }
+
+            let! confirmed = receipt.Confirm(create, read)
+
+            if not confirmed then
+                invalidOp "Could not confirm Recompute completion."
+        }
+        :> Task
+
+    /// Stop after the subscriber drains and before Orleans stops. Wait only within the host's shutdown budget.
+    type private CompletionService(configuration: IConfiguration, logger: ILogger<CompletionService>) =
+        let registry = Grace.Actors.RecomputeCompletion.registry
+
+        interface IHostedService with
+            member _.StartAsync _ =
+                Grace.Actors.RecomputeCompletion.confirmed <-
+                    fun instance ->
+                        let receipt = Grace.Actors.RecomputeCompletion.Receipt(completionScope configuration, instance)
+
+                        receipt.Exists(fun path ->
+                            task {
+                                let name = configuration[getConfigKey EnvironmentVariables.ZipFileContainerName]
+                                let container = Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
+                                let! response = container.GetBlobClient(path).DownloadContentAsync()
+                                return Some(response.Value.Content.ToString())
+                            })
+
+                Task.CompletedTask
+
+            member _.StopAsync token =
+                task {
+                    try
+                        do! registry.Complete(saveCompletion configuration token, token)
+                    with ex ->
+                        logger.LogWarning(ex, "Recompute shutdown completion remains unconfirmed.")
+                }
+                :> Task
 
     /// Library Control requires exactly one /PartitionKey path.
     let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
         if
-            isNull paths || paths.Count <> 1
+            isNull paths
+            || paths.Count <> 1
             || not (String.Equals(paths[0], "/PartitionKey", StringComparison.Ordinal))
         then
             let actual = if isNull paths then "unavailable" else String.Join(", ", paths)
@@ -143,8 +225,8 @@ module Program =
         let fileStream =
             try
                 new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)
-            with
-            | :? IOException -> raise (InvalidOperationException($"Log file '{filePath}' already exists; refusing to overwrite."))
+            with :? IOException ->
+                raise (InvalidOperationException($"Log file '{filePath}' already exists; refusing to overwrite."))
 
         let writer = new StreamWriter(fileStream)
         let mutable scopeProvider: IExternalScopeProvider = new LoggerExternalScopeProvider()
@@ -164,20 +246,6 @@ module Program =
                     match provider with
                     | null -> new LoggerExternalScopeProvider() :> IExternalScopeProvider
                     | _ -> provider
-
-    /// Represents system text json grain storage serializer used by Grace Server APIs and background services.
-    type SystemTextJsonGrainStorageSerializer(options: JsonSerializerOptions) =
-        interface IGrainStorageSerializer with
-            /// Serializes Orleans grain state through the configured JSON serializer.
-            member _.Serialize(obj) =
-                let t = obj.GetType()
-                let bytes = JsonSerializer.SerializeToUtf8Bytes(obj, t, options)
-                BinaryData(bytes)
-
-            /// Deserializes Orleans grain state through the configured JSON serializer.
-            member _.Deserialize<'T>(data: BinaryData) =
-                use stream = data.ToStream()
-                JsonSerializer.Deserialize<'T>(stream, options)
 
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
 
@@ -219,15 +287,9 @@ module Program =
     /// silo gets the connections, including clients of the second silo's cluster. Exactly one listener on a port means
     /// this silo holds it alone.
     let describeSharedOrleansPorts (listeners: System.Net.IPEndPoint seq) (siloPort: int) (gatewayPort: int) =
-        [
-            "silo", siloPort
-            "gateway", gatewayPort
-        ]
+        [ "silo", siloPort; "gateway", gatewayPort ]
         |> List.choose (fun (name, port) ->
-            match listeners
-                  |> Seq.filter (fun listener -> listener.Port = port)
-                  |> Seq.length
-                with
+            match listeners |> Seq.filter (fun listener -> listener.Port = port) |> Seq.length with
             | 1 -> None
             | count -> Some $"Orleans {name} port {port} has {count} listeners on this machine")
 
@@ -241,13 +303,7 @@ module Program =
                 options.GatewayPort <- gatewayPort)
             // Orleans binds both ports before the Active stage, where startup tasks run by default.
             .AddStartupTask(fun _ _ ->
-                let listeners =
-                    System
-                        .Net
-                        .NetworkInformation
-                        .IPGlobalProperties
-                        .GetIPGlobalProperties()
-                        .GetActiveTcpListeners()
+                let listeners = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
 
                 match describeSharedOrleansPorts listeners siloPort gatewayPort with
                 | [] -> Task.CompletedTask
@@ -270,7 +326,7 @@ module Program =
             configuredDiffContainerName
 
     /// Configures and builds the generic host for the Grace server application.
-    let createHostBuilder (args: string []) (configuration: IConfiguration) =
+    let createHostBuilder (args: string[]) (configuration: IConfiguration) =
         let storageEndpoints = AzureEnvironment.storageEndpoints
 
         let azureStorageConnectionString =
@@ -283,9 +339,7 @@ module Program =
             | Some value -> value
             | None -> Environment.GetEnvironmentVariable EnvironmentVariables.AzureCosmosDBConnectionString
 
-        let hasAzureStorageConnectionString =
-            not
-            <| String.IsNullOrWhiteSpace azureStorageConnectionString
+        let hasAzureStorageConnectionString = not <| String.IsNullOrWhiteSpace azureStorageConnectionString
 
         let debugEnvironment = configuration[getConfigKey EnvironmentVariables.DebugEnvironment]
         let isLocalDebug = String.Equals(debugEnvironment, "Local", StringComparison.OrdinalIgnoreCase)
@@ -321,8 +375,7 @@ module Program =
                     try
                         client.GetProperties() |> ignore
                         logToConsole $"Azure Table endpoint ready after {attempt} attempt(s)."
-                    with
-                    | ex ->
+                    with ex ->
                         if sw.Elapsed >= timeout then
                             logToConsole $"Azure Table endpoint was not ready after {timeout.TotalSeconds} seconds: {ex.Message}"
                             reraise ()
@@ -347,12 +400,7 @@ module Program =
                 /// Repeats the container probe while the local emulator finishes starting its query extension.
                 let rec poll attempt =
                     try
-                        use response =
-                            client
-                                .GetContainer(databaseName, containerName)
-                                .ReadContainerStreamAsync()
-                                .GetAwaiter()
-                                .GetResult()
+                        use response = client.GetContainer(databaseName, containerName).ReadContainerStreamAsync().GetAwaiter().GetResult()
 
                         response.EnsureSuccessStatusCode() |> ignore
 
@@ -367,14 +415,11 @@ module Program =
 
                             if scalar then
                                 validateScalarCosmosPartitionKey containerName paths
-                            elif paths
-                                 <> [|
-                                     "/PartitionKey"
-                                     "/PartitionKey2"
-                                     "/PartitionKey3"
-                                 |]
-                                 || key.GetProperty("kind").GetString() <> "MultiHash"
-                                 || key.GetProperty("version").GetInt32() <> 2 then
+                            elif
+                                paths <> [| "/PartitionKey"; "/PartitionKey2"; "/PartitionKey3" |]
+                                || key.GetProperty("kind").GetString() <> "MultiHash"
+                                || key.GetProperty("version").GetInt32() <> 2
+                            then
                                 invalidOp
                                     $"Cosmos container {containerName} requires MultiHash v2 on /PartitionKey, /PartitionKey2, /PartitionKey3 in order. Select a fresh container."
 
@@ -403,8 +448,7 @@ module Program =
             fullPath
 
         let logFileName =
-            getCurrentInstant()
-                .ToString("yyyy-MM-dd-HH-mm-ss", CultureInfo.InvariantCulture)
+            getCurrentInstant().ToString("yyyy-MM-dd-HH-mm-ss", CultureInfo.InvariantCulture)
             + ".log"
 
         let logFilePath = Path.Combine(logDirectory, logFileName)
@@ -419,7 +463,7 @@ module Program =
             options.PartitionKeyLevelCount <- partitionKeyLevelCount
             options.IsResourceCreationEnabled <- false
 
-            options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
+            options.ConfigureCosmosClient(fun (serviceProvider: IServiceProvider) ->
                 let client = serviceProvider.GetRequiredService<CosmosClient>()
                 waitForCosmosReady client options.DatabaseName options.ContainerName false (partitionKeyLevelCount = 1)
                 ValueTask.FromResult(client))
@@ -428,7 +472,7 @@ module Program =
         let registerLibraryDocumentProvider (siloBuilder: ISiloBuilder) name depth =
             siloBuilder.Services.AddKeyedSingleton<IDocumentIdProvider>(
                 name,
-                Func<IServiceProvider, obj, IDocumentIdProvider> (fun serviceProvider _ ->
+                Func<IServiceProvider, obj, IDocumentIdProvider>(fun serviceProvider _ ->
                     LibraryPersistence.GraceDocumentIdProvider(serviceProvider.GetRequiredService<IOptions<ClusterOptions>>(), depth) :> IDocumentIdProvider)
             )
             |> ignore
@@ -465,10 +509,7 @@ module Program =
                     .Configure<GrainCollectionOptions>(fun (options: GrainCollectionOptions) ->
                         options.CollectionAge <- TimeSpan.FromMinutes(15.0)
 
-                        options.ClassSpecificCollectionAge[
-                            $"{(typeof<GrainRepository.GrainRepositoryActor>)
-                                   .FullName}"
-                        ] <- TimeSpan.FromMinutes(5.0))
+                        options.ClassSpecificCollectionAge[$"{(typeof<GrainRepository.GrainRepositoryActor>).FullName}"] <- TimeSpan.FromMinutes(5.0))
                     .UseAzureStorageClustering(fun (options: AzureStorageClusteringOptions) ->
                         logToConsole
                             $"Orleans clustering using Azure Tables at {storageEndpoints.TableEndpoint}; account {storageEndpoints.AccountName}; debug env {debugEnvironment}; storage connection string present {hasAzureStorageConnectionString}; managed identity {AzureEnvironment.useManagedIdentity}; managed identity for storage {AzureEnvironment.useManagedIdentityForStorage}."
@@ -493,23 +534,19 @@ module Program =
                             options.ContainerName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBContainerName]
                             options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
 
-                            logToConsole $"Configuring Cosmos DB grain storage with database '{options.DatabaseName}' and container '{options.ContainerName}'."
+                            logToConsole
+                                $"Configuring Cosmos DB grain storage with database '{options.DatabaseName}' and container '{options.ContainerName}'."
 
                             // All Cosmos DB resources should be created prior to starting Grace.
                             options.IsResourceCreationEnabled <- false
 
-                            options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
-                                let cosmosClientOptions = CosmosClientOptions()
-                                cosmosClientOptions.ApplicationName <- "Grace.Server"
-                                cosmosClientOptions.LimitToEndpoint <- false
-                                cosmosClientOptions.UseSystemTextJsonSerializerWithOptions <- Grace.Shared.Constants.JsonSerializerOptions
+                            options.ConfigureCosmosClient(fun (serviceProvider: IServiceProvider) ->
+                                let cosmosClientOptions = ActorStorage.clientOptions ()
 
                                 // If we're doing local debugging, and not using managed identity, we assume we're using the Cosmos DB emulator.
                                 // The emulator uses a self-signed certificate, so we need to bypass certificate validation.
 
-                                if isLocalDebug
-                                   && not
-                                      <| AzureEnvironment.useManagedIdentityForCosmos then
+                                if isLocalDebug && not <| AzureEnvironment.useManagedIdentityForCosmos then
                                     cosmosClientOptions.LimitToEndpoint <- true
                                     cosmosClientOptions.ConnectionMode <- ConnectionMode.Gateway
                                     cosmosClientOptions.EnableContentResponseOnWrite <- true
@@ -523,12 +560,13 @@ module Program =
 
                                             let handler = new HttpClientHandler()
 
-                                            handler.ServerCertificateCustomValidationCallback <- HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+                                            handler.ServerCertificateCustomValidationCallback <-
+                                                HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
 
                                             new HttpClient(handler, disposeHandler = true)
 
                                 let cosmosClient =
-                                    if AzureEnvironment.useManagedIdentity then
+                                    if AzureEnvironment.useManagedIdentityForCosmos then
                                         let endpoint =
                                             AzureEnvironment.tryGetCosmosEndpointUri ()
                                             |> Option.defaultWith (fun () ->
@@ -569,7 +607,7 @@ module Program =
                 |> ignore
 
                 match orleansPorts with
-                | Some (siloPort, gatewayPort) ->
+                | Some(siloPort, gatewayPort) ->
                     logToConsole $"Orleans silo port {siloPort} and gateway port {gatewayPort}, set by the hosted test run."
                     useOrleansPorts siloBuilder siloPort gatewayPort
                 | None -> ()
@@ -578,14 +616,13 @@ module Program =
 
                 siloBuilder.Services.AddKeyedSingleton<IGrainStorage>(
                     GraceDiffStorage,
-                    Func<IServiceProvider, obj, IGrainStorage>(fun _ name -> DiffBlobGrainStorage(string name, Context.blobServiceClient, diffContainerName))
+                    Func<IServiceProvider, obj, IGrainStorage>(fun _ _ -> DiffBlobGrainStorage(Context.blobServiceClient, diffContainerName))
                 )
                 |> ignore
 
-                siloBuilder.AddMemoryGrainStorage(GraceInMemoryStorage)
-                |> ignore
+                siloBuilder.AddMemoryGrainStorage(GraceInMemoryStorage) |> ignore
 
-                siloBuilder.Services.AddSerializer (fun serializerBuilder ->
+                siloBuilder.Services.AddSerializer(fun serializerBuilder ->
                     serializerBuilder.AddJsonSerializer(
                         isSupported =
                             (fun _type ->
@@ -595,15 +632,15 @@ module Program =
                     )
                     |> ignore)
                 |> ignore)
+            .ConfigureServices(fun services ->
+                services.AddHostedService<CompletionService>(fun provider ->
+                    CompletionService(configuration, provider.GetRequiredService<ILogger<CompletionService>>()))
+                |> ignore)
             .ConfigureLogging(fun logConfig ->
-                logConfig
-                    .SetMinimumLevel(LogLevel.Debug)
-                    .AddFilter("Orleans", LogLevel.Information)
-                    .AddFilter("Orleans.Providers", LogLevel.Debug)
+                logConfig.SetMinimumLevel(LogLevel.Debug).AddFilter("Orleans", LogLevel.Information).AddFilter("Orleans.Providers", LogLevel.Debug)
                 |> ignore
 
-                logConfig.AddProvider(fileLoggerProvider)
-                |> ignore
+                logConfig.AddProvider(fileLoggerProvider) |> ignore
 
                 logConfig.AddOpenTelemetry(fun openTelemetryOptions -> openTelemetryOptions.IncludeScopes <- true)
                 |> ignore)
@@ -613,7 +650,7 @@ module Program =
                     .UseKestrel(fun kestrelServerOptions ->
                         kestrelServerOptions.ConfigureEndpointDefaults(fun listenOptions -> listenOptions.Protocols <- HttpProtocols.Http1AndHttp2)
 
-                        kestrelServerOptions.ConfigureHttpsDefaults (fun options ->
+                        kestrelServerOptions.ConfigureHttpsDefaults(fun options ->
                             options.SslProtocols <- SslProtocols.Tls12 ||| SslProtocols.Tls13
 #if DEBUG
                             options.AllowAnyClientCertificate()
@@ -645,19 +682,19 @@ module Program =
 
         addEnvironmentVariables builder
 
+    /// Adds the user secrets file for Grace Server's own user secrets ID. The type names the assembly that holds the ID.
+    /// Without it, .NET looks in its own core library and silently loads nothing.
+    let internal addUserSecrets (builder: IConfigurationBuilder) = builder.AddUserSecrets<Application.Startup>()
+
     /// Builds the configuration Grace Server starts with, from the real user secrets and environment variables.
     let private buildConfiguration (environment: string) =
-        // The type names the assembly that holds the user secrets ID. Without it, .NET looks in its own core library and
-        // silently loads nothing.
-        let addUserSecrets (builder: IConfigurationBuilder) = builder.AddUserSecrets<Application.Startup>()
         let addEnvironmentVariables (builder: IConfigurationBuilder) = builder.AddEnvironmentVariables()
 
         let builder = addConfigurationSources addUserSecrets addEnvironmentVariables environment (ConfigurationBuilder())
         builder.Build()
 
     /// Starts the Grace Server host process.
-    [<EntryPoint>]
-    let main args =
+    let private startServer args =
         (task {
             try
                 logToConsole "----------------------------- Starting Grace Server ------------------------------"
@@ -678,18 +715,10 @@ module Program =
                 // A process started on port 0 records the port it bound, so whoever started it can reach it.
                 match configuration[EnvironmentVariables.GraceListenAddressFile] with
                 | path when not (String.IsNullOrWhiteSpace path) ->
-                    host
-                        .Services
+                    host.Services
                         .GetRequiredService<IHostApplicationLifetime>()
-                        .ApplicationStarted
-                        .Register(fun () ->
-                            let addresses =
-                                host
-                                    .Services
-                                    .GetRequiredService<IServer>()
-                                    .Features
-                                    .Get<IServerAddressesFeature>()
-                                    .Addresses
+                        .ApplicationStarted.Register(fun () ->
+                            let addresses = host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>().Addresses
 
                             writeListenAddressFile path addresses)
                     |> ignore
@@ -712,9 +741,21 @@ module Program =
                 do! host.RunAsync()
 
                 return 0 // Return an integer exit code
-            with
-            | ex ->
+            with ex ->
                 logToConsole $"Fatal error starting Grace Server.{Environment.NewLine}{ex.ToStringDemystified()}"
                 return -1
         })
             .Result
+
+    /// Starts Grace Server, or adds the request and 200 schemas of its routes to an OpenAPI document and exits.
+    [<EntryPoint>]
+    let main args =
+        match args with
+        | [| "--describe-api"; inputPath; outputPath |] ->
+            PublishedApi.offlineSettings |> List.iter Environment.SetEnvironmentVariable
+
+            PublishedApi.describeFile (Application.Startup(ConfigurationBuilder().Build()).Endpoints) inputPath outputPath
+        | _ when args |> Array.contains "--describe-api" ->
+            eprintfn "Usage: Grace.Server --describe-api <input.json> <output.json>"
+            1
+        | _ -> startServer args

@@ -25,12 +25,12 @@ pub struct LibraryChangeDto {
     pub library_catalog_version: uuid::Uuid,
     #[serde(rename = "Item")]
     pub item: Box<models::LibraryItemDto>,
-    #[serde(rename = "Conflict")]
-    pub conflict: Box<models::LibraryConflictProvenanceDto>,
+    #[serde(rename = "Conflict", deserialize_with = "Option::deserialize")]
+    pub conflict: Option<Box<models::LibraryConflictProvenanceDto>>,
 }
 
 impl LibraryChangeDto {
-    pub fn new(operation_id: uuid::Uuid, change_kind: models::LibraryChangeKind, accepted_at: chrono::DateTime<chrono::FixedOffset>, accepted_by: String, library_catalog_version: uuid::Uuid, item: models::LibraryItemDto, conflict: models::LibraryConflictProvenanceDto) -> LibraryChangeDto {
+    pub fn new(operation_id: uuid::Uuid, change_kind: models::LibraryChangeKind, accepted_at: chrono::DateTime<chrono::FixedOffset>, accepted_by: String, library_catalog_version: uuid::Uuid, item: models::LibraryItemDto, conflict: Option<models::LibraryConflictProvenanceDto>) -> LibraryChangeDto {
         LibraryChangeDto {
             operation_id,
             change_kind,
@@ -38,7 +38,7 @@ impl LibraryChangeDto {
             accepted_by,
             library_catalog_version,
             item: Box::new(item),
-            conflict: Box::new(conflict),
+            conflict: if let Some(x) = conflict {Some(Box::new(x))} else {None},
         }
     }
 }

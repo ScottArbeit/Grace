@@ -17,7 +17,8 @@ this run skips them and the child's result counts instead.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ResultsDirectory,
-    [Parameter(Mandatory)][string]$OutputPath
+    [Parameter(Mandatory)][string]$OutputPath,
+    [switch]$DiscoverExplicitUnitTests
 )
 
 Set-StrictMode -Version Latest
@@ -56,6 +57,39 @@ foreach ($file in Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -F
         if (-not $methods.ContainsKey($name)) { $methods[$name] = @{ Outcomes = @(); Seconds = 0.0 } }
         $methods[$name].Outcomes += $outcome
         $methods[$name].Seconds += $duration.TotalSeconds
+    }
+}
+
+# A filtered NUnit run omits explicit cases from TRX. Ask NUnit for their declared methods and skip reasons.
+# Discovery has no elapsed time. Keep every measured result and never turn a skipped test into a pass.
+if ($DiscoverExplicitUnitTests) {
+    $parent = "Grace.Server.Tests.InProcessGrainProcessTests`tGrainTestsPassInTheirOwnProcess"
+    if (!$methods.ContainsKey($parent) -or !($methods[$parent].Outcomes -match '^(Passed|Failed)$')) {
+        throw "The unit results contain no completed grain parent."
+    }
+    $assembly = "src/Grace.Server.Unit.Tests/bin/Release/net11.0/Grace.Server.Unit.Tests.dll"
+    $dump = Join-Path (Split-Path $assembly) "Dump/D_Grace.Server.Unit.Tests.dll.dump"
+    if (Test-Path -LiteralPath $dump) { throw "A prior NUnit discovery file already exists." }
+    try {
+        # Discovery includes arguments and machine details. Neither the list nor the XML belongs in CI output.
+        dotnet test $assembly --list-tests -- NUnit.DumpXmlTestDiscovery=true *> $null
+        if ($LASTEXITCODE -ne 0) { throw "NUnit discovery failed." }
+        $discovery = [xml]::new()
+        $discovery.Load((Resolve-Path -LiteralPath $dump).Path)
+        # NUnit puts Explicit on the enclosing method for TestCase attributes.
+        $cases = $discovery.SelectNodes("/NUnitXml/test-run//test-case[ancestor-or-self::*[@runstate='Explicit']]")
+        if ($cases.Count -eq 0) { throw "NUnit reported no explicit unit tests." }
+        foreach ($case in $cases) {
+            $name = $case.GetAttribute("classname"), $case.GetAttribute("methodname") -join "`t"
+            if ($methods.ContainsKey($name)) { continue }
+            $reason = $case.SelectSingleNode("ancestor-or-self::*[@runstate='Explicit'][1]/properties/property[@name='_SKIPREASON']")
+            $ownProcess = $null -ne $reason -and $reason.GetAttribute("value").Contains($ownProcessReason)
+            $methods[$name] = @{ Outcomes = @($ownProcess ? "OwnProcess" : "Skipped"); Seconds = 0.0 }
+        }
+    } catch {
+        throw "Could not read explicit unit tests from NUnit discovery."
+    } finally {
+        if (Test-Path -LiteralPath $dump) { Remove-Item -LiteralPath $dump }
     }
 }
 

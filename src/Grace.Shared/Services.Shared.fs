@@ -3,11 +3,9 @@ namespace Grace.Shared
 open Blake3
 open Grace.Types.Common
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open Microsoft.Extensions.ObjectPool
 open System
 open System.Buffers
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Linq
@@ -18,6 +16,17 @@ open System.Threading.Tasks
 /// Contains services helpers.
 module Services =
 
+    /// Checks one snapshot's explicit file and directory paths without changing the spelling used for storage and hashing.
+    let tryFindRepositoryPathCollision (paths: seq<RelativePath>) =
+        let slots = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        paths
+        |> Seq.tryPick (fun path ->
+            if slots.Add(path.Replace('\\', '/')) then
+                None
+            else
+                Some $"Repository contains colliding entries at '{path}'.")
+
     /// Adds a property to a GraceResult instance.
     let enhance<'T> key value (result: GraceResult<'T>) =
         if not <| String.IsNullOrEmpty(key) then
@@ -25,13 +34,18 @@ module Services =
 
             match result with
             | Ok result ->
-                result.Properties[ key ] <- safeValue
+                result.Properties[key] <- safeValue
                 Ok result
             | Error error ->
-                error.Properties[ key ] <- safeValue
+                error.Properties[key] <- safeValue
                 Error error
         else
             result
+
+    /// Keeps the approval record as a JSON object when Grace serializes an Apply error.
+    let internal withApprovalSummary (summary: Grace.Types.Webhooks.PromotionSetApprovalSummary) (error: GraceError) =
+        error.Properties["ApprovalSummary"] <- summary
+        error
 
     /// A custom PooledObjectPolicy for IncrementalHash.
     type IncrementalHashPolicy() =
@@ -48,21 +62,20 @@ module Services =
                 true // Indicates that the object is okay to be returned to the pool
 
     /// An ObjectPool for IncrementalHash instances.
-    let incrementalHashPool =
-        DefaultObjectPoolProvider()
-            .Create(IncrementalHashPolicy())
+    let incrementalHashPool = DefaultObjectPoolProvider().Create(IncrementalHashPolicy())
 
     /// Computes the BLAKE3 value for a given file, presented as a stream.
     ///
     /// FileContentHash values for files are computed by hashing only the file's contents.
     let computeBlake3ForFile (stream: Stream) =
         task {
-            if isNull stream then nullArg (nameof stream)
+            if isNull stream then
+                nullArg (nameof stream)
 
             // I did some informal perf testing on large files. This size was best, larger didn't help, and 64K keeps it on the small object heap.
             let bufferLength = 64 * 1024
 
-            let buffer = ArrayPool<byte>.Shared.Rent (bufferLength)
+            let buffer = ArrayPool<byte>.Shared.Rent(bufferLength)
             let mutable hasher = Hasher.New()
 
             try
@@ -82,7 +95,7 @@ module Services =
                 return FileContentHash(byteArrayToString blake3Bytes)
             finally
                 if not <| isNull buffer then
-                    ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray = true)
 
                 hasher.Dispose()
         }
@@ -90,13 +103,9 @@ module Services =
     /// The 0x00 character.
     let nulChar = char (0)
 
-    /// Checks if a file is a binary file by scanning the first 8K for a 0x00 character; if it finds one, we assume the file is binary.
-    ///
-    /// This is the same algorithm used by Git.
+    /// Checks for a NUL byte in one read of up to 8 KiB from the start of the stream.
     let isBinaryFile (stream: Stream) =
         task {
-            //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}."
-            // If the file is smaller than 8K, we'll check the whole file.
             let defaultBytesToCheck = 8 * 1024
 
             let bytesToCheck =
@@ -105,31 +114,21 @@ module Services =
                 else
                     int (stream.Length)
 
-            // Get a buffer to hold the part of the file we're going to check.
-            let startingBytes = ArrayPool<byte>.Shared.Rent (bytesToCheck)
-            //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Rented byte array of length {bytesToCheck}."
+            let startingBytes = ArrayPool<byte>.Shared.Rent(bytesToCheck)
 
             try
                 try
-                    // Read the beginning of the file into the buffer.
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. About to read stream."
                     stream.Position <- 0L
                     let! bytesRead = stream.ReadAsync(startingBytes, 0, bytesToCheck)
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Finished reading stream."
 
-                    // Search for a 0x00 character.
-                    return
-                        startingBytes
-                            .Take(bytesRead)
-                            .Any(fun b -> char (b) = nulChar)
-                with
-                | ex ->
-                    //logToConsole $"In isBinaryFile: stream.Length: {stream.Length}. Caught exception: {ExceptionResponse.Create ex}."
+                    // A short read can leave bytes from a previous file in the rest of the rented buffer.
+                    return startingBytes.AsSpan(0, bytesRead).Contains(byte nulChar)
+                with _ ->
                     return false
             finally
                 // Return the rented buffer to the pool, even if an exception is thrown.
                 if not <| isNull startingBytes then
-                    ArrayPool<byte>.Shared.Return (startingBytes)
+                    ArrayPool<byte>.Shared.Return(startingBytes)
         }
 
     /// Computes the SHA-256 value for a given file, presented as a stream.
@@ -141,7 +140,7 @@ module Services =
             let bufferLength = 64 * 1024
 
             // Using object pooling for both of these.
-            let buffer = ArrayPool<byte>.Shared.Rent (bufferLength)
+            let buffer = ArrayPool<byte>.Shared.Rent(bufferLength)
             let hasher = incrementalHashPool.Get()
 
             try
@@ -168,20 +167,22 @@ module Services =
                 return Sha256Hash sha256Hash
             finally
                 if not <| isNull buffer then
-                    ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray = true)
 
-                if not <| isNull hasher then incrementalHashPool.Return(hasher)
+                if not <| isNull hasher then
+                    incrementalHashPool.Return(hasher)
         }
 
     /// Counts the bytes fed to both hashers in one pass over the decoded stream.
     let computeHashesAndSizeForFile (stream: Stream) =
         task {
-            if isNull stream then nullArg (nameof stream)
+            if isNull stream then
+                nullArg (nameof stream)
 
             // I did some informal perf testing on large files. This size was best, larger didn't help, and 64K keeps it on the small object heap.
             let bufferLength = 64 * 1024
 
-            let buffer = ArrayPool<byte>.Shared.Rent (bufferLength)
+            let buffer = ArrayPool<byte>.Shared.Rent(bufferLength)
             let sha256Hasher = incrementalHashPool.Get()
             let mutable blake3Hasher = Hasher.New()
 
@@ -201,8 +202,7 @@ module Services =
 
                 let sha256Bytes = Array.zeroCreate<byte> SHA256.HashSizeInBytes
 
-                sha256Hasher.GetHashAndReset(sha256Bytes)
-                |> ignore
+                sha256Hasher.GetHashAndReset(sha256Bytes) |> ignore
 
                 let blake3Bytes = Array.zeroCreate<byte> Hash.Size
                 blake3Hasher.Finalize(blake3Bytes)
@@ -210,9 +210,10 @@ module Services =
                 return Sha256Hash(byteArrayToString sha256Bytes), Blake3Hash(byteArrayToString blake3Bytes), size
             finally
                 if not <| isNull buffer then
-                    ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray = true)
 
-                if not <| isNull sha256Hasher then incrementalHashPool.Return(sha256Hasher)
+                if not <| isNull sha256Hasher then
+                    incrementalHashPool.Return(sha256Hasher)
 
                 blake3Hasher.Dispose()
         }
@@ -278,14 +279,12 @@ module Services =
         | DirectoryVersionHashAlgorithm.Sha256 -> entry.Sha256Hash
 
     /// Normalizes a directory-version path before hashing or signing it.
-    let private encodeDirectoryVersionPath (path: RelativePath) =
-        normalizeFilePath $"{path}"
-        |> Encoding.UTF8.GetBytes
-        |> Convert.ToBase64String
+    let private encodeDirectoryVersionPath (path: RelativePath) = normalizeFilePath $"{path}" |> Encoding.UTF8.GetBytes |> Convert.ToBase64String
 
     /// Builds the versioned DirectoryVersion preimage used by both BLAKE3 and SHA-256 directory hashes.
     let directoryVersionPreimage algorithm (relativeDirectoryPath: RelativePath) (entries: seq<DirectoryVersionPreimageEntry>) =
-        if isNull entries then nullArg (nameof entries)
+        if isNull entries then
+            nullArg (nameof entries)
 
         let sortedEntries =
             entries
@@ -329,30 +328,11 @@ module Services =
         let sha256Bytes = SHA256.HashData preimageBytes
         Sha256Hash(byteArrayToString sha256Bytes)
 
-    /// Computes the SHA-256 value for a given relative directory.
-    ///
-    /// Sha256Hash values for directories are computed from a versioned DirectoryVersion preimage.
-    let computeSha256ForDirectory (relativeDirectoryPath: RelativePath) (directories: List<LocalDirectoryVersion>) (files: List<LocalFileVersion>) =
-        let directoryEntries =
-            directories
-            |> Seq.map (fun directory ->
-                DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size (Blake3Hash String.Empty) directory.Sha256Hash)
-
-        let fileEntries =
-            files
-            |> Seq.map (fun file -> DirectoryVersionPreimageEntry.File file.RelativePath file.Size (Blake3Hash String.Empty) file.Sha256Hash)
-
-        computeSha256ForDirectoryEntries relativeDirectoryPath (Seq.append directoryEntries fileEntries)
+    /// Gets the total size of the files contained within this specific directory. This does not include the size of any subdirectories.
+    let getDirectorySize (files: IList<FileVersion>) = files |> Seq.fold (fun (size: int64) file -> size + file.Size) 0L
 
     /// Gets the total size of the files contained within this specific directory. This does not include the size of any subdirectories.
-    let getDirectorySize (files: IList<FileVersion>) =
-        files
-        |> Seq.fold (fun (size: int64) file -> size + file.Size) 0L
-
-    /// Gets the total size of the files contained within this specific directory. This does not include the size of any subdirectories.
-    let getLocalDirectorySize (files: IList<LocalFileVersion>) =
-        files
-        |> Seq.fold (fun (size: int64) file -> size + file.Size) 0L
+    let getLocalDirectorySize (files: IList<LocalFileVersion>) = files |> Seq.fold (fun (size: int64) file -> size + file.Size) 0L
 
     /// Gets the number of path segments for the longest relative path in GraceIndex.
     ///

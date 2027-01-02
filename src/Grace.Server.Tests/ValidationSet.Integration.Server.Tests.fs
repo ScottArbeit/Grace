@@ -4,6 +4,7 @@ open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Parameters.Validation
 open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open Grace.Types.Automation
 open Grace.Types.Common
 open Grace.Types.Validation
@@ -39,7 +40,7 @@ module internal ValidationQueryChecks =
 /// Groups shared helpers for validation set integration helpers.
 module private ValidationSetIntegrationHelpers =
     /// Defines scoped behavior for the surrounding tests used by the server integration validation Set Integration scenario.
-    let private scoped<'T when 'T :> ValidationParameters> (parameters: 'T) repositoryId : 'T =
+    let scoped<'T when 'T :> ValidationParameters> (parameters: 'T) repositoryId : 'T =
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
@@ -70,18 +71,12 @@ module private ValidationSetIntegrationHelpers =
 
         parameters.Rules <-
             [
-                {
-                    EventTypes =
-                        [
-                            AutomationEventType.PromotionSetCreated
-                        ]
-                    BranchNameGlob = "main"
-                }
+                { EventTypes = [ AutomationEventType.PromotionSetCreated ]; BranchNameGlob = "main" }
             ]
 
         parameters.Validations <-
             [
-                { Name = validationName; Version = "1.0"; ExecutionMode = ValidationExecutionMode.Synchronous; RequiredForApply = true }
+                { Name = validationName; Version = "1.0"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
             ]
 
         parameters
@@ -94,13 +89,7 @@ module private ValidationSetIntegrationHelpers =
 
         parameters.Rules <-
             [
-                {
-                    EventTypes =
-                        [
-                            AutomationEventType.ValidationRequested
-                        ]
-                    BranchNameGlob = "release/*"
-                }
+                { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
             ]
 
         parameters.Validations <-
@@ -134,6 +123,73 @@ module private ValidationSetIntegrationHelpers =
 /// Covers validation set route scenarios.
 [<NonParallelizable>]
 type ValidationSetRouteIntegrationTests() =
+
+    /// A refused delete must leave the Repository readable by both ValidationSet consumers.
+    [<Test>]
+    member _.UnknownValidationSetDeleteLeavesRepositoryAndRequiredValidationsReadable() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "ValidationSetRefusal"
+            let! branchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let unknownId = Guid.NewGuid()
+            let delete = ValidationSetIntegrationHelpers.scoped (DeleteValidationSetParameters()) repositoryId
+            delete.ValidationSetId <- string unknownId
+            delete.Force <- true
+            delete.DeleteReason <- "Unknown ValidationSet"
+
+            use! response = ValidationSetIntegrationHelpers.postAsync "/validation-set/delete" (createJsonContent delete)
+            let expectedError = ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist
+            do! BranchServerTestHelpers.assertBadRequestGraceError expectedError response
+
+            // A different ID leaves any record written by the refused delete visible to the Repository query.
+            let setId = Guid.NewGuid()
+            let create = ValidationSetIntegrationHelpers.createParameters repositoryId (string setId) branchId "after-refusal"
+            let! _ = ValidationSetIntegrationHelpers.postOkBodyAsync "/validation-set/create" create
+
+            let repository = Guid.Parse repositoryId
+            let branch = Guid.Parse branchId
+            let matches = Grace.Actors.Services.matchesValidationSet repository
+            let! host = AspireTestHost.startAsync testUserId
+            use cosmos = AspireTestHost.createCosmosClient host
+            let container = cosmos.GetContainer(host.CosmosDatabaseName, host.CosmosContainerName)
+
+            do!
+                AspireTestHost.OrleansClient.withClientAsync host (fun client ->
+                    task {
+                        /// Resolve every projected ID before filtering, including any missing or malformed state.
+                        let load (id: Guid) =
+                            let actor = client.GetGrain<Grace.Actors.Interfaces.IValidationSetActor>(id)
+                            actor.Get(generateCorrelationId ())
+
+                        /// Use the hosted clients because the test process does not own the silo's storage context.
+                        let scan fold =
+                            task {
+                                let query = Grace.Actors.Services.validationSetQuery repository
+                                use iterator = container.GetItemQueryIterator<Grace.Actors.Services.ActorIdValue>(query)
+
+                                /// Read a complete page through the same state checks used by PromotionSet Apply.
+                                let read () =
+                                    task {
+                                        let! page = iterator.ReadNextAsync()
+                                        let! rows = Grace.Actors.Services.loadValidationPage matches load page.Resource
+                                        Assert.That(rows |> List.map (fun row -> row.ValidationSetId), Does.Not.Contain(unknownId))
+                                        return rows
+                                    }
+
+                                return! Grace.Actors.Services.foldValidationPages (fun () -> iterator.HasMoreResults) read fold []
+                            }
+
+                        let! listed = scan (Grace.Actors.Services.collectValidationSets (fun _ -> true))
+
+                        Assert.That(listed |> List.map (fun dto -> dto.ValidationSetId), Is.EqualTo([ setId ]))
+
+                        let! required = scan (Grace.Actors.Services.collectRequirements branch)
+
+                        let actual = required |> List.map (fun (_, id, validation) -> id, validation)
+
+                        Assert.That(actual, Is.EqualTo([ setId, create.Validations.Head ]))
+                    }
+                    :> Task)
+        }
 
     /// Checks that actor reads preserve rules, requirements and logical deletion.
     [<Test>]

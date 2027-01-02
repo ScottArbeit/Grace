@@ -24,7 +24,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Linq
 open System.Threading.Tasks
 
@@ -35,8 +34,6 @@ module Owner =
     type Validations<'T when 'T :> OwnerParameters> = 'T -> ValueTask<Result<unit, OwnerError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Owner.Server")
-
-    let activitySource = new ActivitySource("Owner")
 
     /// Generic processor for all Owner commands.
     let processCommandWithPostSuccess<'T when 'T :> OwnerParameters>
@@ -52,7 +49,6 @@ module Owner =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -62,12 +58,6 @@ module Owner =
                 /// Coordinates handle command processing for Grace Server.
                 let handleCommand (ownerId: string) cmd =
                     task {
-                        let t = cmd.GetType()
-
-                        let isSupported =
-                            not <| (isNull t.Namespace)
-                            && t.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)
-
                         let ownerGuid = Guid.Parse(ownerId)
                         let actorProxy = Owner.CreateActorProxy ownerGuid (getCorrelationId context)
                         let metadata = createMetadata context
@@ -93,11 +83,11 @@ module Owner =
                                 .enhance(parameterDictionary :> IReadOnlyDictionary<string, obj>)
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             match! postSuccess () with
-                            | Ok () -> return! context |> result200Ok graceReturnValue
+                            | Ok() -> return! context |> result200Ok graceReturnValue
                             | Error failure ->
                                 let graceError = failure.GraceError
 
@@ -105,18 +95,16 @@ module Owner =
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
                                     .enhance("Command", commandName)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
                                 |> ignore
 
-                                return!
-                                    context
-                                    |> CreatorScopeAdminGrant.postSuccessFailureResult failure
+                                return! context |> CreatorScopeAdminGrant.postSuccessFailureResult failure
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             log.LogDebug(
@@ -165,11 +153,10 @@ module Owner =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance("Command", commandName)
                             .enhance("Path", context.Request.Path.Value)
-                            .enhance ("Error", errorMessage)
+                            .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Owner.Server.processCommand. CorrelationId: {correlationId}.",
@@ -181,7 +168,7 @@ module Owner =
                     (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result500ServerError graceError
         }
@@ -193,6 +180,7 @@ module Owner =
     /// Runs an Owner query after its validations pass and sends `answer`'s body as the response's only body.
     /// Validation failures answer 400 and exceptions answer 500, each with a GraceError.
     let private processQueryAnswering<'T, 'U when 'T :> OwnerParameters>
+        (route: string)
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
@@ -201,7 +189,6 @@ module Owner =
         (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -224,17 +211,17 @@ module Owner =
                         (GraceError.Create (OwnerError.getErrorMessage error) correlationId)
                             .enhance(parameterDictionary)
                             .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 let graceError =
                     (GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
+                do! logRequestFailure context route (ex.GetType().Name)
                 return! context |> result500ServerError graceError
         }
 
@@ -246,14 +233,14 @@ module Owner =
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
         =
-        processQueryAnswering context parameters validations maxCount query (fun queryResult context ->
+        processQueryAnswering "/owner/get" context parameters validations maxCount query (fun queryResult context ->
             let graceIds = getGraceIds context
 
             let graceReturnValue =
                 (GraceReturnValue.Create queryResult (getCorrelationId context))
                     .enhance(getParametersAsDictionary parameters)
                     .enhance(nameof OwnerId, graceIds.OwnerId)
-                    .enhance ("Path", context.Request.Path.Value)
+                    .enhance("Path", context.Request.Path.Value)
 
             context |> result200Ok graceReturnValue)
 
@@ -266,7 +253,8 @@ module Owner =
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
         =
-        processQueryAnswering context parameters validations maxCount query (fun queryResult context -> context |> result200Ok queryResult)
+        processQueryAnswering "/owner/listOrganizations" context parameters validations maxCount query (fun queryResult context ->
+            context |> result200Ok queryResult)
 
     /// Create an owner.
     let Create: HttpHandler =
@@ -276,15 +264,14 @@ module Owner =
                 let validations (parameters: CreateOwnerParameters) =
                     [|
                         Owner.ownerIdDoesNotExist parameters.OwnerId parameters.CorrelationId OwnerIdAlreadyExists
-                        Owner.ownerNameDoesNotExist parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist None parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateOwnerParameters) =
                     let ownerIdGuid = Guid.Parse(parameters.OwnerId)
 
-                    Create(ownerIdGuid, OwnerName parameters.OwnerName)
-                    |> returnValueTask
+                    Create(ownerIdGuid, OwnerName parameters.OwnerName) |> returnValueTask
 
                 /// Ensures creator admin before the handler returns success.
                 let ensureCreatorAdmin () =
@@ -306,17 +293,17 @@ module Owner =
             task {
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: SetOwnerNameParameters) =
+                    let ownerId = (getGraceIds context).OwnerId
+
                     [|
                         String.isNotEmpty parameters.NewName OwnerError.OwnerNameIsRequired
                         String.isValidGraceName parameters.NewName OwnerError.InvalidOwnerName
                         Owner.ownerIsNotDeleted context parameters.CorrelationId OwnerError.OwnerIsDeleted
-                        Owner.ownerNameDoesNotExist parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist (Some ownerId) parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetOwnerNameParameters) =
-                    SetName(OwnerName parameters.NewName)
-                    |> returnValueTask
+                let command (parameters: SetOwnerNameParameters) = SetName(OwnerName parameters.NewName) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetName)
                 return! processCommand context validations command
@@ -336,12 +323,7 @@ module Owner =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetOwnerTypeParameters) =
-                    OwnerCommand.SetType(
-                        discriminatedUnionFromString<OwnerType>(
-                            parameters.OwnerType
-                        )
-                            .Value
-                    )
+                    OwnerCommand.SetType(discriminatedUnionFromString<OwnerType>(parameters.OwnerType).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetType)
@@ -362,13 +344,7 @@ module Owner =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetOwnerSearchVisibilityParameters) =
-                    OwnerCommand.SetSearchVisibility(
-                        Utilities
-                            .discriminatedUnionFromString<SearchVisibility>(
-                                parameters.SearchVisibility
-                            )
-                            .Value
-                    )
+                    OwnerCommand.SetSearchVisibility(Utilities.discriminatedUnionFromString<SearchVisibility>(parameters.SearchVisibility).Value)
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetSearchVisibility)
@@ -388,9 +364,7 @@ module Owner =
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: SetOwnerDescriptionParameters) =
-                    OwnerCommand.SetDescription(parameters.Description)
-                    |> returnValueTask
+                let command (parameters: SetOwnerDescriptionParameters) = OwnerCommand.SetDescription(parameters.Description) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetDescription)
                 return! processCommand context validations command
@@ -402,10 +376,7 @@ module Owner =
             task {
                 try
                     /// Implements validations for the server request pipeline.
-                    let validations (parameters: ListOrganizationsParameters) =
-                        [|
-                            Guid.isValidAndNotEmptyGuid parameters.OwnerId OwnerError.InvalidOwnerId
-                        |]
+                    let validations (parameters: ListOrganizationsParameters) = [| Guid.isValidAndNotEmptyGuid parameters.OwnerId OwnerError.InvalidOwnerId |]
 
                     /// Implements query for the server request pipeline.
                     let query (context: HttpContext) (maxCount: int) (actorProxy: IOwnerActor) = actorProxy.ListOrganizations(getCorrelationId context)
@@ -413,8 +384,9 @@ module Owner =
                     let! parameters = context |> parse<ListOrganizationsParameters>
                     // The documented answer is the OrganizationId -> OrganizationName map itself.
                     return! processRawQuery context parameters validations 1 query
-                with
-                | ex ->
+                with ex ->
+                    do! logRequestFailure context "/owner/listOrganizations" (ex.GetType().Name)
+
                     return!
                         context
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
@@ -445,13 +417,13 @@ module Owner =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: OwnerParameters) =
+                let validations (parameters: UndeleteOwnerParameters) =
                     [|
                         Owner.ownerIsDeleted context parameters.CorrelationId OwnerError.OwnerIsNotDeleted
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: OwnerParameters) = OwnerCommand.Undelete |> returnValueTask
+                let command (parameters: UndeleteOwnerParameters) = OwnerCommand.Undelete |> returnValueTask
 
                 context.Items.Add("Command", nameof Undelete)
                 return! processCommand context validations command
@@ -491,8 +463,7 @@ module Owner =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -509,7 +480,7 @@ module Owner =
                     let graceError =
                         (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
                             .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result500ServerError graceError
             }

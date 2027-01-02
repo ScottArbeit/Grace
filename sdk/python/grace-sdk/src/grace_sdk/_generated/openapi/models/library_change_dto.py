@@ -20,7 +20,7 @@ import json
 
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List
+from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
 from grace_sdk._generated.openapi.models.library_change_kind import LibraryChangeKind
 from grace_sdk._generated.openapi.models.library_conflict_provenance_dto import LibraryConflictProvenanceDto
@@ -39,7 +39,7 @@ class LibraryChangeDto(BaseModel):
     accepted_by: StrictStr = Field(alias="AcceptedBy")
     library_catalog_version: UUID = Field(alias="LibraryCatalogVersion")
     item: LibraryItemDto = Field(alias="Item")
-    conflict: LibraryConflictProvenanceDto = Field(alias="Conflict")
+    conflict: Optional[LibraryConflictProvenanceDto] = Field(alias="Conflict")
     __properties: ClassVar[List[str]] = ["OperationId", "ChangeKind", "AcceptedAt", "AcceptedBy", "LibraryCatalogVersion", "Item", "Conflict"]
 
     model_config = ConfigDict(
@@ -87,6 +87,11 @@ class LibraryChangeDto(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of conflict
         if self.conflict:
             _dict['Conflict'] = self.conflict.to_dict()
+        # set to None if conflict (nullable) is None
+        # and model_fields_set contains the field
+        if self.conflict is None and "conflict" in self.model_fields_set:
+            _dict['Conflict'] = None
+
         return _dict
 
     @classmethod

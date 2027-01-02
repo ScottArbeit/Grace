@@ -1,7 +1,7 @@
 #Requires -Version 7.6
 
 [CmdletBinding()]
-param()
+param([switch] $StaticOnly)
 
 $ErrorActionPreference = 'Stop'
 $infraRoot = Split-Path -Parent $PSScriptRoot
@@ -79,6 +79,23 @@ Assert-Pattern $labTemplate "skuName:\s*'GP_S_Gen5_1'" 'The lab profile must use
 Assert-Pattern $labTemplate "modules/redis-container\.bicep" 'The lab profile must use the disposable Redis container module.'
 Assert-PatternAbsent $labTemplate "modules/redis\.bicep" 'The lab profile must not deploy Azure Managed Redis.'
 
+$cosmosModule = Get-Content -LiteralPath (Join-Path $infraRoot 'modules/cosmos.bicep') -Raw
+Assert-Pattern $productionTemplate "(?m)^\s*continuousBackup:\s*true\s*$" 'Production must enable continuous Cosmos backup.'
+Assert-PatternAbsent $labTemplate 'continuousBackup|backupPolicy' 'Leave the lab backup policy unchanged.'
+Assert-Pattern $cosmosModule 'param continuousBackup bool = false' 'Backup changes require an explicit opt-in.'
+Assert-Pattern $cosmosModule "\.\.\.\(continuousBackup \? \{\s*backupPolicy:\s*\{\s*type: 'Continuous'\s*continuousModeProperties:\s*\{\s*tier: 'Continuous7Days'\s*\}\s*\}\s*\} : \{\}\)" 'Use seven-day continuous backup only when enabled.'
+foreach ($profile in @($labTemplate, $productionTemplate)) {
+    Assert-Pattern $profile "module\s+cosmos\s+'modules/cosmos\.bicep'" 'Both profiles must deploy the shared Cosmos module.'
+}
+foreach ($template in @($productionTemplate, $containerAppModule)) {
+    Assert-Pattern $template '(?m)^@secure\(\)\s+@minLength\(44\)\s+param libraryTokenSecret string\s*$' 'Require a secure Library token secret without a default.'
+    Assert-PatternAbsent $template '(?im)^output.*libraryTokenSecret' 'Never output the Library token secret.'
+}
+Assert-Pattern $productionTemplate 'libraryTokenSecret:\s*libraryTokenSecret' 'Pass the Library secret to the app module.'
+Assert-Pattern $containerAppModule "secrets:\s*\[\s*\{\s*name:\s*'library-token-secret'\s*value:\s*libraryTokenSecret\s*\}" 'Store the Library secret in Container Apps.'
+Assert-Pattern $containerAppModule "name:\s*'grace__libraries__token_secret',\s*secretRef:\s*'library-token-secret'\s*\}" 'Reference the Library secret in the environment.'
+Assert-PatternAbsent $containerAppModule "name:\s*'grace__libraries__token_secret',\s*value:|env:\s*\[[^\]]*libraryTokenSecret" 'Never inline the Library secret in the environment.'
+Assert-Pattern $cosmosModule 'for libraryContainer in libraryContainers:\s*\{\s*parent: database\s*name: libraryContainer.name' 'Create the Library containers in the Grace database.'
 $libraryContainerLayouts = [ordered]@{
     'grace-library-control' = @('/PartitionKey')
     'grace-library-changes' = @('/PartitionKey', '/PartitionKey2')
@@ -88,9 +105,9 @@ $libraryContainerLayouts = [ordered]@{
 }
 foreach ($libraryContainer in $libraryContainerLayouts.GetEnumerator()) {
     $pathPattern = ($libraryContainer.Value | ForEach-Object { "'$([regex]::Escape($_))'" }) -join '\s*'
-    Assert-Pattern $labTemplate "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "The lab profile must create $($libraryContainer.Key) with its ordered Library partition-key paths."
+    Assert-Pattern $cosmosModule "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "Cosmos must create $($libraryContainer.Key) with its ordered Library partition-key paths."
 }
-Assert-Pattern $labTemplate "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Lab Library containers must use Hash for one path and MultiHash for more.'
+Assert-Pattern $cosmosModule "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Library containers must use Hash for one path and MultiHash for more.'
 
 Assert-Pattern $productionTemplate 'serverless:\s*false' 'The production-shaped profile must use provisioned Cosmos throughput.'
 Assert-Pattern $productionTemplate 'param\s+cosmosProvisionedThroughput\s+int(\s|$)' 'The production-shaped profile must require Cosmos throughput.'
@@ -112,6 +129,26 @@ Assert-Pattern $redisModule 'Microsoft\.Cache/redisEnterprise/databases/accessPo
 Assert-Pattern $redisModule "accessPolicyName:\s*'default'" 'Azure Managed Redis must assign its stable default data-plane policy.'
 Assert-Pattern $redisModule 'objectId:\s*graceServerPrincipalId' 'Azure Managed Redis must assign the policy to the Grace Server identity.'
 
+Assert-Pattern $productionTemplate 'allowAzureServices:\s*true' 'Production SQL must allow Azure services.'
+Assert-PatternAbsent $labTemplate 'allowAzureServices' 'Keep the lab client firewall rule.'
+Assert-Pattern $sqlModule 'param allowAzureServices bool = false' 'Azure network access must be opt-in.'
+Assert-Pattern $sqlModule "firewallRules@[^']+' = if \(allowAzureServices\)[^}]+endIpAddress: '0\.0\.0\.0'\s*startIpAddress: '0\.0\.0\.0'" 'Use the Azure services firewall rule.'
+Assert-Pattern $sqlModule 'azureADOnlyAuthentication: true' 'SQL must require Entra authentication.'
+Assert-Pattern $productionTemplate 'Authentication=Active Directory Managed Identity;User Id=\$\{identity.outputs.clientId\};' 'Use the Grace Server identity for Operations SQL.'
+$setupSql = Get-Content -LiteralPath (Join-Path $infraRoot 'Initialize-Operations.sql') -Raw
+$operationsData = Get-Content -LiteralPath (Join-Path $infraRoot '../src/Grace.Operations.Data/OperationsData.fs') -Raw
+$table = [regex]::Match($operationsData, '(?s)CREATE TABLE ops\.RepositoryStorageChange .*?\);').Value
+if (!$table -or !$setupSql.Replace("`r", '').Contains($table.Replace("`r", ''))) {
+    throw 'Deployment must create the same storage change table as local setup.'
+}
+$identityModule = Get-Content -LiteralPath (Join-Path $infraRoot 'modules/managed-identity.bicep') -Raw
+Assert-Pattern $identityModule 'output clientId string = identity\.properties\.clientId\b' 'Expose the managed identity client ID.'
+Assert-Pattern $infraReadme '(?m)^\$clientId = \[guid\]::Parse\(\$outputs\.graceServerIdentityClientId\.value\)\s+\$sid = \[Convert\]::ToHexString\(\$clientId\.ToByteArray\(\)\)\s+Invoke-Sqlcmd\b' 'Build the SQL SID from the deployed client ID.'
+Assert-Pattern $infraReadme '-Variable "ClientSid=0x\$sid"' 'Pass the binary client ID to SQL setup.'
+Assert-Pattern $setupSql 'CREATE USER \[GraceServer\] WITH SID = \$\(ClientSid\), TYPE = E' 'Create the database user with the managed identity client ID.'
+Assert-Pattern $setupSql 'AND sid = \$\(ClientSid\)' 'Check the existing user against the same client ID.'
+Assert-Pattern $setupSql 'GRANT SELECT, INSERT ON OBJECT::ops.RepositoryStorageChange TO \[GraceServer\]' 'Permit only storage change reads and inserts.'
+Assert-PatternAbsent $setupSql '(?im)^\s*(ALTER ROLE|GRANT (?!SELECT, INSERT ON OBJECT::ops\.RepositoryStorageChange ))' 'Do not grant additional rights.'
 Assert-Pattern $sqlModule "Microsoft\.Sql/servers/databases@2025-01-01" 'The SQL module must use the API version that supports free-limit behavior.'
 Assert-Pattern $sqlModule 'autoPauseDelay:\s*autoPauseDelayMinutes' 'The SQL module must apply the selected auto-pause delay.'
 Assert-Pattern $sqlModule 'minCapacity:\s*json\(minimumCapacity\)' 'The SQL module must apply the selected serverless minimum capacity.'
@@ -133,7 +170,7 @@ Assert-Pattern $productionTemplate 'bootstrapSystemAdminUsers:\s*bootstrapSystem
 Assert-Pattern $productionTemplate "startsWith\(validatedGraceServerImage, '\$\{registry\.outputs\.loginServer\}/'\)" 'Grace Server must use the registry created by its deployment.'
 Assert-Pattern $productionTemplate 'output\s+graceServerFqdn\s+string' 'The production-shaped profile must expose the Grace Server hostname.'
 Assert-Pattern $productionTemplate 'output\s+graceServerReadyRevisionName\s+string\s*=\s*graceServer\.outputs\.latestReadyRevisionName' 'The production-shaped profile must expose the latest ready Grace Server revision.'
-Assert-Pattern $productionTemplate 'output\s+graceServerIdentityClientId\s+string' 'The production-shaped profile must expose the Grace Server identity client ID.'
+Assert-Pattern $productionTemplate 'output\s+graceServerIdentityClientId\s+string\s*=\s*identity\.outputs\.clientId\b' 'The production-shaped profile must expose the Grace Server identity client ID.'
 Assert-Pattern $productionTemplate 'output\s+graceServerIdentityPrincipalId\s+string' 'The production-shaped profile must expose the Grace Server identity principal ID.'
 
 Assert-Pattern $containerRegistryModule 'adminUserEnabled:\s*false' 'The registry must not enable administrator credentials.'
@@ -143,6 +180,7 @@ Assert-Pattern $containerAppModule 'maxReplicas:\s*1' 'Grace Server must keep ex
 Assert-Pattern $containerAppModule "external:\s*true" 'Grace Server must expose external HTTPS ingress.'
 Assert-Pattern $containerAppModule 'targetPort:\s*5000' 'Grace Server ingress must target its documented HTTP port.'
 Assert-Pattern $containerAppModule 'registries:\s*\[[\s\S]*identity:\s*identityId' 'Grace Server must use its managed identity for registry pulls.'
+Assert-PatternAbsent $containerAppModule "name:\s*'grace__debug_environment'" 'Production must use normal Orleans membership and Azure Table retry timings.'
 Assert-Pattern $containerAppModule "name:\s*'AZURE_CLIENT_ID'" 'Grace Server must select its user-assigned identity at runtime.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__authority',\s*value:\s*oidcAuthority" 'Grace Server must receive its OIDC authority from the deployment.'
 Assert-Pattern $containerAppModule "name:\s*'grace__auth__oidc__audience',\s*value:\s*oidcAudience" 'Grace Server must receive its OIDC audience from the deployment.'
@@ -157,7 +195,7 @@ Assert-Pattern $containerAppModule "type:\s*'Readiness'" 'Grace Server must have
 Assert-Pattern $containerAppModule "type:\s*'Liveness'" 'Grace Server must have a liveness probe.'
 Assert-Pattern $containerAppModule "path:\s*'/healthz'" 'Grace Server HTTP probes must use the existing health endpoint.'
 Assert-PatternAbsent $containerAppModule '(registryPassword|passwordSecretRef|adminUserEnabled:\s*true)' 'The Container App must not use registry credentials.'
-Assert-PatternAbsent $containerAppModule '(grace__redis__(username|password|ca_certificate)|secretRef)' 'The Container App must not receive Redis credentials, custom trust, or secrets.'
+Assert-PatternAbsent $containerAppModule '(grace__redis__(username|password|ca_certificate)|grace__redis__[^}]*secretRef)' 'The Container App must not receive Redis credentials, custom trust, or secrets.'
 
 Assert-Pattern $graceServerDockerfile 'FROM\s+mcr\.microsoft\.com/dotnet/aspnet:11\.0\s+AS\s+final' 'The production image must use the ASP.NET runtime image.'
 Assert-Pattern $graceServerDockerfile 'dotnet publish[^\r\n]+-c Release' 'The production image must publish Grace Server in Release mode.'
@@ -184,9 +222,16 @@ Assert-PatternAbsent $serviceBusModule '(?i)usage' 'The Service Bus module must 
 Assert-PatternAbsent $containerAppModule 'operational_facts' 'The Grace Server container must not receive usage topic settings.'
 
 $partitionedTopicCount = ([regex]::Matches($serviceBusModule, 'enablePartitioning:\s*true')).Count
-if ($partitionedTopicCount -ne 1) {
-    throw "The Grace event topic must enable partitioning; found $partitionedTopicCount partitioned topic declarations."
+if ($partitionedTopicCount -ne 2) {
+    throw "Grace events and webhook retries each require a partitioned topic. Found $partitionedTopicCount declarations."
 }
+Assert-Pattern $serviceBusModule "resource retrySubscription [^\r\n]+\s+parent: retryTopic\s+name: 'grace-server'" 'The retry subscription must belong to the dedicated retry topic.'
+if (([regex]::Matches($serviceBusModule, 'parent:\s*retryTopic\b')).Count -ne 1) {
+    throw 'A second subscription would receive a copy of each webhook retry.'
+}
+Assert-Pattern $serviceBusModule "resource retryTopic [^\r\n]+\s+parent: serviceBus\s+name: 'gracewebhookretries'" 'Webhook retries need a separate topic.'
+Assert-PatternAbsent $containerAppModule 'grace__azure_service_bus__webhook_retry_(topic|subscription)' 'Production must leave webhook retries opt-in until lifecycle verification.'
+Assert-PatternAbsent $labRunner 'grace__azure_service_bus__webhook_retry_(topic|subscription).*\$outputs' 'The lab must not enable retry delivery from deployment outputs.'
 Assert-PatternAbsent $serviceBusModule 'enablePartitioning:\s*false' 'The Service Bus module must not create an unpartitioned topic.'
 Assert-Pattern $labRunner "DeploymentSuffix\s*=\s*\(Get-Date\s+-Format\s+'yyyyMMdd'\)" 'The lab runner must derive its default deployment suffix at runtime.'
 Assert-PatternAbsent $labRunner "DeploymentSuffix\s*=\s*'\d{8}'" 'The lab runner must not embed a dated deployment suffix.'
@@ -201,6 +246,11 @@ Assert-Pattern $labRunner "'deployment', 'group', 'create'[\s\S]*Clear-LabRedisD
 Assert-Pattern $labRunner "-PreflightOnly[\s\S]*Invoke-BicepBuilds[\s\S]*'deployment', 'group', 'create'" 'Deploy must reject a pre-existing Grace Server listener before rotating Azure credentials.'
 Assert-PatternAbsent $labRunner 'redis(ServerPrivateKey|AclFile|Password)=\$' 'The runner must not place secure Redis values in Azure CLI arguments.'
 Assert-PatternAbsent $labRunner 'Write-(Host|LabStatus)[^\r\n]*(Password|ServerKeyBase64|AclBase64|CaBase64)' 'The runner must not write generated Redis material to status output.'
+
+if ($StaticOnly) {
+    Write-Host 'Static infrastructure profile assertions passed.'
+    return
+}
 
 $expectedInventory = @(
     [pscustomobject]@{ name = 'expected-redis'; type = 'Microsoft.ContainerInstance/containerGroups' }

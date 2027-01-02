@@ -39,22 +39,17 @@ module WorkingDirectoryUpdateReplacementTests =
         let files entries = Map.ofList (("keep.txt", "keep") :: entries)
 
         match name with
-        | "file-to-directory" ->
-            files [ "item", "old" ],
-            files [ "item/new.txt", "new"
-                    "item/sub/second.txt", "second" ]
-        | "directory-to-file" ->
-            files [ "item/deep/old.txt", "old"
-                    "item/side.txt", "side" ],
-            files [ "item", "new" ]
+        | "file-to-directory" -> files [ "item", "old" ], files [ "item/new.txt", "new"; "item/sub/second.txt", "second" ]
+        | "directory-to-file" -> files [ "item/deep/old.txt", "old"; "item/side.txt", "side" ], files [ "item", "new" ]
         | "edit-add-remove" ->
-            files [ "src/edit.txt", "old"
-                    "src/gone.txt", "gone"
-                    "src/stay.txt", "stay" ],
-            files [ "src/added.txt", "added"
+            files [ "src/edit.txt", "old"; "src/gone.txt", "gone"; "src/stay.txt", "stay" ],
+            files
+                [
+                    "src/added.txt", "added"
                     "src/edit.txt", "new"
                     "src/more/extra.txt", "extra"
-                    "src/stay.txt", "stay" ]
+                    "src/stay.txt", "stay"
+                ]
         | other -> invalidArg (nameof name) other
 
     /// Returns the parent of one normalized path.
@@ -70,10 +65,7 @@ module WorkingDirectoryUpdateReplacementTests =
             | value when value = Constants.RootDirectoryPath -> []
             | value -> value :: up value
 
-        files
-        |> Map.toList
-        |> List.collect (fst >> up)
-        |> List.distinct
+        files |> Map.toList |> List.collect (fst >> up) |> List.distinct
 
     /// Builds one complete rooted status whose hashes come from the production functions.
     let private status (configuration: GraceConfiguration) (files: Map<string, string>) =
@@ -94,11 +86,7 @@ module WorkingDirectoryUpdateReplacementTests =
 
                     LocalFileVersion.CreateWithHashes
                         (RelativePath file)
-                        (Sha256Hash(
-                            Convert
-                                .ToHexString(SHA256.HashData bytes)
-                                .ToLowerInvariant()
-                        ))
+                        (Sha256Hash(Convert.ToHexString(SHA256.HashData bytes).ToLowerInvariant()))
                         (Blake3Hash(ContentAddress.computeBlake3Hex bytes))
                         false
                         (int64 bytes.Length)
@@ -123,10 +111,7 @@ module WorkingDirectoryUpdateReplacementTests =
                     (RelativePath path)
                     (Services.computeSha256ForDirectoryEntries (RelativePath path) entries)
                     (Services.computeBlake3ForDirectory (RelativePath path) entries)
-                    (List<DirectoryVersionId>(
-                        children
-                        |> List.map (fun child -> child.DirectoryVersionId)
-                    ))
+                    (List<DirectoryVersionId>(children |> List.map (fun child -> child.DirectoryVersionId)))
                     (List<LocalFileVersion>(direct))
                     (entries |> Array.sumBy (fun entry -> entry.Size))
                     DateTime.UtcNow
@@ -146,14 +131,8 @@ module WorkingDirectoryUpdateReplacementTests =
     /// Describes every path outside .grace with its kind and text.
     let private tree root =
         Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories)
-        |> Seq.map (fun path ->
-            Path
-                .GetRelativePath(root, path)
-                .Replace('\\', '/'),
-            path)
-        |> Seq.filter (fun (relative, _) ->
-            relative <> ".grace"
-            && not (relative.StartsWith ".grace/"))
+        |> Seq.map (fun path -> Path.GetRelativePath(root, path).Replace('\\', '/'), path)
+        |> Seq.filter (fun (relative, _) -> relative <> ".grace" && not (relative.StartsWith ".grace/"))
         |> Seq.map (fun (relative, path) ->
             if Directory.Exists path then
                 relative + "/"
@@ -164,12 +143,7 @@ module WorkingDirectoryUpdateReplacementTests =
 
     /// Describes the tree a finished update must leave.
     let private expected (files: Map<string, string>) =
-        Seq.append
-            (directoriesOf files
-             |> Seq.map (fun path -> path + "/"))
-            (files
-             |> Map.toSeq
-             |> Seq.map (fun (path, text) -> $"{path}={text}"))
+        Seq.append (directoriesOf files |> Seq.map (fun path -> path + "/")) (files |> Map.toSeq |> Seq.map (fun (path, text) -> $"{path}={text}"))
         |> Seq.sort
         |> String.concat " "
 
@@ -182,7 +156,7 @@ module WorkingDirectoryUpdateReplacementTests =
         | WorkingDirectoryUpdateContracts.Outcome.Unchanged _ -> "Unchanged"
         | WorkingDirectoryUpdateContracts.Outcome.Rejected failure -> $"Rejected: {reason failure}"
         | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure -> $"UpdateIncomplete: {reason failure}"
-        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure) -> $"FinalizationIncomplete: {reason failure}"
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure) -> $"FinalizationIncomplete: {reason failure}"
 
     /// Holds one disposable repository that runs the same recorded operation as often as asked.
     type private Repository =
@@ -220,8 +194,7 @@ module WorkingDirectoryUpdateReplacementTests =
             configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
             configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-            Directory.CreateDirectory configuration.GraceDirectory
-            |> ignore
+            Directory.CreateDirectory configuration.GraceDirectory |> ignore
 
             saveConfigFile (Path.Combine(configuration.GraceDirectory, Constants.GraceConfigFileName)) configuration
             resetConfiguration ()
@@ -229,18 +202,15 @@ module WorkingDirectoryUpdateReplacementTests =
             let configuration = Current()
 
             for path in directoriesOf before do
-                Directory.CreateDirectory(Path.Combine(root, path))
-                |> ignore
+                Directory.CreateDirectory(Path.Combine(root, path)) |> ignore
 
-            for KeyValue (path, text) in before do
+            for KeyValue(path, text) in before do
                 File.WriteAllText(Path.Combine(root, path), text)
 
             LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile (status configuration before)
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
-            let currentStatus =
-                LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
-                |> wait
+            let currentStatus = LocalStateDb.readStatusSnapshot configuration.GraceStatusFile |> wait
 
             // Every attempt at the same files must name the same target, so each target status is built once.
             let targets = Dictionary<Map<string, string>, GraceStatus>()
@@ -262,8 +232,7 @@ module WorkingDirectoryUpdateReplacementTests =
                 let manifest =
                     [
                         for directory in targetStatus.Index.Values do
-                            if directory.DirectoryVersionId
-                               <> targetStatus.RootDirectoryId then
+                            if directory.DirectoryVersionId <> targetStatus.RootDirectoryId then
                                 WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory directory.RelativePath
 
                             for file in directory.Files do
@@ -299,21 +268,12 @@ module WorkingDirectoryUpdateReplacementTests =
                         WorkingDirectoryUpdateContracts.ResolvedTargetGraph.create acceptedPhase selection target targetStatus metadata manifest
                         |> required
 
-                    WorkingDirectoryUpdate.run acceptedPhase selection graph prepared "replacement" CancellationToken.None injection
+                    WorkingDirectoryUpdate.run acceptedPhase selection graph prepared CancellationToken.None injection
                     |> wait
                     |> WorkingDirectoryUpdate.projectRunOutcome
 
                 let runConnect force =
-                    WorkingDirectoryUpdate.Connect.run
-                        target
-                        currentStatus
-                        targetStatus
-                        prepared
-                        "branch-event-v1:1"
-                        force
-                        "replacement"
-                        CancellationToken.None
-                        injection
+                    WorkingDirectoryUpdate.Connect.run target currentStatus targetStatus prepared "branch-event-v1:1" force CancellationToken.None injection
                     |> wait
 
                 match caller with
@@ -326,7 +286,6 @@ module WorkingDirectoryUpdateReplacementTests =
                         metadata
                         prepared
                         "branch-event-v1:2"
-                        "replacement"
                         revision
                         CancellationToken.None
                         injection
@@ -346,9 +305,7 @@ module WorkingDirectoryUpdateReplacementTests =
                     Attempt = attempt
                     Saved =
                         fun files ->
-                            (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
-                             |> wait)
-                                .RootDirectoryId = (targetStatusOf files).RootDirectoryId
+                            (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile |> wait).RootDirectoryId = (targetStatusOf files).RootDirectoryId
                     Marker =
                         fun () ->
                             WorkingDirectoryUpdateCoordination.Marker.readEvidence scope
@@ -362,7 +319,9 @@ module WorkingDirectoryUpdateReplacementTests =
             Environment.CurrentDirectory <- originalDirectory
             resetConfiguration ()
             SqliteConnection.ClearAllPools()
-            if Directory.Exists root then Directory.Delete(root, true)
+
+            if Directory.Exists root then
+                Directory.Delete(root, true)
 
     /// Uses normal effects.
     let private normal = WorkingDirectoryUpdate.LocalApplication.none
@@ -376,15 +335,23 @@ module WorkingDirectoryUpdateReplacementTests =
                 fun point ->
                     if point = WorkingDirectoryUpdate.LocalApplication.DuringApplication then
                         finished <- finished + 1
-                        if finished = count then raise (IOException "injected stop")
+
+                        if finished = count then
+                            raise (IOException "injected stop")
         }
 
     /// Throws at one named boundary.
-    let private stopAt boundary = { normal with ThrowAt = fun point -> if point = boundary then raise (IOException "injected stop") }
+    let private stopAt boundary =
+        { normal with
+            ThrowAt =
+                fun point ->
+                    if point = boundary then
+                        raise (IOException "injected stop")
+        }
 
     /// Requires a finished update: the exact target tree, the saved target status, and no marker.
     let private assertFinished (repository: Repository) after (outcome: string) =
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(outcome, Is.EqualTo "Updated")
             Assert.That(tree repository.Root, Is.EqualTo(expected after))
             Assert.That(repository.Saved after, Is.True)
@@ -410,7 +377,7 @@ module WorkingDirectoryUpdateReplacementTests =
                     let half = tree repository.Root
                     let marker = repository.Marker()
 
-                    Assert.Multiple (fun () ->
+                    Assert.Multiple(fun () ->
                         Assert.That(first, Is.EqualTo "UpdateIncomplete: injected stop")
                         Assert.That(marker.IsSome, Is.True)
                         Assert.That(repository.Saved after, Is.False))
@@ -445,8 +412,7 @@ module WorkingDirectoryUpdateReplacementTests =
             let mutable outcome = repository.Attempt after (stopAfter 1)
             let mutable attempts = 1
 
-            while outcome = "UpdateIncomplete: injected stop"
-                  && attempts < 20 do
+            while outcome = "UpdateIncomplete: injected stop" && attempts < 20 do
                 outcome <- repository.Attempt after (stopAfter 1)
                 attempts <- attempts + 1
 
@@ -457,8 +423,7 @@ module WorkingDirectoryUpdateReplacementTests =
     let private write root path (text: string) =
         let full = Path.Combine(root, path)
 
-        Directory.CreateDirectory(Path.GetDirectoryName full)
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName full) |> ignore
 
         File.WriteAllText(full, text)
 
@@ -474,8 +439,7 @@ module WorkingDirectoryUpdateReplacementTests =
             write root "item/mine.txt" "mine"
             fun () -> File.Delete(full "item/mine.txt")
         | "extra directory in new directory" ->
-            Directory.CreateDirectory(full "item/mine")
-            |> ignore
+            Directory.CreateDirectory(full "item/mine") |> ignore
 
             fun () -> Directory.Delete(full "item/mine")
         | "file where a new directory was" ->
@@ -548,7 +512,7 @@ module WorkingDirectoryUpdateReplacementTests =
                 let refused = repository.Attempt after normal
                 TestContext.Out.WriteLine refused
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(refused, Does.StartWith "Rejected")
                     Assert.That(tree repository.Root, Is.EqualTo changed)
                     Assert.That(repository.Marker(), Is.EqualTo recorded)
@@ -581,7 +545,7 @@ module WorkingDirectoryUpdateReplacementTests =
                                     raise (OperationCanceledException "injected cancellation")
                     }
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(recorded.IsSome, Is.True)
                 Assert.That(cancelled, Does.StartWith "Rejected")
                 Assert.That(tree repository.Root, Is.EqualTo half)
@@ -605,11 +569,14 @@ module WorkingDirectoryUpdateReplacementTests =
             let recorded = repository.Marker()
             Assert.That(recorded.IsSome, Is.True)
             let half = tree repository.Root
-            if forget then repository.ForgetMarker()
+
+            if forget then
+                repository.ForgetMarker()
+
             let requested = if forget then after else after.Add("other.txt", "other")
             let refused = repository.Attempt requested normal
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(refused, Does.StartWith "Rejected")
                 Assert.That(tree repository.Root, Is.EqualTo half)
                 Assert.That(repository.Marker(), Is.EqualTo(if forget then None else recorded))
@@ -630,13 +597,13 @@ module WorkingDirectoryUpdateReplacementTests =
             let refused = repository.Attempt after normal
             TestContext.Out.WriteLine refused
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(refused, Does.StartWith "Rejected")
                 Assert.That(tree repository.Root, Is.EqualTo changed)
                 Assert.That(repository.Marker(), Is.EqualTo None)
                 Assert.That(repository.Saved after, Is.False))
 
-            for KeyValue (path, text) in before do
+            for KeyValue(path, text) in before do
                 write repository.Root path text
 
             assertFinished repository after (repository.Attempt after normal))
@@ -667,15 +634,10 @@ module WorkingDirectoryUpdateReplacementTests =
 
             TestContext.Out.WriteLine outcome
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(reached, Is.True)
 
-                Assert.That(
-                    outcome,
-                    Does
-                        .StartWith("Rejected")
-                        .Or.StartWith("UpdateIncomplete")
-                )
+                Assert.That(outcome, Does.StartWith("Rejected").Or.StartWith("UpdateIncomplete"))
 
                 Assert.That(File.ReadAllText(Path.Combine(repository.Root, path)), Is.EqualTo "mine")
                 Assert.That(repository.Saved after, Is.False)))

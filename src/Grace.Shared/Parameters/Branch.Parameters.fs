@@ -145,17 +145,15 @@ module Branch =
         member val public FullSha = false with get, set
         member val public MaxCount = 50 with get, set
 
+        /// GetTags matches the whole name ignoring case and returns the newest visible Tag with its stored spelling.
+        [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)>]
+        member val public TagName: string = null with get, set
+
     /// Represents get latest references by reference type parameters.
     type GetLatestReferencesByReferenceTypeParameters() =
         inherit BranchParameters()
 
-        member val public ReferenceTypes: ReferenceType array =
-            [|
-                Promotion
-                Commit
-                Checkpoint
-                Save
-            |] with get, set
+        member val public ReferenceTypes: ReferenceType array = [| Promotion; Commit; Checkpoint; Save |] with get, set
 
     /// Parameters for the /branch/getDiffsForReferenceType endpoint.
     type GetDiffsForReferenceTypeParameters() =
@@ -187,14 +185,15 @@ module Branch =
         /// Validates annotation request fields before command execution builds line attribution.
         member this.Validate() =
             [
-                if isNull this.ReferenceTypes then "ReferenceTypes must not be null."
+                if isNull this.ReferenceTypes then
+                    "ReferenceTypes must not be null."
 
                 match validateLineRange this.LineRange with
-                | Ok () -> ()
+                | Ok() -> ()
                 | Error errors -> yield! errors
 
                 match validateMaxReferences this.MaxReferences with
-                | Ok () -> ()
+                | Ok() -> ()
                 | Error errors -> yield! errors
             ]
             |> function
@@ -205,6 +204,8 @@ module Branch =
     type GetBranchParameters() =
         inherit BranchQueryParameters()
         member val public IncludeDeleted = false with get, set
+        /// Ask /branch/get to identify the latest Reference only when it can protect a no-op Switch.
+        member val public IncludeSwitchSaveProtection = false with get, set
 
     /// Represents list contents parameters.
     type ListContentsParameters() =

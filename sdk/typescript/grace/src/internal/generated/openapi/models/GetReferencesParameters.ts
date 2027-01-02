@@ -91,6 +91,12 @@ export interface GetReferencesParameters {
      * @memberof GetReferencesParameters
      */
     MaxCount?: number;
+    /**
+     * Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
+     * @type {string}
+     * @memberof GetReferencesParameters
+     */
+    TagName?: string;
 }
 
 /**
@@ -122,6 +128,7 @@ export function GetReferencesParametersFromJSONTyped(json: any, ignoreDiscrimina
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
         'FullSha': json['FullSha'] == null ? undefined : json['FullSha'],
         'MaxCount': json['MaxCount'] == null ? undefined : json['MaxCount'],
+        'TagName': json['TagName'] == null ? undefined : json['TagName'],
     };
 }
 
@@ -148,5 +155,6 @@ export function GetReferencesParametersToJSONTyped(value?: GetReferencesParamete
         'BranchName': value['BranchName'],
         'FullSha': value['FullSha'],
         'MaxCount': value['MaxCount'],
+        'TagName': value['TagName'],
     };
 }

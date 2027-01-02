@@ -28,6 +28,26 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for owner keys, proxies, state, or workflow transitions.
 module Owner =
 
+    /// Clear the affected names before saving so local lookups can only repopulate them from saved events.
+    let internal saveOwnerEvent currentName eventType (clearOwnerId: string -> Task) (write: unit -> Task) : Task =
+        let names =
+            match eventType with
+            | OwnerEventType.Created(_, name) -> [ name ]
+            | OwnerEventType.NameSet name -> [ currentName; name ]
+            | _ -> []
+
+        if names.IsEmpty then
+            write ()
+        else
+            clearNamesThenWrite
+                nameLookupGate
+                names
+                ownerNameKey
+                (fun name ->
+                    memoryCache.RemoveOwnerNameEntry name
+                    clearOwnerId name)
+                write
+
     /// Implements the Orleans grain for owner actor.
     type OwnerActor([<PersistentState(StateName.Owner, Constants.GraceActorStorage)>] state: IPersistentState<List<OwnerEvent>>) =
         inherit Grain()
@@ -60,19 +80,28 @@ module Owner =
             Task.CompletedTask
 
         /// Applies one persisted Owner event to this activation's in-memory state.
-        member private this.ApplyEvent ownerEvent =
+        member private this.ApplyEvent(ownerEvent: OwnerEvent) =
             task {
                 try
-                    state.State.Add(ownerEvent)
+                    /// Append only after the name grains have been cleared, so a failed clear cannot leave an unsaved event.
+                    let write () =
+                        log.LogInformation(
+                            "{CurrentInstant}: Owner.Actor writing state. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",
+                            getCurrentInstantExtended (),
+                            ownerEvent.Metadata.CorrelationId,
+                            ownerDto.OwnerId
+                        )
 
-                    log.LogInformation(
-                        "{CurrentInstant}: Owner.Actor writing state. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",
-                        getCurrentInstantExtended (),
-                        ownerEvent.Metadata.CorrelationId,
-                        ownerDto.OwnerId
-                    )
+                        state.State.Add(ownerEvent)
+                        state.WriteStateAsync()
 
-                    do! state.WriteStateAsync()
+                    /// Clear the grain for the spelling being released or claimed.
+                    let clearOwnerId name =
+                        let correlationId = ownerEvent.Metadata.CorrelationId
+                        let actor = OwnerName.CreateActorProxy name correlationId
+                        actor.ClearOwnerId correlationId
+
+                    do! saveOwnerEvent ownerDto.OwnerName ownerEvent.Event clearOwnerId write
 
                     if Option.isSome (PhysicalDeletionGuard.ownerDeletionEvent ownerEvent) then
                         this.ForgetCachedDeletedState()
@@ -111,26 +140,20 @@ module Owner =
                     returnValue
                         .enhance(nameof OwnerId, ownerDto.OwnerId)
                         .enhance(nameof OwnerName, ownerDto.OwnerName)
-                        .enhance (nameof OwnerEventType, getDiscriminatedUnionFullName ownerEvent.Event)
+                        .enhance(nameof OwnerEventType, getDiscriminatedUnionFullName ownerEvent.Event)
                     |> ignore
 
                     return Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
                     log.LogError(ex, "Exception in Owner.Actor: event: {event}", (serialize ownerEvent))
                     log.LogError("Exception details: {exception}", serialize exceptionResponse)
                     let graceError = GraceError.Create (getErrorMessage OwnerError.FailedWhileApplyingEvent) ownerEvent.Metadata.CorrelationId
 
-                    graceError
-                        .enhance(
-                            "Exception details",
-                            exceptionResponse.``exception``
-                            + exceptionResponse.innerException
-                        )
+                    (withExceptionDetails exceptionResponse graceError)
                         .enhance(nameof OwnerId, ownerDto.OwnerId)
                         .enhance(nameof OwnerName, ownerDto.OwnerName)
-                        .enhance (nameof OwnerEventType, getDiscriminatedUnionFullName ownerEvent.Event)
+                        .enhance(nameof OwnerEventType, getDiscriminatedUnionFullName ownerEvent.Event)
                     |> ignore
 
                     return Error graceError
@@ -300,7 +323,7 @@ module Owner =
                             return Error(GraceError.Create (getErrorMessage OwnerError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
-                            | OwnerCommand.Create (_, _) ->
+                            | OwnerCommand.Create(_, _) ->
                                 match ownerDto.UpdatedAt with
                                 | Some _ -> return Error(GraceError.Create (getErrorMessage OwnerError.OwnerIdAlreadyExists) metadata.CorrelationId)
                                 | None -> return Ok command
@@ -317,30 +340,21 @@ module Owner =
                             let! eventResult =
                                 task {
                                     match command with
-                                    | OwnerCommand.Create (ownerId, ownerName) -> return Ok(OwnerEventType.Created(ownerId, ownerName))
-                                    | OwnerCommand.SetName newName ->
-                                        // Clear the OwnerNameActor for the old name.
-                                        let ownerNameActor = OwnerName.CreateActorProxy ownerDto.OwnerName metadata.CorrelationId
-                                        do! ownerNameActor.ClearOwnerId metadata.CorrelationId
-                                        memoryCache.RemoveOwnerNameEntry ownerDto.OwnerName
-
-                                        // Set the OwnerNameActor for the new name.
-                                        let ownerNameActor = OwnerName.CreateActorProxy ownerDto.OwnerName metadata.CorrelationId
-                                        do! ownerNameActor.SetOwnerId ownerDto.OwnerId metadata.CorrelationId
-                                        memoryCache.CreateOwnerNameEntry newName ownerDto.OwnerId
-
-                                        return Ok(OwnerEventType.NameSet newName)
+                                    | OwnerCommand.Create(ownerId, ownerName) -> return Ok(OwnerEventType.Created(ownerId, ownerName))
+                                    | OwnerCommand.SetName newName -> return Ok(OwnerEventType.NameSet newName)
                                     | OwnerCommand.SetType ownerType -> return Ok(OwnerEventType.TypeSet ownerType)
                                     | OwnerCommand.SetSearchVisibility searchVisibility -> return Ok(OwnerEventType.SearchVisibilitySet searchVisibility)
                                     | OwnerCommand.SetDescription description -> return Ok(OwnerEventType.DescriptionSet description)
-                                    | OwnerCommand.DeleteLogical (force, deleteReason) ->
+                                    | OwnerCommand.DeleteLogical(force, deleteReason) ->
                                         // Get the list of organizations that aren't already deleted.
                                         let! organizations = getOrganizations ownerDto.OwnerId Int32.MaxValue false
 
                                         // If the owner contains active organizations, and the force flag is not set, return an error.
-                                        if not <| force
-                                           && organizations.Length > 0
-                                           && organizations.Any(fun organization -> organization.DeletedAt |> Option.isNone) then
+                                        if
+                                            not <| force
+                                            && organizations.Length > 0
+                                            && organizations.Any(fun organization -> organization.DeletedAt |> Option.isNone)
+                                        then
                                             let metadataObj =
                                                 Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
 
@@ -360,8 +374,7 @@ module Owner =
                                                     { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
 
                                                 do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
+                                                    (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
                                                         ReminderTypes.PhysicalDeletion
                                                         DefaultPhysicalDeletionReminderDuration
                                                         (ReminderState.OwnerPhysicalDeletion physicalDeletionReminderState)
@@ -385,8 +398,7 @@ module Owner =
                                 //logToConsole $"In Owner.Actor.Handle(): GraceEvent: {serialize event}; Metadata: {serialize metadata}"
                                 return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error -> return Error error
-                        with
-                        | ex ->
+                        with ex ->
                             let metadataObj = Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
                             return Error(GraceError.CreateWithMetadata ex String.Empty metadata.CorrelationId metadataObj)
                     }

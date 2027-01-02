@@ -80,23 +80,38 @@ module Organization =
             Task.CompletedTask
 
         /// Applies one persisted Organization event to this activation's in-memory state.
-        member private this.ApplyEvent organizationEvent =
+        member private this.ApplyEvent(organizationEvent: OrganizationEvent) =
             task {
                 try
-                    state.State.Add(organizationEvent)
+                    /// Leave the event list untouched until both name caches have been cleared.
+                    let write () =
+                        state.State.Add(organizationEvent)
+                        state.WriteStateAsync()
 
-                    do! state.WriteStateAsync()
+                    match organizationEvent.Event with
+                    | OrganizationEventType.Created _
+                    | OrganizationEventType.NameSet _ ->
+                        let entries = staleOrganizationNameEntries organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        let correlationId = organizationEvent.Metadata.CorrelationId
+
+                        do!
+                            clearNamesThenWrite
+                                nameLookupGate
+                                entries
+                                (fun (owner, name) -> organizationNameKey owner name)
+                                (fun (owner, name) ->
+                                    memoryCache.RemoveOrganizationNameEntry owner name
+                                    let actor = OrganizationName.CreateActorProxy owner name correlationId
+                                    actor.ClearOrganizationId correlationId)
+                                write
+                    | _ -> do! write ()
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
-
-                    // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
-                    forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
 
                     // Update the Dto based on the current event.
-                    organizationDto <-
-                        organizationDto
-                        |> OrganizationDto.UpdateDto organizationEvent
+                    organizationDto <- organizationDto |> OrganizationDto.UpdateDto organizationEvent
 
                     // Publish the event to the rest of the world.
                     let graceEvent = OrganizationEvent organizationEvent
@@ -107,11 +122,10 @@ module Organization =
                             .enhance(nameof OwnerId, organizationDto.OwnerId)
                             .enhance(nameof OrganizationId, organizationDto.OrganizationId)
                             .enhance(nameof OrganizationName, organizationDto.OrganizationName)
-                            .enhance (nameof OrganizationEventType, getDiscriminatedUnionFullName organizationEvent.Event)
+                            .enhance(nameof OrganizationEventType, getDiscriminatedUnionFullName organizationEvent.Event)
 
                     return Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let exceptionResponse = ExceptionResponse.Create ex
 
                     let graceError =
@@ -119,15 +133,10 @@ module Organization =
                             (OrganizationError.getErrorMessage OrganizationError.FailedWhileApplyingEvent)
                             organizationEvent.Metadata.CorrelationId
 
-                    graceError
-                        .enhance(
-                            "Exception details",
-                            exceptionResponse.``exception``
-                            + exceptionResponse.innerException
-                        )
+                    (withExceptionDetails exceptionResponse graceError)
                         .enhance(nameof OrganizationId, organizationDto.OrganizationId)
                         .enhance(nameof OrganizationName, organizationDto.OrganizationName)
-                        .enhance (nameof OrganizationEventType, getDiscriminatedUnionFullName organizationEvent.Event)
+                        .enhance(nameof OrganizationEventType, getDiscriminatedUnionFullName organizationEvent.Event)
                     |> ignore
 
                     return Error graceError
@@ -266,17 +275,6 @@ module Organization =
                 this.correlationId <- correlationId
                 Task.FromResult(organizationDto)
 
-            /// Coordinates repository exists logic for the Organization actor.
-            member this.RepositoryExists repositoryName correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    let actorProxy = RepositoryName.CreateActorProxy organizationDto.OwnerId organizationDto.OrganizationId repositoryName correlationId
-
-                    match! actorProxy.GetRepositoryId(correlationId) with
-                    | Some repositoryId -> return true
-                    | None -> return false
-                }
-
             /// Returns list repositories data from the Organization actor state or related storage.
             member this.ListRepositories correlationId =
                 task {
@@ -307,7 +305,7 @@ module Organization =
                             return Error(GraceError.Create (getErrorMessage OrganizationError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
-                            | OrganizationCommand.Create (organizationId, organizationName, ownerId) ->
+                            | OrganizationCommand.Create(organizationId, organizationName, ownerId) ->
                                 match organizationDto.UpdatedAt with
                                 | Some _ ->
                                     return Error(GraceError.Create (OrganizationError.getErrorMessage OrganizationIdAlreadyExists) metadata.CorrelationId)
@@ -326,21 +324,23 @@ module Organization =
                             let! eventResult =
                                 task {
                                     match command with
-                                    | OrganizationCommand.Create (organizationId, organizationName, ownerId) ->
+                                    | OrganizationCommand.Create(organizationId, organizationName, ownerId) ->
                                         return Ok(OrganizationEventType.Created(organizationId, organizationName, ownerId))
-                                    | OrganizationCommand.SetName (organizationName) -> return Ok(OrganizationEventType.NameSet(organizationName))
-                                    | OrganizationCommand.SetType (organizationType) -> return Ok(OrganizationEventType.TypeSet(organizationType))
-                                    | OrganizationCommand.SetSearchVisibility (searchVisibility) ->
+                                    | OrganizationCommand.SetName(organizationName) -> return Ok(OrganizationEventType.NameSet(organizationName))
+                                    | OrganizationCommand.SetType(organizationType) -> return Ok(OrganizationEventType.TypeSet(organizationType))
+                                    | OrganizationCommand.SetSearchVisibility(searchVisibility) ->
                                         return Ok(OrganizationEventType.SearchVisibilitySet(searchVisibility))
-                                    | OrganizationCommand.SetDescription (description) -> return Ok(OrganizationEventType.DescriptionSet(description))
-                                    | OrganizationCommand.DeleteLogical (force, deleteReason) ->
+                                    | OrganizationCommand.SetDescription(description) -> return Ok(OrganizationEventType.DescriptionSet(description))
+                                    | OrganizationCommand.DeleteLogical(force, deleteReason) ->
                                         // Get the list of branches that aren't already deleted.
                                         let! repositories = getRepositories organizationDto.OwnerId organizationDto.OrganizationId Int32.MaxValue false
 
                                         // If the organization contains repositories, and any of them isn't already deleted, and the force flag is not set, return an error.
-                                        if not <| force
-                                           && repositories.Length > 0
-                                           && repositories.Any(fun repository -> repository.DeletedAt |> Option.isNone) then
+                                        if
+                                            not <| force
+                                            && repositories.Length > 0
+                                            && repositories.Any(fun repository -> repository.DeletedAt |> Option.isNone)
+                                        then
                                             let metadataObj =
                                                 Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
 
@@ -360,8 +360,7 @@ module Organization =
                                                     { DeleteReason = deleteReason; CorrelationId = metadata.CorrelationId }
 
                                                 do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
+                                                    (this :> IGraceReminderWithGuidKey).ScheduleReminderAsync
                                                         ReminderTypes.PhysicalDeletion
                                                         DefaultPhysicalDeletionReminderDuration
                                                         (ReminderState.OrganizationPhysicalDeletion physicalDeletionReminderState)
@@ -384,8 +383,7 @@ module Organization =
                             match eventResult with
                             | Ok event -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error -> return Error error
-                        with
-                        | ex ->
+                        with ex ->
                             let metadataObj = Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
                             return Error(GraceError.CreateWithMetadata ex String.Empty metadata.CorrelationId metadataObj)
                     }

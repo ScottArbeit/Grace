@@ -109,7 +109,7 @@ module ManifestContributionRepair =
         | DiagnosisTarget.DirectoryVersion value ->
             requiredGuid "Target.DirectoryVersion" value
             |> Result.map (fun parsed -> DiagnosisSelector.DirectoryVersionId(parsed, None))
-        | DiagnosisTarget.Counter (repositoryId, storagePoolId, manifestAddress) ->
+        | DiagnosisTarget.Counter(repositoryId, storagePoolId, manifestAddress) ->
             match requiredGuid "Target.Counter.RepositoryId" repositoryId with
             | Error error -> Error error
             | Ok _ when String.IsNullOrWhiteSpace storagePoolId -> Error "Target.Counter.StoragePoolId must not be empty."
@@ -122,10 +122,12 @@ module ManifestContributionRepair =
     let validateRequest reportJson expectedReportSha256 execute =
         if String.IsNullOrWhiteSpace reportJson then
             Error "ReportJson is required."
-        elif String.IsNullOrWhiteSpace expectedReportSha256
-             || expectedReportSha256.Length <> 64
-             || expectedReportSha256
-                |> Seq.exists (fun character -> not (Uri.IsHexDigit character)) then
+        elif
+            String.IsNullOrWhiteSpace expectedReportSha256
+            || expectedReportSha256.Length <> 64
+            || expectedReportSha256
+               |> Seq.exists (fun character -> not (Uri.IsHexDigit character))
+        then
             Error "ExpectedReportSha256 must contain exactly 64 hexadecimal characters."
         else
             try
@@ -146,8 +148,8 @@ module ManifestContributionRepair =
                         match ExactRelationshipReadBound.create report.MaxRelationships with
                         | Error error -> Error error
                         | Ok bound -> Ok(report, selector, bound, execute)
-            with
-            | :? JsonException -> Error "ReportJson must contain valid diagnosis JSON."
+            with :? JsonException ->
+                Error "ReportJson must contain valid diagnosis JSON."
 
     /// Parses the provider-neutral identity emitted by diagnosis back into one exact relationship.
     let private parseRelationshipIdentity identity =
@@ -156,9 +158,11 @@ module ManifestContributionRepair =
         else
             let separator = identity.IndexOf('|')
 
-            if separator <= 0
-               || separator = identity.Length - 1
-               || identity.IndexOf('|', separator + 1) >= 0 then
+            if
+                separator <= 0
+                || separator = identity.Length - 1
+                || identity.IndexOf('|', separator + 1) >= 0
+            then
                 Error $"Repair relationship identity '{identity}' is malformed."
             else
                 ExactRelationshipKey.tryParse { PartitionKey = identity[.. separator - 1]; ItemId = identity[separator + 1 ..] }
@@ -203,8 +207,7 @@ module ManifestContributionRepair =
 
         if isNull report.ActorFacts then
             errors.Add "ActorFacts must not be JSON null."
-        elif report.ActorFacts
-             |> Array.exists (fun fact -> isNull (box fact)) then
+        elif report.ActorFacts |> Array.exists (fun fact -> isNull (box fact)) then
             errors.Add "ActorFacts must not contain JSON null."
 
         if isNull report.MissingRelationships then
@@ -231,7 +234,7 @@ module ManifestContributionRepair =
         else
             for identity in report.StaleRelationships do
                 match parseRelationshipIdentity identity with
-                | Ok (ExactRelationship.DirectoryVersionManifest _ as relationship) ->
+                | Ok(ExactRelationship.DirectoryVersionManifest _ as relationship) ->
                     actions.Add
                         { Action = { Kind = "RemoveStaleExactRelationship"; Identity = identity }; Target = RepairMutationTarget.Relationship relationship }
                 | Ok _ -> errors.Add $"Only an exact DirectoryVersion-manifest relationship can be removed as stale: '{identity}'."
@@ -291,14 +294,9 @@ module ManifestContributionRepair =
                         || target.StartsWith("RemoveStaleExactRelationship:", StringComparison.Ordinal)
                         || target.StartsWith("ReconcileRepositoryContentCount:", StringComparison.Ordinal)))
 
-            let derivedTargets =
-                actions
-                |> Seq.map actionTarget
-                |> Seq.sort
-                |> Seq.toArray
+            let derivedTargets = actions |> Seq.map actionTarget |> Seq.sort |> Seq.toArray
 
-            if derivedTargets
-               <> (recognizedTargets |> Array.sort) then
+            if derivedTargets <> (recognizedTargets |> Array.sort) then
                 errors.Add "Structured diagnosis differences do not match the report's concrete repair targets."
 
         if errors.Count > 0 then
@@ -318,42 +316,90 @@ module ManifestContributionRepair =
             |> Seq.toArray
             |> Ok
 
-    /// Splits a valid plan into the actions a repair may run and the actions it refuses (#1159). A count above its
-    /// relationships can mean that a retried Save counted the manifest twice, or that a Save has counted it and not yet
-    /// written its relationship. Nothing Grace stores tells these apart, so the repair never lowers a count. It also leaves
-    /// that manifest's relationships alone. Writing a missing one would stop a Save that has not counted yet from counting.
+    /// Finds the counters whose count is above their relationships.
+    let private countersAboveRelationships (report: ManifestContributionDiagnosisReport) =
+        report.CountEvidence
+        |> Array.choose (fun evidence ->
+            match evidence.StoredCount, evidence.RebuiltCount, counterFromEvidence evidence with
+            | Some stored, Some rebuilt, Ok counter when rebuilt < stored -> Some counter
+            | _ -> None)
+
+    /// Names the counter that counts one DirectoryVersionManifest relationship.
+    let private counterForRelationship (relationship: DirectoryVersionManifestRelationship) : CounterTuple =
+        { RepositoryId = relationship.RepositoryId; StoragePoolId = relationship.StoragePoolId; ManifestAddress = relationship.ManifestAddress }
+
+    /// Splits a valid plan into the actions a repair may run and the actions it refuses (#1159):
+    ///
+    /// - A count above its relationships holds the manifest's count and all its relationships. A retried Save may have counted
+    ///   the manifest twice, or a Save may have counted it and not yet written its relationship. Nothing Grace stores tells
+    ///   these apart, so the repair never lowers a count.
+    /// - A missing relationship holds itself and the manifest's count. The Save retry counts the manifest and then writes the
+    ///   relationship. Writing it here would stop a Save that has not counted yet from counting, and a count that looks correct
+    ///   can hide that. Raising the count here would make the retry count the manifest twice. Removing a stale relationship
+    ///   changes neither the count nor the missing relationship, so the repair still does that.
+    /// - A Save retry skips linked children. Leave all missing ParentChild relationships to the retry when any
+    ///   manifest relationship is missing, even if incomplete evidence kept that manifest out of the plan.
     let private splitRefused (report: ManifestContributionDiagnosisReport) (plan: RepairMutation array) =
-        let refusedCounters =
-            report.CountEvidence
-            |> Array.choose (fun evidence ->
-                match evidence.StoredCount, evidence.RebuiltCount, counterFromEvidence evidence with
-                | Some stored, Some rebuilt, Ok counter when rebuilt < stored -> Some counter
+        let missingRelationshipCounters =
+            report.MissingRelationships
+            |> Array.choose (fun identity ->
+                match parseRelationshipIdentity identity with
+                | Ok(ExactRelationship.DirectoryVersionManifest relationship) -> Some(counterForRelationship relationship)
                 | _ -> None)
+
+        let aboveRelationships = countersAboveRelationships report
 
         let isRefused mutation =
             match mutation.Target with
-            | RepairMutationTarget.Counter (counter, _) -> refusedCounters |> Array.contains counter
-            | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
-                refusedCounters
-                |> Array.contains
-                    { RepositoryId = relationship.RepositoryId; StoragePoolId = relationship.StoragePoolId; ManifestAddress = relationship.ManifestAddress }
+            | RepairMutationTarget.Counter(counter, _) ->
+                aboveRelationships |> Array.contains counter
+                || missingRelationshipCounters |> Array.contains counter
+            | RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) ->
+                mutation.Action.Kind = "GetOrAddExactRelationship"
+                || aboveRelationships |> Array.contains (counterForRelationship relationship)
+            | RepairMutationTarget.Relationship(ExactRelationship.ParentChild _) -> missingRelationshipCounters.Length > 0
             | RepairMutationTarget.Relationship _ -> false
 
         let refused, permitted = plan |> Array.partition isRefused
         permitted, refused
 
-    /// Tells the operator which counts were not lowered and why.
-    let private refusalMessage (refused: RepairMutation array) =
-        let counters =
+    /// Tells the operator which counts were not lowered and which missing relationships were left to the Save retry, and why.
+    let private refusalMessage (report: ManifestContributionDiagnosisReport) (refused: RepairMutation array) =
+        let aboveRelationships = countersAboveRelationships report
+
+        let notLowered =
             refused
             |> Array.choose (fun mutation ->
                 match mutation.Target with
-                | RepairMutationTarget.Counter _ -> Some mutation.Action.Identity
-                | RepairMutationTarget.Relationship _ -> None)
+                | RepairMutationTarget.Counter(counter, _) when aboveRelationships |> Array.contains counter -> Some mutation.Action.Identity
+                | _ -> None)
 
-        let identities = String.Join(", ", counters)
+        let leftToSave, parents =
+            refused
+            |> Array.filter (fun mutation -> mutation.Action.Kind = "GetOrAddExactRelationship")
+            |> Array.partition (fun mutation ->
+                match mutation.Target with
+                | RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest _) -> true
+                | _ -> false)
 
-        $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
+        let sentences =
+            [|
+                if notLowered.Length > 0 then
+                    let identities = String.Join(", ", notLowered)
+
+                    $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
+
+                if leftToSave.Length > 0 then
+                    let identities = String.Join(", ", leftToSave |> Array.map _.Action.Identity)
+
+                    $"Left the missing relationship {identities} and its manifest's count to the Save retry, which counts the manifest before it writes the relationship. Run a fresh diagnosis after the retry."
+
+                if parents.Length > 0 then
+                    let identities = String.Join(", ", parents |> Array.map _.Action.Identity)
+                    $"Left ParentChild relationships missing ({identities}) because a DirectoryVersionManifest relationship is missing. Linking children now could make the Save retry skip their manifests."
+            |]
+
+        String.Join(" ", sentences)
 
     /// Returns the source actor facts that must remain byte-for-byte stable during one signed execution.
     let private sourceFacts (report: ManifestContributionDiagnosisReport) =
@@ -389,15 +435,8 @@ module ManifestContributionRepair =
     /// Confirms that a fresh diagnosis still authorizes exactly one missing relationship action.
     let private requireMissingAction (report: ManifestContributionDiagnosisReport) identity mutation =
         if
-            not
-                (
-                    report.MissingRelationships
-                    |> Array.contains identity
-                )
-            || not (
-                report.RepairTargets
-                |> Array.contains (actionTarget mutation)
-            )
+            not (report.MissingRelationships |> Array.contains identity)
+            || not (report.RepairTargets |> Array.contains (actionTarget mutation))
         then
             invalidOp "Fresh diagnosis did not authorize this exact missing relationship repair."
 
@@ -413,7 +452,7 @@ module ManifestContributionRepair =
             requireMissingAction report mutation.Action.Identity mutation
 
             match mutation.Action.Kind, mutation.Target with
-            | "RepublishReferenceCreated", RepairMutationTarget.Relationship (ExactRelationship.ReferenceRoot relationship) ->
+            | "RepublishReferenceCreated", RepairMutationTarget.Relationship(ExactRelationship.ReferenceRoot relationship) ->
                 let! current = dependencies.GetReference relationship.ReferenceId
 
                 let fact =
@@ -423,8 +462,7 @@ module ManifestContributionRepair =
                 if
                     current.ReferenceId <> relationship.ReferenceId
                     || current.RepositoryId <> relationship.RepositoryId
-                    || current.DirectoryId
-                       <> relationship.RootDirectoryVersionId
+                    || current.DirectoryId <> relationship.RootDirectoryVersionId
                     || current.DeletedAt.IsSome
                     || not (String.Equals(fact.SnapshotJson, actorSnapshotJson current, StringComparison.Ordinal))
                 then
@@ -432,7 +470,7 @@ module ManifestContributionRepair =
 
                 cancellationToken.ThrowIfCancellationRequested()
                 do! dependencies.RepublishReferenceCreated relationship.ReferenceId
-            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.ParentChild relationship as exact) ->
+            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship(ExactRelationship.ParentChild relationship as exact) ->
                 let! current = dependencies.GetDirectoryVersion relationship.ParentDirectoryVersionId
 
                 let fact =
@@ -442,8 +480,7 @@ module ManifestContributionRepair =
                 if
                     current.DirectoryVersion.DirectoryVersionId
                     <> relationship.ParentDirectoryVersionId
-                    || current.DirectoryVersion.RepositoryId
-                       <> relationship.RepositoryId
+                    || current.DirectoryVersion.RepositoryId <> relationship.RepositoryId
                     || not (
                         current.DirectoryVersion.Directories
                         |> Seq.contains relationship.ChildDirectoryVersionId
@@ -454,49 +491,19 @@ module ManifestContributionRepair =
 
                 let! currentChild = dependencies.GetDirectoryVersion relationship.ChildDirectoryVersionId
 
-                if currentChild.DirectoryVersion.DirectoryVersionId
-                   <> relationship.ChildDirectoryVersionId
-                   || currentChild.DirectoryVersion.RepositoryId
-                      <> relationship.RepositoryId then
+                if
+                    currentChild.DirectoryVersion.DirectoryVersionId
+                    <> relationship.ChildDirectoryVersionId
+                    || currentChild.DirectoryVersion.RepositoryId <> relationship.RepositoryId
+                then
                     invalidOp "Child DirectoryVersion source changed before exact relationship repair."
 
                 cancellationToken.ThrowIfCancellationRequested()
                 let! _ = dependencies.GetOrAdd exact cancellationToken
 
                 ()
-            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship as exact) ->
-                let! current = dependencies.GetDirectoryVersion relationship.DirectoryVersionId
-
-                let fact =
-                    actorFact "DirectoryVersion" $"{relationship.DirectoryVersionId:D}" report
-                    |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not retain the DirectoryVersion snapshot.")
-
-                let sourceContainsManifest =
-                    match directManifests current fact.ActorId with
-                    | Error error -> invalidOp $"DirectoryVersion manifests became unreadable before exact relationship repair: {error.Error}"
-                    | Ok manifests ->
-                        manifests
-                        |> Array.exists (fun manifest ->
-                            manifest.StoragePoolId = relationship.StoragePoolId
-                            && manifest.ManifestAddress = relationship.ManifestAddress)
-
-                if
-                    current.DirectoryVersion.DirectoryVersionId
-                    <> relationship.DirectoryVersionId
-                    || current.DirectoryVersion.RepositoryId
-                       <> relationship.RepositoryId
-                    || not sourceContainsManifest
-                    || not (String.Equals(fact.SnapshotJson, actorSnapshotJson current, StringComparison.Ordinal))
-                then
-                    invalidOp "DirectoryVersion manifest source changed before exact relationship repair."
-
-                if not (hasCompleteManifestAccountingEvidence report relationship) then
-                    invalidOp "DirectoryVersion manifest repair requires complete current Increment accounting evidence."
-
-                cancellationToken.ThrowIfCancellationRequested()
-                let! _ = dependencies.GetOrAdd exact cancellationToken
-
-                ()
+            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest _) ->
+                invalidOp "A missing DirectoryVersionManifest relationship is left to the Save retry."
             | _ -> invalidOp "The missing relationship action did not match its typed target."
         }
 
@@ -520,15 +527,8 @@ module ManifestContributionRepair =
             let expectedTarget = $"RemoveStaleExactRelationship:{identity}"
 
             if
-                not
-                    (
-                        currentReport.StaleRelationships
-                        |> Array.contains identity
-                    )
-                || not (
-                    currentReport.RepairTargets
-                    |> Array.contains expectedTarget
-                )
+                not (currentReport.StaleRelationships |> Array.contains identity)
+                || not (currentReport.RepairTargets |> Array.contains expectedTarget)
             then
                 invalidOp "Fresh diagnosis did not authorize this exact stale relationship removal."
 
@@ -540,10 +540,12 @@ module ManifestContributionRepair =
                 actorFact "ManifestContributionWorkflow" workflowId currentReport
                 |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not retain the workflow snapshot.")
 
-            if actorFact "RepositoryContentCounter" counterId signedReport
-               <> Some currentCounterFact
-               || actorFact "ManifestContributionWorkflow" workflowId signedReport
-                  <> Some currentWorkflowFact then
+            if
+                actorFact "RepositoryContentCounter" counterId signedReport
+                <> Some currentCounterFact
+                || actorFact "ManifestContributionWorkflow" workflowId signedReport
+                   <> Some currentWorkflowFact
+            then
                 invalidOp "Counter or workflow evidence changed after the signed diagnosis."
 
             let countEvidence =
@@ -554,9 +556,11 @@ module ManifestContributionRepair =
                     && String.Equals(evidence.ManifestAddress, counterTuple.ManifestAddress, StringComparison.Ordinal))
                 |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not contain counter evidence for the stale relationship.")
 
-            if not (String.Equals(countEvidence.Completeness, "Complete", StringComparison.Ordinal))
-               || countEvidence.StoredCount.IsNone
-               || countEvidence.RebuiltCount.IsNone then
+            if
+                not (String.Equals(countEvidence.Completeness, "Complete", StringComparison.Ordinal))
+                || countEvidence.StoredCount.IsNone
+                || countEvidence.RebuiltCount.IsNone
+            then
                 invalidOp "Stale relationship removal requires complete current counter reconstruction."
 
             cancellationToken.ThrowIfCancellationRequested()
@@ -570,10 +574,8 @@ module ManifestContributionRepair =
                 |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not retain the DirectoryVersion snapshot.")
 
             if
-                source.DirectoryVersion.DirectoryVersionId
-                <> relationship.DirectoryVersionId
-                || source.DirectoryVersion.RepositoryId
-                   <> relationship.RepositoryId
+                source.DirectoryVersion.DirectoryVersionId <> relationship.DirectoryVersionId
+                || source.DirectoryVersion.RepositoryId <> relationship.RepositoryId
                 || not (String.Equals(sourceFact.SnapshotJson, actorSnapshotJson source, StringComparison.Ordinal))
             then
                 invalidOp "DirectoryVersion source changed before stale relationship removal."
@@ -646,10 +648,12 @@ module ManifestContributionRepair =
                 actorFact "ManifestContributionWorkflow" workflowId currentReport
                 |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not retain the workflow snapshot.")
 
-            if actorFact "RepositoryContentCounter" counterId signedReport
-               <> Some currentCounterFact
-               || actorFact "ManifestContributionWorkflow" workflowId signedReport
-                  <> Some currentWorkflowFact then
+            if
+                actorFact "RepositoryContentCounter" counterId signedReport
+                <> Some currentCounterFact
+                || actorFact "ManifestContributionWorkflow" workflowId signedReport
+                   <> Some currentWorkflowFact
+            then
                 invalidOp "Counter or workflow evidence changed after the signed diagnosis."
 
             let countEvidence =
@@ -660,9 +664,11 @@ module ManifestContributionRepair =
                     && String.Equals(evidence.ManifestAddress, counterTuple.ManifestAddress, StringComparison.Ordinal))
                 |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not contain the requested counter evidence.")
 
-            if not (String.Equals(countEvidence.Completeness, "Complete", StringComparison.Ordinal))
-               || countEvidence.StoredCount.IsNone
-               || countEvidence.RebuiltCount <> Some rebuiltCount then
+            if
+                not (String.Equals(countEvidence.Completeness, "Complete", StringComparison.Ordinal))
+                || countEvidence.StoredCount.IsNone
+                || countEvidence.RebuiltCount <> Some rebuiltCount
+            then
                 invalidOp "Counter repair requires fresh complete reconstruction for the same positive target."
 
             let! counter = dependencies.GetCounter counterTuple
@@ -715,18 +721,20 @@ module ManifestContributionRepair =
 
             let! decision = dependencies.Reconcile command
 
-            if decision.OperationId <> operationId
-               || decision.Counter.Count <> rebuiltCount
-               || decision.Counter.Revision <> counter.Revision + 1L
-               || not decision.Events.IsEmpty
-               || not decision.Intents.IsEmpty
-               || decision.Counter.LastCompletedChange
-                  |> Option.exists (fun change ->
-                      change.OperationId = operationId
-                      && change.PreviousCount = counter.Count
-                      && change.CurrentCount = rebuiltCount
-                      && change.Revision = counter.Revision + 1L)
-                  |> not then
+            if
+                decision.OperationId <> operationId
+                || decision.Counter.Count <> rebuiltCount
+                || decision.Counter.Revision <> counter.Revision + 1L
+                || not decision.Events.IsEmpty
+                || not decision.Intents.IsEmpty
+                || decision.Counter.LastCompletedChange
+                   |> Option.exists (fun change ->
+                       change.OperationId = operationId
+                       && change.PreviousCount = counter.Count
+                       && change.CurrentCount = rebuiltCount
+                       && change.Revision = counter.Revision + 1L)
+                   |> not
+            then
                 invalidOp "RepositoryContentCounter repair returned an invalid atomic logical transition."
         }
 
@@ -737,18 +745,14 @@ module ManifestContributionRepair =
             GeneratedAt = generatedAt
             DiagnosisReportSha256 = report.ReportSha256
             Execute = execute
-            ProposedActions =
-                proposed
-                |> Array.map (fun mutation -> mutation.Action)
-            AppliedActions =
-                applied
-                |> Array.map (fun mutation -> mutation.Action)
+            ProposedActions = proposed |> Array.map (fun mutation -> mutation.Action)
+            AppliedActions = applied |> Array.map (fun mutation -> mutation.Action)
             Outcome = outcome
             Message = message
         }
 
-    /// Executes each distinct permitted action at most once, then runs one final bounded diagnosis. A repair that refuses to
-    /// lower a count never reports VerifiedComplete.
+    /// Executes each distinct permitted action at most once, then runs one final bounded diagnosis. A repair that refuses an
+    /// action never reports VerifiedComplete.
     let internal repairWith
         (dependencies: RepairDependencies)
         generatedAt
@@ -784,8 +788,7 @@ module ManifestContributionRepair =
                             )
                     elif not execute then
                         let outcome =
-                            if plan.Length = 0
-                               && initialCurrent.Outcome = DiagnosisOutcome.VerifiedComplete then
+                            if plan.Length = 0 && initialCurrent.Outcome = DiagnosisOutcome.VerifiedComplete then
                                 RepairOutcome.VerifiedComplete
                             else
                                 RepairOutcome.IncompleteRetain
@@ -834,10 +837,11 @@ module ManifestContributionRepair =
                                     let currentProposed, currentRefused = splitRefused current currentPlan
                                     let actualRemaining = currentProposed |> Array.map actionKey
 
-                                    if sourceFacts current <> sourceFacts report
-                                       || actualRemaining <> expectedRemaining
-                                       || Array.map actionKey currentRefused
-                                          <> Array.map actionKey refused then
+                                    if
+                                        sourceFacts current <> sourceFacts report
+                                        || actualRemaining <> expectedRemaining
+                                        || Array.map actionKey currentRefused <> Array.map actionKey refused
+                                    then
                                         terminal <-
                                             Some(
                                                 result
@@ -942,7 +946,7 @@ module ManifestContributionRepair =
                     if refused.Length = 0 then
                         terminal.Value
                     else
-                        { terminal.Value with Message = $"{terminal.Value.Message} {refusalMessage refused}" }
+                        { terminal.Value with Message = $"{terminal.Value.Message} {refusalMessage report refused}" }
 
                 let terminalOutcome =
                     match completed.Outcome with
@@ -960,10 +964,10 @@ module ManifestContributionRepair =
     /// The Repository one repair mutation changes.
     let internal mutationRepositoryId (mutation: RepairMutation) =
         match mutation.Target with
-        | RepairMutationTarget.Relationship (ExactRelationship.ReferenceRoot relationship) -> relationship.RepositoryId
-        | RepairMutationTarget.Relationship (ExactRelationship.ParentChild relationship) -> relationship.RepositoryId
-        | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) -> relationship.RepositoryId
-        | RepairMutationTarget.Counter (counterTuple, _) -> counterTuple.RepositoryId
+        | RepairMutationTarget.Relationship(ExactRelationship.ReferenceRoot relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Relationship(ExactRelationship.ParentChild relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) -> relationship.RepositoryId
+        | RepairMutationTarget.Counter(counterTuple, _) -> counterTuple.RepositoryId
 
     /// Refuses a repair while a Repository its signed plan changes is deleted (#1220), before the repair reads or changes
     /// anything else, so nothing reaches RepositoryContentCounter. Returns the deleted-Repository error message, or the
@@ -982,10 +986,7 @@ module ManifestContributionRepair =
         task {
             let repositoryIds =
                 match buildPlan report with
-                | Ok proposed ->
-                    proposed
-                    |> Array.map mutationRepositoryId
-                    |> Array.distinct
+                | Ok proposed -> proposed |> Array.map mutationRepositoryId |> Array.distinct
                 | Error _ -> Array.empty
 
             let mutable deleted = false
@@ -1003,7 +1004,7 @@ module ManifestContributionRepair =
                 return Ok repairReport
         }
 
-    /// Creates the production bounded reads and the five approved repair-only mutations.
+    /// Creates the production bounded reads and the four approved repair-only mutations.
     let private productionDependencies (context: HttpContext) (bound: ExactRelationshipReadBound) =
         let store = ManifestContributionAccounting.CosmosExactRelationshipStore(cosmosContainer) :> IExactRelationshipStore
 
@@ -1022,36 +1023,46 @@ module ManifestContributionRepair =
 
             task {
                 match action.Action.Kind, action.Target with
-                | ("RepublishReferenceCreated"
-                  | "GetOrAddExactRelationship"),
-                  RepairMutationTarget.Relationship _ ->
+                | ("RepublishReferenceCreated" | "GetOrAddExactRelationship"), RepairMutationTarget.Relationship _ ->
                     let missingDependencies =
                         {
                             GetReference = fun referenceId -> (referenceActor referenceId).Get correlationId
                             RepublishReferenceCreated =
                                 fun referenceId ->
                                     task {
-                                        match! (referenceActor referenceId)
-                                            .RepublishCreated correlationId
-                                            with
+                                        match! (referenceActor referenceId).RepublishCreated correlationId with
                                         | Ok _ -> return ()
                                         | Error error -> return invalidOp error.Error
                                     }
-                            GetDirectoryVersion =
-                                fun directoryVersionId ->
-                                    (directoryVersionActor directoryVersionId)
-                                        .Get correlationId
-                            GetOrAdd = fun relationship token -> store.EnsurePresentAsync(relationship, token)
+                            GetDirectoryVersion = fun directoryVersionId -> (directoryVersionActor directoryVersionId).Get correlationId
+                            GetOrAdd =
+                                fun relationship token ->
+                                    task {
+                                        match relationship with
+                                        | ExactRelationship.ParentChild link ->
+                                            let key =
+                                                match ExactRelationshipKey.create relationship with
+                                                | Ok key -> key
+                                                | Error error -> invalidOp error
+
+                                            token.ThrowIfCancellationRequested()
+                                            let parent = directoryVersionActor link.ParentDirectoryVersionId
+
+                                            match! ManifestContributionAccounting.beginAccountingGroup parent repositoryId [| key |] correlationId with
+                                            | None -> return invalidOp "The parent no longer accepts outgoing relationships."
+                                            | Some(_, finish) ->
+                                                let! outcome = store.EnsurePresentAsync(relationship, token)
+                                                do! finish ()
+                                                return outcome
+                                        | _ -> return invalidOp "Only a missing parent-child relationship can be written by repair."
+                                    }
                         }
 
                     do! repairMissingRelationshipWith missingDependencies currentReport action cancellationToken
-                | "RemoveStaleExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
+                | "RemoveStaleExactRelationship", RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) ->
                     let staleDependencies =
                         {
-                            GetDirectoryVersion =
-                                fun directoryVersionId ->
-                                    (directoryVersionActor directoryVersionId)
-                                        .Get correlationId
+                            GetDirectoryVersion = fun directoryVersionId -> (directoryVersionActor directoryVersionId).Get correlationId
                             GetCounter =
                                 fun counterTuple ->
                                     let actor =
@@ -1080,7 +1091,7 @@ module ManifestContributionRepair =
                         }
 
                     do! removeStaleRelationshipWith staleDependencies signedReport currentReport action.Action.Identity relationship cancellationToken
-                | "ReconcileRepositoryContentCount", RepairMutationTarget.Counter (counterTuple, rebuiltCount) ->
+                | "ReconcileRepositoryContentCount", RepairMutationTarget.Counter(counterTuple, rebuiltCount) ->
                     let counterActor =
                         grainFactory.CreateActorProxyWithCorrelationId<IRepositoryContentCounterActor>(
                             RepositoryContentCounter.primaryKey counterTuple.RepositoryId counterTuple.StoragePoolId counterTuple.ManifestAddress,
@@ -1136,7 +1147,7 @@ module ManifestContributionRepair =
                     else
                         match validateRequest parameters.ReportJson parameters.ExpectedReportSha256 parameters.Execute with
                         | Error error -> return! RequestErrors.BAD_REQUEST error next context
-                        | Ok (report, _, bound, execute) ->
+                        | Ok(report, _, bound, execute) ->
                             let correlationId = getCorrelationId context
 
                             /// Asks the Repository actor whether the Repository is deleted.
@@ -1156,11 +1167,8 @@ module ManifestContributionRepair =
                                     bound
                                     report
                                     execute
-                                with
-                            | Error error ->
-                                return!
-                                    (context
-                                     |> result400BadRequest (GraceError.Create error correlationId))
+                            with
+                            | Error error -> return! (context |> result400BadRequest (GraceError.Create error correlationId))
                             | Ok repairReport -> return! context.WriteJsonAsync repairReport
                 with
                 | RelationshipBoundExceeded error -> return! RequestErrors.BAD_REQUEST error next context

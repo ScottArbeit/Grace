@@ -16,26 +16,16 @@ open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Repository
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
-open Microsoft.AspNetCore.Mvc
-open Microsoft.Extensions.Logging
-open NodaTime
 open System
-open OpenTelemetry.Trace
-open System.Globalization
-open System.Diagnostics
 open System.Threading.Tasks
-open System.Text.Json
 
 /// Contains Grace Server diff behavior and supporting helpers.
 module Diff =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> DiffParameters> = 'T -> ValueTask<Result<unit, DiffError>> array
 
-    let activitySource = new ActivitySource("Diff")
-
     //    task {
     //        try
-    //            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
     //            let! parameters = context |> parse<'T>
     //            let validationResults = validations parameters context
     //            let! validationsPassed = validationResults |> areValid
@@ -96,14 +86,32 @@ module Diff =
             if first then return! observe parameters.DirectoryVersionId2 else return false
         }
 
-    /// Read a Diff only when both inputs are visible in the authorized Repository.
-    let processQuery<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (validations: Validations<'T>) =
+    /// Translate the actor result after both inputs have passed visibility checks.
+    let internal readObservableDiff (context: HttpContext) (parameters: DiffParameters) (actorProxy: IDiffActor) =
         task {
             let correlationId = getCorrelationId context
             let graceIds = getGraceIds context
 
+            match! actorProxy.GetDiff graceIds.RepositoryId correlationId with
+            | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
+            | Some(Error error) ->
+                let! response = context |> result500ServerError error
+                let route = Middleware.ValidateIdsDecisions.endpointPath (context.GetEndpoint()) "/diff"
+                do! logRequestFailure context route "Diff computation failed"
+                return response
+            | Some(Ok diff) ->
+                let returnValue = GraceReturnValue.Create diff correlationId
+                returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
+                returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
+                return! context |> result200Ok returnValue
+        }
+
+    /// Read a Diff only when both inputs are visible in the authorized Repository.
+    let processQuery<'T when 'T :> DiffParameters> (context: HttpContext) (parameters: 'T) (validations: Validations<'T>) =
+        task {
+            let correlationId = getCorrelationId context
+
             try
-                use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
 
@@ -115,24 +123,14 @@ module Diff =
                     else
                         let actorProxy = Diff.CreateActorProxy parameters.DirectoryVersionId1 parameters.DirectoryVersionId2 correlationId
 
-                        match! actorProxy.GetDiff graceIds.RepositoryId correlationId with
-                        | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
-                        | Some (Error error) -> return! context |> result500ServerError error
-                        | Some (Ok diff) ->
-                            let returnValue = GraceReturnValue.Create diff correlationId
-                            returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
-                            returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
-                            return! context |> result200Ok returnValue
+                        return! readObservableDiff context parameters actorProxy
                 else
                     let! error = validationResults |> getFirstError
                     return! diffBadRequest context parameters (getErrorOptionMessage error)
-            with
-            | ex ->
+            with ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                        ex
-                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
+                    |> QueryFailure.answer "/diff" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
         }
 
     /// Populates the diff actor, without returning the diff. This is meant to be used when generating the diff through reacting to an event.
@@ -177,8 +175,8 @@ module Diff =
 
                             match! actorProxy.Compute repositoryId correlationId with
                             | None -> return! diffBadRequest context parameters (getErrorMessage DiffError.DirectoryDoesNotExist)
-                            | Some (Error error) -> return! context |> result500ServerError error
-                            | Some (Ok message) ->
+                            | Some(Error error) -> return! context |> result500ServerError error
+                            | Some(Ok message) ->
                                 let returnValue = GraceReturnValue.Create message correlationId
                                 returnValue.Properties.Add($"DirectoryVersionId1", $"{parameters.DirectoryVersionId1}")
                                 returnValue.Properties.Add($"DirectoryVersionId2", $"{parameters.DirectoryVersionId2}")
@@ -186,8 +184,7 @@ module Diff =
                     else
                         let! error = validationResults |> getFirstError
                         return! diffBadRequest context parameters (getErrorOptionMessage error)
-                with
-                | ex ->
+                with ex ->
                     return!
                         context
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
@@ -223,8 +220,9 @@ module Diff =
                     let! parameters = context |> parse<GetDiffParameters>
 
                     return! processQuery context parameters validations
-                with
-                | ex ->
+                with ex ->
+                    do! logRequestFailure context "/diff/getDiff" (ex.GetType().Name)
+
                     return!
                         context
                         |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))
@@ -313,13 +311,10 @@ module Diff =
                         return!
                             context
                             |> result400BadRequest (diffHashError context (DiffError.getErrorMessage error))
-                with
-                | ex ->
+                with ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/diff" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Retrieves a diff taken by comparing two DirectoryVersions by BLAKE3 hash or unique BLAKE3 prefix.
@@ -399,11 +394,8 @@ module Diff =
                         return!
                             context
                             |> result400BadRequest (diffHashError context (DiffError.getErrorMessage error))
-                with
-                | ex ->
+                with ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/diff" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }

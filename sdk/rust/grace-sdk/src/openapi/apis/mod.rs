@@ -101,9 +101,10 @@ enum ContentType {
 
 impl From<&str> for ContentType {
     fn from(content_type: &str) -> Self {
-        if content_type.starts_with("application") && content_type.contains("json") {
+        let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if media_type == "application/json" || (media_type.starts_with("application/") && media_type.ends_with("+json")) {
             return Self::Json;
-        } else if content_type.starts_with("text/plain") {
+        } else if media_type == "text/plain" {
             return Self::Text;
         } else {
             return Self::Unsupported(content_type.to_string());

@@ -67,14 +67,7 @@ module Auth =
 
     /// Models device code response values passed between the parser and auth handlers.
     type DeviceCodeResponse =
-        {
-            DeviceCode: string
-            UserCode: string
-            VerificationUri: string
-            VerificationUriComplete: string option
-            ExpiresIn: int
-            IntervalSeconds: int
-        }
+        { DeviceCode: string; UserCode: string; VerificationUri: string; VerificationUriComplete: string option; ExpiresIn: int; IntervalSeconds: int }
 
     /// Defines structured data exchanged by CLI helpers.
     type TokenStore = { Helper: MsalCacheHelper; StorageProperties: StorageCreationProperties; LockFilePath: string; InProcessLock: SemaphoreSlim }
@@ -173,9 +166,7 @@ module Auth =
     let private anyFieldsSet fields = fields |> Array.exists (fun field -> field.IsSet)
 
     /// Evaluates has partial required fields against parsed options and command state.
-    let private hasPartialRequiredFields fields =
-        anyFieldsSet fields
-        && not (requiredFieldsComplete fields)
+    let private hasPartialRequiredFields fields = anyFieldsSet fields && not (requiredFieldsComplete fields)
 
     /// Coordinates inspect auth environment behavior for this CLI command path.
     let inspectAuthEnvironment () =
@@ -264,13 +255,7 @@ module Auth =
         |> Seq.toList
 
     /// Coordinates default cli scopes behavior for this CLI command path.
-    let private defaultCliScopes () =
-        [
-            "openid"
-            "profile"
-            "email"
-            "offline_access"
-        ]
+    let private defaultCliScopes () = [ "openid"; "profile"; "email"; "offline_access" ]
 
     /// Builds command objects or parameters for execution.
     let private buildOidcCliConfig (authority: string) (audience: string) (clientId: string) =
@@ -291,17 +276,18 @@ module Auth =
 
     /// Tries to map get oidc cli config from env and returns a GraceError instead of throwing on unsupported input.
     let private tryGetOidcCliConfigFromEnv () =
-        match tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAuthority,
-              tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAudience,
-              tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcCliClientId
-            with
+        match
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAuthority,
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAudience,
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcCliClientId
+        with
         | Some authority, Some audience, Some clientId -> Some(buildOidcCliConfig authority audience clientId)
         | _ -> None
 
-    /// Tries to map get oidc cli config from server and returns a GraceError instead of throwing on unsupported input.
-    let private tryGetOidcCliConfigFromServer (correlationId: string) =
+    /// Requests OIDC settings when the environment or Repository provides a Grace Server.
+    let internal tryGetOidcCliConfigFromServer (correlationId: string) =
         task {
-            match tryGetEnv Constants.EnvironmentVariables.GraceServerUri with
+            match ServerAddress.tryResolveGraceServerUri () with
             | None -> return Ok None
             | Some _ ->
                 let parameters = CommonParameters(CorrelationId = correlationId)
@@ -324,11 +310,12 @@ module Auth =
 
     /// Tries to map get oidc m2m config and returns a GraceError instead of throwing on unsupported input.
     let private tryGetOidcM2mConfig () =
-        match tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAuthority,
-              tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAudience,
-              tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientId,
-              tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret
-            with
+        match
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAuthority,
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcAudience,
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientId,
+            tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret
+        with
         | Some authority, Some audience, Some clientId, Some clientSecret ->
             let scopes =
                 match tryGetEnv Constants.EnvironmentVariables.GraceAuthOidcM2mScopes with
@@ -360,14 +347,11 @@ module Auth =
                 | None ->
                     Error $"GRACE_TOKEN accepts Grace PATs only (prefix {Grace.Types.PersonalAccessToken.TokenPrefix}). Auth0 access tokens are not valid here."
 
-    /// Reads token store namespace from ParseResult, local configuration, or Grace ids.
-    let private getTokenStoreNamespace (config: OidcCliConfig) =
-        let serverUri =
-            tryGetEnv Constants.EnvironmentVariables.GraceServerUri
-            |> Option.defaultValue String.Empty
+    /// Keeps cached credentials separate for each effective Grace Server.
+    let internal getTokenStoreNamespace (config: OidcCliConfig) =
+        let serverUri = ServerAddress.tryResolveGraceServerUri () |> Option.defaultValue String.Empty
 
-        $"{config.Authority}|{config.Audience}|{config.ClientId}|{serverUri}"
-            .Trim()
+        $"{config.Authority}|{config.Audience}|{config.ClientId}|{serverUri}".Trim()
 
     /// Evaluates hash namespace against parsed options and command state.
     let private hashNamespace (value: string) =
@@ -378,22 +362,26 @@ module Auth =
 
     let private tokenStoreCache = System.Collections.Concurrent.ConcurrentDictionary<string, Task<TokenStore>>()
 
+    /// Resolves the cache file without opening the platform credential store.
+    let internal tokenCachePath (key: string) = Path.Combine(UserConfiguration.getUserGraceDirectory (), "auth", $"grace_auth_{key}.bin")
+
+    /// Names the lock beside the cache file selected by the platform store.
+    let internal tokenLockPath (cachePath: string) = $"{cachePath}.lock"
+
     /// Opens the secure OIDC token store used by interactive CLI authentication.
     let private createTokenStoreAsync (config: OidcCliConfig) =
         task {
-            let cacheRoot = UserConfiguration.getUserGraceDirectory ()
-            let cacheDirectory = Path.Combine(cacheRoot, "auth")
+            let path = getTokenStoreNamespace config |> hashNamespace |> tokenCachePath
 
-            Directory.CreateDirectory(cacheDirectory)
-            |> ignore
+            let cacheDirectory = Path.GetDirectoryName path
 
-            let key = getTokenStoreNamespace config |> hashNamespace
-            let fileName = $"grace_auth_{key}.bin"
+            Directory.CreateDirectory(cacheDirectory) |> ignore
+
+            let fileName = Path.GetFileName path
             let builder = StorageCreationPropertiesBuilder(fileName, cacheDirectory)
 
             if OperatingSystem.IsMacOS() then
-                builder.WithMacKeyChain("Grace", "Grace.CLI.Auth")
-                |> ignore
+                builder.WithMacKeyChain("Grace", "Grace.CLI.Auth") |> ignore
             elif OperatingSystem.IsLinux() then
                 let attribute1 = KeyValuePair<string, string>("application", "grace")
                 let attribute2 = KeyValuePair<string, string>("scope", "auth")
@@ -408,7 +396,7 @@ module Auth =
                 {
                     Helper = helper
                     StorageProperties = storageProperties
-                    LockFilePath = $"{storageProperties.CacheFilePath}.lock"
+                    LockFilePath = tokenLockPath storageProperties.CacheFilePath
                     InProcessLock = new SemaphoreSlim(1, 1)
                 }
         }
@@ -425,8 +413,8 @@ module Auth =
                 let! store = getTokenStoreAsync config
                 store.Helper.VerifyPersistence()
                 return Ok store
-            with
-            | ex -> return Error $"Secure token storage is unavailable: {ex.Message}"
+            with ex ->
+                return Error $"Secure token storage is unavailable: {ex.Message}"
         }
 
     /// Updates CLI authentication state for with token lock while keeping token handling centralized.
@@ -441,19 +429,43 @@ module Auth =
                 store.InProcessLock.Release() |> ignore
         }
 
-    /// Tries to map load token bundle and returns a GraceError instead of throwing on unsupported input.
-    let private tryLoadTokenBundle (store: TokenStore) =
+    /// Distinguishes an empty store from a failed read without exposing exception text or token data.
+    let internal readSavedSignIn (read: unit -> byte array) =
+        let invalid = None, Some "The saved sign-in has an invalid format."
+
         try
-            let data = store.Helper.LoadUnencryptedTokenCache()
+            let data = read ()
 
             if isNull data || data.Length = 0 then
-                None
+                None, None
             else
                 let json = Encoding.UTF8.GetString(data)
                 let bundle = JsonSerializer.Deserialize<TokenBundle>(json, Constants.JsonSerializerOptions)
-                if obj.ReferenceEquals(bundle, null) then None else Some bundle
+                if obj.ReferenceEquals(bundle, null) then invalid else Some bundle, None
         with
-        | _ -> None
+        | :? UnauthorizedAccessException -> None, Some "Access to the saved sign-in was denied."
+        | :? IOException -> None, Some "An I/O error prevented reading the saved sign-in."
+        | :? JsonException -> invalid
+        | _ -> None, Some "Secure storage could not read the saved sign-in."
+
+    /// MSAL can hide Windows file read errors. Probe under the token lock and close the handle before MSAL opens the cache.
+    let internal readSavedSignInForStatus (properties: StorageCreationProperties) (helper: MsalCacheHelper) =
+        readSavedSignIn (fun () ->
+            let missing =
+                if OperatingSystem.IsWindows() then
+                    try
+                        use _file = File.Open(properties.CacheFilePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                        false
+                    with
+                    | :? FileNotFoundException
+                    | :? DirectoryNotFoundException -> true
+                else
+                    false
+
+            if missing then Array.empty else helper.LoadUnencryptedTokenCache())
+
+    /// Keep the existing authentication fallback when the cache cannot be read.
+    let private tryLoadTokenBundle (store: TokenStore) = readSavedSignIn (fun () -> store.Helper.LoadUnencryptedTokenCache()) |> fst
 
     /// Updates CLI authentication state for save token bundle while keeping token handling centralized.
     let private saveTokenBundle (store: TokenStore) (bundle: TokenBundle) =
@@ -507,9 +519,7 @@ module Auth =
         | Some deviceCode, Some userCode, Some verificationUri, Some expiresIn ->
             let verificationUriComplete = tryReadString root "verification_uri_complete"
 
-            let interval =
-                tryReadInt root "interval"
-                |> Option.defaultValue 5
+            let interval = tryReadInt root "interval" |> Option.defaultValue 5
 
             Ok
                 {
@@ -535,8 +545,8 @@ module Auth =
             | Some e, None -> Some e
             | None, Some d -> Some d
             | None, None -> None
-        with
-        | _ -> None
+        with _ ->
+            None
 
     /// Builds command objects or parameters for execution.
     let private buildEndpoint (authority: string) (path: string) = $"{authority.TrimEnd('/')}/{path.TrimStart('/')}"
@@ -546,19 +556,13 @@ module Auth =
     /// Tries to map create absolute uri and returns a GraceError instead of throwing on unsupported input.
     let private tryCreateAbsoluteUri (url: string) =
         match Uri.TryCreate(url, UriKind.Absolute) with
-        | true, uri when
-            uri.Scheme = Uri.UriSchemeHttps
-            || uri.Scheme = Uri.UriSchemeHttp
-            ->
-            Ok uri
+        | true, uri when uri.Scheme = Uri.UriSchemeHttps || uri.Scheme = Uri.UriSchemeHttp -> Ok uri
         | _ -> Error $"Invalid OIDC endpoint URL: {url}. Check {Constants.EnvironmentVariables.GraceAuthOidcAuthority}."
 
     /// Sends or polls the post form async OIDC/auth request used by interactive CLI authentication.
     let private postFormAsync (url: string) (formValues: (string * string) list) =
         task {
-            let contentValues =
-                formValues
-                |> Seq.map (fun (key, value) -> KeyValuePair(key, value))
+            let contentValues = formValues |> Seq.map (fun (key, value) -> KeyValuePair(key, value))
 
             use content = new FormUrlEncodedContent(contentValues)
 
@@ -583,18 +587,14 @@ module Auth =
             psi.UseShellExecute <- true
             Process.Start(psi) |> ignore
             Ok()
-        with
-        | ex -> Error ex.Message
+        with ex ->
+            Error ex.Message
 
     /// Coordinates generate base64 url behavior for this CLI command path.
     let private generateBase64Url (bytes: int) =
         let data = RandomNumberGenerator.GetBytes(bytes)
 
-        Convert
-            .ToBase64String(data)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+        Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
     /// Coordinates compute code challenge behavior for this CLI command path.
     let private computeCodeChallenge (verifier: string) =
@@ -602,11 +602,7 @@ module Auth =
         let bytes = Encoding.ASCII.GetBytes(verifier)
         let hash = sha.ComputeHash(bytes)
 
-        Convert
-            .ToBase64String(hash)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
+        Convert.ToBase64String(hash).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 
     /// Tries to map get jwt claim and returns a GraceError instead of throwing on unsupported input.
     let private tryGetJwtClaim (token: string) (claimType: string) =
@@ -616,25 +612,21 @@ module Auth =
             if parts.Length < 2 then
                 None
             else
-                let payload = parts[ 1 ].Replace('-', '+').Replace('_', '/')
+                let payload = parts[1].Replace('-', '+').Replace('_', '/')
 
-                let padded =
-                    payload
-                    + String.replicate ((4 - payload.Length % 4) % 4) "="
+                let padded = payload + String.replicate ((4 - payload.Length % 4) % 4) "="
 
                 let json = Encoding.UTF8.GetString(Convert.FromBase64String(padded))
                 use document = JsonDocument.Parse(json)
                 tryReadString document.RootElement claimType
-        with
-        | _ -> None
+        with _ ->
+            None
 
     /// Builds command objects or parameters for execution.
     let private buildTokenBundle (config: OidcCliConfig) (tokenResponse: TokenResponse) =
         let now = getCurrentInstant ()
 
-        let expiresIn =
-            tokenResponse.ExpiresIn
-            |> Option.defaultValue 3600
+        let expiresIn = tokenResponse.ExpiresIn |> Option.defaultValue 3600
 
         let expiresAt = now.Plus(Duration.FromSeconds(float expiresIn))
 
@@ -644,14 +636,10 @@ module Auth =
 
         let subject = tryGetJwtClaim tokenResponse.AccessToken "sub"
 
-        let scopes =
-            tokenResponse.Scope
-            |> Option.defaultValue (String.Join(" ", config.Scopes))
+        let scopes = tokenResponse.Scope |> Option.defaultValue (String.Join(" ", config.Scopes))
 
         {
-            RefreshToken =
-                tokenResponse.RefreshToken
-                |> Option.defaultValue String.Empty
+            RefreshToken = tokenResponse.RefreshToken |> Option.defaultValue String.Empty
             AccessToken = tokenResponse.AccessToken
             AccessTokenExpiresAt = expiresAt
             Issuer = issuer
@@ -708,9 +696,7 @@ module Auth =
         task {
             let tokenEndpoint = buildEndpoint config.Authority "oauth/token"
 
-            let expiresAt =
-                getCurrentInstant()
-                    .Plus(Duration.FromSeconds(float deviceCode.ExpiresIn))
+            let expiresAt = getCurrentInstant().Plus(Duration.FromSeconds(float deviceCode.ExpiresIn))
 
             let mutable delaySeconds = deviceCode.IntervalSeconds
             let mutable finished = false
@@ -758,12 +744,12 @@ module Auth =
                     listener.Prefixes.Add($"http://127.0.0.1:{config.RedirectPort}/")
                     listener.Start()
                     Ok()
-                with
-                | ex -> Error $"Failed to listen on {redirectUri}: {ex.Message}"
+                with ex ->
+                    Error $"Failed to listen on {redirectUri}: {ex.Message}"
 
             match startResult with
             | Error message -> return Error message
-            | Ok () ->
+            | Ok() ->
                 try
                     let state = generateBase64Url 16
                     let codeVerifier = generateBase64Url 32
@@ -791,7 +777,7 @@ module Auth =
                     | Error message -> return Error message
                     | Ok _ ->
                         match tryLaunchBrowser url with
-                        | Ok () -> ()
+                        | Ok() -> ()
                         | Error message ->
                             AnsiConsole.MarkupLine($"[{Colors.Important}]Open this URL in your browser to continue:[/] {Markup.Escape(url)}")
                             AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]Automatic launch failed: {Markup.Escape(message)}[/]")
@@ -809,10 +795,7 @@ module Auth =
                                 response.Close()
                             }
 
-                        if
-                            request.Url.AbsolutePath.TrimEnd('/')
-                            <> "/callback"
-                        then
+                        if request.Url.AbsolutePath.TrimEnd('/') <> "/callback" then
                             do! writeResponse "<html><body>Invalid callback path. You may close this window.</body></html>"
                             return Error "Unexpected callback path."
                         else
@@ -865,21 +848,13 @@ module Auth =
         let expiresIn = refreshed.ExpiresIn |> Option.defaultValue 3600
         let expiresAt = now.Plus(Duration.FromSeconds(float expiresIn))
 
-        let refreshToken =
-            refreshed.RefreshToken
-            |> Option.defaultValue bundle.RefreshToken
+        let refreshToken = refreshed.RefreshToken |> Option.defaultValue bundle.RefreshToken
 
-        let scopes =
-            refreshed.Scope
-            |> Option.defaultValue bundle.Scopes
+        let scopes = refreshed.Scope |> Option.defaultValue bundle.Scopes
 
-        let issuer =
-            tryGetJwtClaim refreshed.AccessToken "iss"
-            |> Option.defaultValue bundle.Issuer
+        let issuer = tryGetJwtClaim refreshed.AccessToken "iss" |> Option.defaultValue bundle.Issuer
 
-        let subject =
-            tryGetJwtClaim refreshed.AccessToken "sub"
-            |> Option.orElse bundle.Subject
+        let subject = tryGetJwtClaim refreshed.AccessToken "sub" |> Option.orElse bundle.Subject
 
         { bundle with
             RefreshToken = refreshToken
@@ -958,7 +933,7 @@ module Auth =
         task {
             match tryGetGraceTokenFromEnv () with
             | Error message -> return Error message
-            | Ok (Some token) -> return Ok(Some token)
+            | Ok(Some token) -> return Ok(Some token)
             | Ok None ->
                 match tryGetEnv Constants.EnvironmentVariables.GraceTokenFile with
                 | Some _ ->
@@ -981,10 +956,7 @@ module Auth =
                                 if List.isEmpty m2mConfig.Scopes then
                                     values
                                 else
-                                    values
-                                    @ [
-                                        "scope", String.Join(" ", m2mConfig.Scopes)
-                                    ]
+                                    values @ [ "scope", String.Join(" ", m2mConfig.Scopes) ]
 
                         let! response = postFormAsync endpoint formValues
 
@@ -1003,7 +975,7 @@ module Auth =
                             return
                                 Error
                                     $"Authentication is not configured. Set {Constants.EnvironmentVariables.GraceAuthOidcAuthority}, {Constants.EnvironmentVariables.GraceAuthOidcAudience}, and {Constants.EnvironmentVariables.GraceAuthOidcCliClientId} (or provide GRACE_TOKEN / M2M credentials)."
-                        | Ok (Some cliConfig) ->
+                        | Ok(Some cliConfig) ->
                             let! tokenResult = tryGetInteractiveTokenAsync cliConfig
                             return tokenResult
                         | Error error -> return Error error.Error
@@ -1114,7 +1086,12 @@ module Auth =
             | "Interactive (cached token)" -> true
             | _ -> false
 
-        let statusText = if authenticated then "Authenticated" else "Not authenticated"
+        let unknown = activeSource = "Interactive (secure storage unavailable)"
+
+        let statusText =
+            if unknown then "Unable to determine sign-in status"
+            elif authenticated then "Authenticated"
+            else "Not authenticated"
 
         let activeInteractiveExpiresAt =
             if activeSource = "Interactive (cached token)" then
@@ -1148,7 +1125,7 @@ module Auth =
             ]
 
         {
-            Authenticated = Some authenticated
+            Authenticated = if unknown then None else Some authenticated
             Status = statusText
             ActiveSource = activeSource
             Sources =
@@ -1159,18 +1136,18 @@ module Auth =
                     Interactive =
                         {
                             Configured = Some context.InteractiveConfigured
-                            TokenPresent = Some context.InteractiveTokenPresent
+                            TokenPresent =
+                                if context.SecureStoreError.IsSome then
+                                    None
+                                else
+                                    Some context.InteractiveTokenPresent
                             SecureStoreAvailable = Some context.SecureStoreAvailable
-                            AccessTokenExpiresAt =
-                                context.InteractiveExpiresAt
-                                |> formatInstantOptionForJson
+                            AccessTokenExpiresAt = context.InteractiveExpiresAt |> formatInstantOptionForJson
                             Subject = context.InteractiveSubject
                             Error = context.SecureStoreError
                         }
                 }
-            AccessTokenExpiresAt =
-                activeInteractiveExpiresAt
-                |> formatInstantOptionForJson
+            AccessTokenExpiresAt = activeInteractiveExpiresAt |> formatInstantOptionForJson
             Subject = activeInteractiveSubject
             Diagnostics = diagnostics |> List.toArray
         }
@@ -1255,7 +1232,7 @@ module Auth =
             let! tokenResult = tryGetAccessToken ()
 
             match tokenResult with
-            | Ok (Some _) -> return ()
+            | Ok(Some _) -> return ()
             | Ok None ->
                 Error(GraceError.Create authenticationRequiredMessage correlationId)
                 |> renderOutput parseResult
@@ -1290,7 +1267,7 @@ module Auth =
                                 correlationId
                         )
                         |> renderOutput parseResult
-                | Ok (Some config) ->
+                | Ok(Some config) ->
                     let desiredAuth =
                         let raw = parseResult.GetValue(LoginOptions.auth)
 
@@ -1323,14 +1300,9 @@ module Auth =
                                 }
 
                         match tokenResult with
-                        | Error message ->
-                            return
-                                Error(GraceError.Create message correlationId)
-                                |> renderOutput parseResult
+                        | Error message -> return Error(GraceError.Create message correlationId) |> renderOutput parseResult
                         | Ok response ->
-                            let refreshToken =
-                                response.RefreshToken
-                                |> Option.defaultValue String.Empty
+                            let refreshToken = response.RefreshToken |> Option.defaultValue String.Empty
 
                             if String.IsNullOrWhiteSpace refreshToken then
                                 return
@@ -1368,13 +1340,13 @@ module Auth =
 
                 let graceTokenPresent =
                     match graceTokenResult with
-                    | Ok (Some _) -> true
+                    | Ok(Some _) -> true
                     | Ok None -> false
                     | Error _ -> true
 
                 let graceTokenValid =
                     match graceTokenResult with
-                    | Ok (Some _) -> true
+                    | Ok(Some _) -> true
                     | _ -> false
 
                 let graceTokenError =
@@ -1412,23 +1384,23 @@ module Auth =
                     let! storeResult = verifySecureStoreAsync config
 
                     match storeResult with
-                    | Error message -> secureStoreError <- Some message
+                    | Error _ -> secureStoreError <- Some "Secure storage is unavailable."
                     | Ok store ->
-                        let! bundleOpt = withTokenLock store (fun () -> task { return tryLoadTokenBundle store })
+                        try
+                            let! bundle, error = withTokenLock store (fun () -> task { return readSavedSignInForStatus store.StorageProperties store.Helper })
 
-                        interactiveBundle <- bundleOpt
+                            interactiveBundle <- bundle
+                            secureStoreError <- error
+                        with _ ->
+                            secureStoreError <- Some "Could not lock secure storage to read the saved sign-in."
 
                 let interactiveConfigured = cliConfig |> Option.isSome
                 let interactiveTokenPresent = interactiveBundle |> Option.isSome
                 let secureStoreAvailable = interactiveConfigured && secureStoreError.IsNone
 
-                let interactiveExpiresAt =
-                    interactiveBundle
-                    |> Option.map (fun bundle -> bundle.AccessTokenExpiresAt)
+                let interactiveExpiresAt = interactiveBundle |> Option.map (fun bundle -> bundle.AccessTokenExpiresAt)
 
-                let interactiveSubject =
-                    interactiveBundle
-                    |> Option.bind (fun bundle -> bundle.Subject)
+                let interactiveSubject = interactiveBundle |> Option.bind (fun bundle -> bundle.Subject)
 
                 let authStatus =
                     buildAuthStatus
@@ -1463,7 +1435,8 @@ module Auth =
 
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]M2M configured:[/] {m2mConfigured}")
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive configured:[/] {interactiveConfigured}")
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive token:[/] {interactiveTokenPresent}")
+                    let tokenPresence = if secureStoreError.IsSome then "Unknown" else string interactiveTokenPresent
+                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Interactive token:[/] {tokenPresence}")
 
                     match interactiveExpiresAt with
                     | Some expiresAt ->
@@ -1482,9 +1455,7 @@ module Auth =
                     | Some message -> AnsiConsole.MarkupLine($"[{Colors.Important}]Auth config:[/] {Markup.Escape(message)}")
                     | None -> ()
 
-                return
-                    Ok(GraceReturnValue.Create authStatus correlationId)
-                    |> renderOutput parseResult
+                return Ok(GraceReturnValue.Create authStatus correlationId) |> renderOutput parseResult
             }
 
     /// Executes the logout command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1503,14 +1474,11 @@ module Auth =
                     return
                         Error(GraceError.Create "Interactive authentication is not configured." correlationId)
                         |> renderOutput parseResult
-                | Ok (Some config) ->
+                | Ok(Some config) ->
                     let! storeResult = verifySecureStoreAsync config
 
                     match storeResult with
-                    | Error message ->
-                        return
-                            Error(GraceError.Create message correlationId)
-                            |> renderOutput parseResult
+                    | Error message -> return Error(GraceError.Create message correlationId) |> renderOutput parseResult
                     | Ok store ->
                         do! withTokenLock store (fun () -> task { clearTokenBundle store })
 
@@ -1532,15 +1500,14 @@ module Auth =
             task {
                 let correlationId = parseResult |> getCorrelationId
                 let parameters = CommonParameters(CorrelationId = correlationId)
-                let! result = Grace.SDK.Common.getServer<CommonParameters, AuthInfo> (parameters, "authenticate/me")
+                let! result = Grace.SDK.Common.getServer<CommonParameters, AuthInfo>(parameters, "authenticate/me")
 
                 match result with
                 | Ok graceReturnValue ->
                     if parseResult |> hasOutput then
                         AnsiConsole.MarkupLine($"[{Colors.Important}]Grace user id: {Markup.Escape(graceReturnValue.ReturnValue.GraceUserId)}[/]")
 
-                        if not
-                           <| List.isEmpty graceReturnValue.ReturnValue.Claims then
+                        if not <| List.isEmpty graceReturnValue.ReturnValue.Claims then
                             let claimList = String.Join(", ", graceReturnValue.ReturnValue.Claims)
                             AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Claims:[/] {Markup.Escape(claimList)}")
 
@@ -1576,10 +1543,7 @@ module Auth =
                             parseDurationSeconds expiresInRaw
 
                     match expiresInResult with
-                    | Error message ->
-                        return
-                            Error(GraceError.Create message correlationId)
-                            |> renderOutput parseResult
+                    | Error message -> return Error(GraceError.Create message correlationId) |> renderOutput parseResult
                     | Ok expiresInSeconds ->
                         let parameters = Grace.Shared.Parameters.Auth.CreatePersonalAccessTokenParameters()
                         parameters.CorrelationId <- correlationId
@@ -1748,13 +1712,13 @@ module Auth =
 
                 let graceTokenPresent =
                     match graceTokenResult with
-                    | Ok (Some _) -> true
+                    | Ok(Some _) -> true
                     | Ok None -> false
                     | Error _ -> true
 
                 let graceTokenValid =
                     match graceTokenResult with
-                    | Ok (Some _) -> true
+                    | Ok(Some _) -> true
                     | _ -> false
 
                 let graceTokenError =

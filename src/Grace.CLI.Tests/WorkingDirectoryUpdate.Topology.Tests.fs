@@ -36,8 +36,7 @@ module WorkingDirectoryUpdateTopologyTests =
         configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
         configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-        Directory.CreateDirectory(configuration.ConfigurationDirectory)
-        |> ignore
+        Directory.CreateDirectory(configuration.ConfigurationDirectory) |> ignore
 
         saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
         resetConfiguration ()
@@ -61,7 +60,8 @@ module WorkingDirectoryUpdateTopologyTests =
             Environment.CurrentDirectory <- originalDirectory
             resetConfiguration ()
 
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
 
     /// Creates an exact target file entry whose declared hashes match the supplied prepared bytes.
     let private targetFile (path: string) (bytes: byte array) =
@@ -74,9 +74,7 @@ module WorkingDirectoryUpdateTopologyTests =
         WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath path, sha256Hash, blake3Hash)
 
     /// Builds an immutable manifest or stops the test at the exact manifest validation failure.
-    let private manifest entries =
-        WorkingDirectoryUpdateContracts.PreparedManifest.create entries
-        |> required
+    let private manifest entries = WorkingDirectoryUpdateContracts.PreparedManifest.create entries |> required
 
     /// Builds one tracked local file with deterministic current-status hashes for topology classification.
     let private trackedFile (path: string) (bytes: byte array) =
@@ -134,12 +132,7 @@ module WorkingDirectoryUpdateTopologyTests =
                 if path = Constants.RootDirectoryPath then
                     0
                 else
-                    path
-                        .Split(
-                            '/',
-                            StringSplitOptions.RemoveEmptyEntries
-                        )
-                        .Length)
+                    path.Split('/', StringSplitOptions.RemoveEmptyEntries).Length)
             |> Seq.toArray
 
         let directoryIds = Dictionary<string, DirectoryVersionId>(StringComparer.Ordinal)
@@ -149,9 +142,7 @@ module WorkingDirectoryUpdateTopologyTests =
 
         let filesByDirectory =
             trackedFiles
-            |> Seq.groupBy (fun file ->
-                parentDirectoryPath (string file.RelativePath)
-                |> Option.get)
+            |> Seq.groupBy (fun file -> parentDirectoryPath (string file.RelativePath) |> Option.get)
             |> Seq.map (fun (path, files) -> path, files |> Seq.toArray)
             |> dict
 
@@ -192,10 +183,7 @@ module WorkingDirectoryUpdateTopologyTests =
                     (RelativePath path)
                     (Services.computeSha256ForDirectoryEntries (RelativePath path) entries)
                     (Services.computeBlake3ForDirectory (RelativePath path) entries)
-                    (List<DirectoryVersionId>(
-                        directChildren
-                        |> Array.map (fun child -> child.DirectoryVersionId)
-                    ))
+                    (List<DirectoryVersionId>(directChildren |> Array.map (fun child -> child.DirectoryVersionId)))
                     (List<LocalFileVersion>(directFiles))
                     (entries |> Array.sumBy (fun entry -> entry.Size))
                     lastWrite
@@ -217,13 +205,13 @@ module WorkingDirectoryUpdateTopologyTests =
             }
 
         match LocalStateDb.validateCompleteStatusTree completeStatus with
-        | Ok () -> completeStatus
+        | Ok() -> completeStatus
         | Error error -> invalidOp $"Topology test fixture must be a complete rooted Grace status graph: {error}"
 
     /// Executes planning synchronously so each real-filesystem test has one stable assertion point.
     let private plan currentStatus preparedManifest =
         match LocalStateDb.validateCompleteStatusTree currentStatus with
-        | Ok () -> ()
+        | Ok() -> ()
         | Error error -> invalidOp $"Topology planner tests require a production-valid complete status graph: {error}"
 
         WorkingDirectoryUpdate.Topology.plan currentStatus preparedManifest
@@ -231,8 +219,7 @@ module WorkingDirectoryUpdateTopologyTests =
 
     /// Captures every path kind and file byte sequence before a rejection proof.
     let private snapshotTree root =
-        DirectoryInfo(root)
-            .GetFileSystemInfos("*", SearchOption.AllDirectories)
+        DirectoryInfo(root).GetFileSystemInfos("*", SearchOption.AllDirectories)
         |> Array.map (fun entry ->
             let path = Grace.Shared.Utilities.normalizeFilePath (Path.GetRelativePath(root, entry.FullName))
 
@@ -250,6 +237,182 @@ module WorkingDirectoryUpdateTopologyTests =
         match result with
         | WorkingDirectoryUpdate.Topology.Rejected _ -> snapshotTree root |> should equal before
         | WorkingDirectoryUpdate.Topology.Planned _ -> Assert.Fail("Expected a pre-mutation topology rejection.")
+
+    /// Validate the server graph before excluding Library entries from the files Switch prepares and records.
+    [<Test>]
+    let ``Switch excludes incoming Library entries and preserves ordinary siblings on retry`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "nested/lib"; "absent" |]
+
+            let incoming =
+                status
+                    []
+                    [
+                        trackedFile "nested/lib/edit" [| 1uy |]
+                        trackedFile "absent/new" [| 2uy |]
+                        trackedFile "nested/library.txt" [| 3uy |]
+                    ]
+
+            let dtos =
+                incoming.Index.Values
+                |> Seq.map (fun directory -> { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion })
+                |> Seq.toArray
+
+            let select () =
+                let validated = Branch.validatedSelectedTreeStatus GraceStatus.Default dtos |> required
+                Services.excludeSwitchLibraries validated
+
+            let selected = select ()
+
+            selected.Index.Values
+            |> Seq.collect (fun directory -> directory.Files)
+            |> Seq.map (fun file -> string file.RelativePath)
+            |> Seq.toList
+            |> should equal [ "nested/library.txt" ]
+
+            selected.Index.Count |> should equal 2
+            LocalStateDb.validateCompleteStatusTree selected |> required
+            selected.RootDirectoryId |> should not' (equal incoming.RootDirectoryId)
+            let retry = select ()
+            retry.RootDirectoryId |> should equal selected.RootDirectoryId
+            Directory.Exists(Path.Combine(root, "absent")) |> should equal false)
+
+    /// Hash diff must discard stale tracked entries without copying a Library edit into the object cache.
+    [<Test>]
+    let ``hash diff excludes stale Library files from the rebuilt tree`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+            let stale = status [] [ trackedFile "library/edit" [| 1uy |] ]
+            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+            let path = Path.Combine(root, "library/edit")
+            File.WriteAllBytes(path, [| 2uy |])
+            let changes = (Services.scanForStatusUpdate stale).GetAwaiter().GetResult()
+            let updated, _ = (Services.getNewGraceStatusAndDirectoryVersions stale changes).GetAwaiter().GetResult()
+
+            updated.Index.Values
+            |> Seq.collect (fun directory -> directory.Files)
+            |> should be Empty
+
+            updated.Index.Count |> should equal 1
+            File.ReadAllBytes(path) |> should equal [| 2uy |])
+
+    /// A scan, an init-style rebuild and a switch share one catalog even when status still contains Library files.
+    [<Test>]
+    let ``ordinary scans and switch leave stale Library paths alone`` () =
+        withTempRepo (fun root _ ->
+            let mutable reads = 0
+
+            use _catalog =
+                Services.beginLibraryCatalog (fun _ ->
+                    reads <- reads + 1
+                    System.Threading.Tasks.Task.FromResult [| "library" |])
+
+            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+
+            let path = Path.Combine(root, "library", "edited.txt")
+            File.WriteAllText(path, "local edit")
+            File.WriteAllText(Path.Combine(root, "library-other.txt"), "ordinary")
+
+            let stale = status [] [ trackedFile "library/edited.txt" [| 1uy |] ]
+
+            let changes = (Services.scanForDifferences stale).GetAwaiter().GetResult()
+
+            changes
+            |> Seq.map (fun change -> string change.RelativePath)
+            |> Seq.toList
+            |> should equal [ "library-other.txt" ]
+
+            let rebuilt = (Services.createNewGraceStatusFile stale Services.parseResult).GetAwaiter().GetResult()
+
+            rebuilt.Index.Values
+            |> Seq.collect (fun directory -> directory.Files)
+            |> Seq.map (fun file -> string file.RelativePath)
+            |> Seq.toList
+            |> should equal [ "library-other.txt" ]
+
+            let empty = status [] []
+
+            let dto =
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
+
+            (Services.updateWorkingDirectory stale empty [| dto |] ReferenceId.Empty "library-switch").GetAwaiter().GetResult()
+
+            File.ReadAllText(path) |> should equal "local edit"
+
+            reads |> should equal 1
+
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+
+            match plan stale (manifest []) with
+            | WorkingDirectoryUpdate.Topology.Planned result -> WorkingDirectoryUpdate.Topology.Plan.actions result |> should be Empty
+            | WorkingDirectoryUpdate.Topology.Rejected _ -> Assert.Fail("Stale Library entries must not block switching."))
+
+    /// A retained ancestor protects only its Library subtree when a Branch drops the other files.
+    [<Test>]
+    let ``ordinary switch removes obsolete siblings beneath a Library parent`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "a/b/library" |]
+            let library = Directory.CreateDirectory(Path.Combine(root, "a", "b", "library"))
+            let path = Path.Combine(library.FullName, "local.txt")
+            File.WriteAllText(path, "unchanged")
+            let old = Path.Combine(root, "a", "b", "old.txt")
+            File.WriteAllBytes(old, [| 1uy |])
+
+            let previous = status [] [ trackedFile "a/b/old.txt" [| 1uy |] ]
+
+            let empty = status [] []
+
+            let dto =
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
+
+            (Services.updateWorkingDirectory previous empty [| dto |] ReferenceId.Empty "switch").GetAwaiter().GetResult()
+
+            File.Exists(old) |> should equal false
+            File.ReadAllText(path) |> should equal "unchanged")
+
+    /// Even an absent Library directory belongs to the Repository's catalog.
+    [<Test>]
+    let ``switch cannot create missing Library paths`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+            let before = snapshotTree root
+
+            plan (status [] []) (manifest [ targetFile "library/new.txt" [| 1uy |] ])
+            |> shouldRejectWithoutTreeChange root before)
+
+    /// Failed catalog reads must stop before a scan can return a clean result or a rebuild can replace status.
+    [<Test>]
+    let ``catalog failure stops scans and updates`` () =
+        withTempRepo (fun _ _ ->
+            use _catalog = Services.beginLibraryCatalog (fun _ -> invalidOp "catalog unavailable")
+            let empty = status [] []
+
+            let fails action =
+                let error = Assert.Throws<InvalidOperationException>(fun () -> action ())
+
+                error.Message |> should equal "catalog unavailable"
+
+            fails (fun () -> (Services.scanForDifferences empty).GetAwaiter().GetResult() |> ignore)
+
+            fails (fun () ->
+                (Services.createNewGraceStatusFile empty Services.parseResult).GetAwaiter().GetResult()
+                |> ignore)
+
+            fails (fun () -> (Services.updateWorkingDirectory empty empty Array.empty ReferenceId.Empty "failure").GetAwaiter().GetResult()))
+
+    /// An empty catalog leaves ordinary files eligible.
+    [<Test>]
+    let ``empty catalog keeps ordinary scan results`` () =
+        withTempRepo (fun root _ ->
+            use _catalog = Services.beginLibraryCatalog (fun _ -> System.Threading.Tasks.Task.FromResult Array.empty)
+            File.WriteAllText(Path.Combine(root, "ordinary.txt"), "edit")
+
+            let changes = (Services.scanForDifferences (status [] [])).GetAwaiter().GetResult()
+
+            changes
+            |> Seq.map (fun change -> string change.RelativePath)
+            |> Seq.toList
+            |> should equal [ "ordinary.txt" ])
 
     /// Proves ignored user bytes at a target file can never be planned for replacement.
     [<Test>]
@@ -271,8 +434,7 @@ module WorkingDirectoryUpdateTopologyTests =
                 |> should equal (RelativePath "protected.txt")
             | WorkingDirectoryUpdate.Topology.Planned _ -> Assert.Fail("Ignored target bytes must reject before any mutation can be planned.")
 
-            File.ReadAllBytes(targetPath)
-            |> should equal userBytes
+            File.ReadAllBytes(targetPath) |> should equal userBytes
 
             snapshotTree root |> should equal before)
 
@@ -282,15 +444,19 @@ module WorkingDirectoryUpdateTopologyTests =
         withTempRepo (fun root _ ->
             let libraryDirectory = Path.Combine(root, "library")
 
-            Directory.CreateDirectory(libraryDirectory)
-            |> ignore
+            Directory.CreateDirectory(libraryDirectory) |> ignore
 
             let existingPath = Path.Combine(libraryDirectory, "remote.txt")
             let existingBytes = Encoding.UTF8.GetBytes("remote-owned bytes")
             File.WriteAllBytes(existingPath, existingBytes)
             use _libraryPolicy = Services.beginLibraryPolicy [| "library" |]
 
-            let preparedManifest = manifest [ targetFile "library/remote.txt" (Encoding.UTF8.GetBytes("version-controlled bytes")) ]
+            let preparedManifest =
+                manifest
+                    [
+                        targetFile "library/remote.txt" (Encoding.UTF8.GetBytes("version-controlled bytes"))
+                    ]
+
             let before = snapshotTree root
 
             match plan (status [] []) preparedManifest with
@@ -299,8 +465,7 @@ module WorkingDirectoryUpdateTopologyTests =
                 |> should equal (RelativePath "library")
             | WorkingDirectoryUpdate.Topology.Planned _ -> Assert.Fail("A Library target must reject before WDU mutation planning.")
 
-            File.ReadAllBytes(existingPath)
-            |> should equal existingBytes
+            File.ReadAllBytes(existingPath) |> should equal existingBytes
 
             snapshotTree root |> should equal before)
 
@@ -313,15 +478,15 @@ module WorkingDirectoryUpdateTopologyTests =
             let matchingBytes = Encoding.UTF8.GetBytes("matching")
             File.WriteAllBytes(Path.Combine(root, "matching.txt"), matchingBytes)
 
-            let currentStatus =
-                status [] [
-                    trackedFile "matching.txt" matchingBytes
-                ]
+            let currentStatus = status [] [ trackedFile "matching.txt" matchingBytes ]
 
             let preparedManifest =
-                manifest [ targetFile "matching.txt" matchingBytes
-                           WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "src")
-                           targetFile "src/new.txt" (Encoding.UTF8.GetBytes("new")) ]
+                manifest
+                    [
+                        targetFile "matching.txt" matchingBytes
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "src")
+                        targetFile "src/new.txt" (Encoding.UTF8.GetBytes("new"))
+                    ]
 
             match plan currentStatus preparedManifest with
             | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
@@ -344,19 +509,12 @@ module WorkingDirectoryUpdateTopologyTests =
             let selectedBytes = Encoding.UTF8.GetBytes("selected replacement bytes")
             File.WriteAllBytes(Path.Combine(root, "replace.txt"), localBytes)
 
-            let currentStatus =
-                status [] [
-                    trackedFile "replace.txt" localBytes
-                ]
+            let currentStatus = status [] [ trackedFile "replace.txt" localBytes ]
 
             match plan currentStatus (manifest [ targetFile "replace.txt" selectedBytes ]) with
             | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
                 WorkingDirectoryUpdate.Topology.Plan.actions topologyPlan
-                |> should
-                    equal
-                    [
-                        WorkingDirectoryUpdate.Topology.CopyVerifiedFile(RelativePath "replace.txt")
-                    ]
+                |> should equal [ WorkingDirectoryUpdate.Topology.CopyVerifiedFile(RelativePath "replace.txt") ]
             | WorkingDirectoryUpdate.Topology.Rejected _ -> Assert.Fail("Expected tracked file replacement plan."))
 
     /// Proves tracked replacement and directory-to-file transitions name all tracked removals before copying target bytes.
@@ -366,15 +524,11 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "replace", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "replace", "nested")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "replace", "nested", "old.txt"), "old")
 
-            let currentStatus =
-                status [ "replace"; "replace/nested" ] [
-                    trackedFile "replace/nested/old.txt" (Encoding.UTF8.GetBytes("old"))
-                ]
+            let currentStatus = status [ "replace"; "replace/nested" ] [ trackedFile "replace/nested/old.txt" (Encoding.UTF8.GetBytes("old")) ]
 
             let preparedManifest = manifest [ targetFile "replace" (Encoding.UTF8.GetBytes("new file")) ]
 
@@ -402,12 +556,13 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
             File.WriteAllText(Path.Combine(root, "src"), "old file")
 
-            let currentStatus =
-                status [] [
-                    trackedFile "src" (Encoding.UTF8.GetBytes("old file"))
-                ]
+            let currentStatus = status [] [ trackedFile "src" (Encoding.UTF8.GetBytes("old file")) ]
 
-            let preparedManifest = manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "src") ]
+            let preparedManifest =
+                manifest
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "src")
+                    ]
 
             match plan currentStatus preparedManifest with
             | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
@@ -427,12 +582,18 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "retained"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "retained")) |> ignore
 
             let currentStatus = status [ "retained" ] []
 
-            match plan currentStatus (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "retained") ]) with
+            match
+                plan
+                    currentStatus
+                    (manifest
+                        [
+                            WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "retained")
+                        ])
+            with
             | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
                 WorkingDirectoryUpdate.Topology.Plan.actions topologyPlan
                 |> List.isEmpty
@@ -446,8 +607,7 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "nested", "deeper"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "nested", "deeper")) |> ignore
 
             let currentStatus = status [ "nested"; "nested/deeper" ] []
 
@@ -468,12 +628,9 @@ module WorkingDirectoryUpdateTopologyTests =
             let childFirstActions = plannedActions (manifest [ child; parent ])
             let parentFirstActions = plannedActions (manifest [ parent; child ])
 
-            childFirstActions
-            |> should equal parentFirstActions
+            childFirstActions |> should equal parentFirstActions
 
-            childFirstActions
-            |> List.isEmpty
-            |> should equal true)
+            childFirstActions |> List.isEmpty |> should equal true)
 
     /// Proves a late eligible descendant makes a retained target directory reject before another planned action can be returned.
     [<Test>]
@@ -482,8 +639,7 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "retained"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "retained")) |> ignore
 
             let acceptedStatus = status [ "retained" ] []
             let lateUserPath = Path.Combine(root, "retained", "late-user.txt")
@@ -493,8 +649,11 @@ module WorkingDirectoryUpdateTopologyTests =
             let result =
                 plan
                     acceptedStatus
-                    (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "retained")
-                                targetFile "other/new.txt" (Encoding.UTF8.GetBytes("would otherwise materialize")) ])
+                    (manifest
+                        [
+                            WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "retained")
+                            targetFile "other/new.txt" (Encoding.UTF8.GetBytes("would otherwise materialize"))
+                        ])
 
             match result with
             | WorkingDirectoryUpdate.Topology.Rejected rejection ->
@@ -515,13 +674,9 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "former-file"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "former-file")) |> ignore
 
-            let currentStatus =
-                status [] [
-                    trackedFile "former-file" (Encoding.UTF8.GetBytes("tracked file"))
-                ]
+            let currentStatus = status [] [ trackedFile "former-file" (Encoding.UTF8.GetBytes("tracked file")) ]
 
             let before = snapshotTree root
             let result = plan currentStatus (manifest [])
@@ -567,16 +722,12 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- [| "replace/user.txt" |]
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "replace", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "replace", "nested")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "replace", "nested", "tracked.txt"), "tracked")
             File.WriteAllText(Path.Combine(root, "replace", "user.txt"), "ignored user bytes")
 
-            let currentStatus =
-                status [ "replace"; "replace/nested" ] [
-                    trackedFile "replace/nested/tracked.txt" (Encoding.UTF8.GetBytes("tracked"))
-                ]
+            let currentStatus = status [ "replace"; "replace/nested" ] [ trackedFile "replace/nested/tracked.txt" (Encoding.UTF8.GetBytes("tracked")) ]
 
             let before = snapshotTree root
 
@@ -593,7 +744,12 @@ module WorkingDirectoryUpdateTopologyTests =
             File.WriteAllText(ignoredPath, "ignored user bytes")
             let ignoredBefore = snapshotTree root
 
-            plan (status [] []) (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "ignored-directory-target") ])
+            plan
+                (status [] [])
+                (manifest
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "ignored-directory-target")
+                    ])
             |> shouldRejectWithoutTreeChange root ignoredBefore
 
             File.Delete(ignoredPath)
@@ -601,7 +757,12 @@ module WorkingDirectoryUpdateTopologyTests =
             File.WriteAllText(untrackedPath, "untracked user bytes")
             let untrackedBefore = snapshotTree root
 
-            plan (status [] []) (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "untracked-directory-target") ])
+            plan
+                (status [] [])
+                (manifest
+                    [
+                        WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "untracked-directory-target")
+                    ])
             |> shouldRejectWithoutTreeChange root untrackedBefore)
 
     /// Proves an untracked target-file blocker produces a stable rejected path and preserves its exact user bytes.
@@ -625,8 +786,7 @@ module WorkingDirectoryUpdateTopologyTests =
                 |> should equal WorkingDirectoryUpdate.Topology.Untracked
             | WorkingDirectoryUpdate.Topology.Planned _ -> Assert.Fail("Expected untracked target-file rejection.")
 
-            File.ReadAllBytes(targetPath)
-            |> should equal userBytes
+            File.ReadAllBytes(targetPath) |> should equal userBytes
 
             snapshotTree root |> should equal before)
 
@@ -660,8 +820,7 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- Array.empty
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "obsolete", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "obsolete", "nested")) |> ignore
 
             let currentStatus = status [ "obsolete"; "obsolete/nested" ] []
 
@@ -682,8 +841,7 @@ module WorkingDirectoryUpdateTopologyTests =
             File.WriteAllText(Path.Combine(root, "obsolete", "nested", "user.txt"), "user")
             let before = snapshotTree root
 
-            plan currentStatus (manifest [])
-            |> shouldRejectWithoutTreeChange root before)
+            plan currentStatus (manifest []) |> shouldRejectWithoutTreeChange root before)
 
     /// Proves an ignored descendant blocks obsolete tracked-directory removal and preserves the whole subtree.
     [<Test>]
@@ -692,16 +850,17 @@ module WorkingDirectoryUpdateTopologyTests =
             configuration.GraceFileIgnoreEntries <- [| "obsolete/user.txt" |]
             configuration.GraceDirectoryIgnoreEntries <- Array.empty
 
-            Directory.CreateDirectory(Path.Combine(root, "obsolete", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "obsolete", "nested")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "obsolete", "nested", "tracked.txt"), "tracked")
             File.WriteAllText(Path.Combine(root, "obsolete", "user.txt"), "ignored user bytes")
 
             let currentStatus =
-                status [ "obsolete"; "obsolete/nested" ] [
-                    trackedFile "obsolete/nested/tracked.txt" (Encoding.UTF8.GetBytes("tracked"))
-                ]
+                status
+                    [ "obsolete"; "obsolete/nested" ]
+                    [
+                        trackedFile "obsolete/nested/tracked.txt" (Encoding.UTF8.GetBytes("tracked"))
+                    ]
 
             let before = snapshotTree root
             let result = plan currentStatus (manifest [])
@@ -719,26 +878,26 @@ module WorkingDirectoryUpdateTopologyTests =
             let leftover = $"{directory}/file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp"
 
             try
-                Directory.CreateDirectory(Path.Combine(otherCheckout, "nested"))
-                |> ignore
+                Directory.CreateDirectory(Path.Combine(otherCheckout, "nested")) |> ignore
 
                 if OperatingSystem.IsWindows() then
                     use mklink = Diagnostics.Process.Start("cmd.exe", $"/c mklink /J \"{link}\" \"{otherCheckout}\"")
                     mklink.WaitForExit()
                 else
-                    Directory.CreateSymbolicLink(link, otherCheckout)
-                    |> ignore
+                    Directory.CreateSymbolicLink(link, otherCheckout) |> ignore
 
-                DirectoryInfo(link).LinkTarget
-                |> should not' (be Null)
+                DirectoryInfo(link).LinkTarget |> should not' (be Null)
 
                 File.WriteAllText(Path.Combine(root, leftover), "still being written")
 
                 let result =
                     plan
                         (status [ "linked"; "linked/nested" ] [])
-                        (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked")
-                                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked/nested") ])
+                        (manifest
+                            [
+                                WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked")
+                                WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked/nested")
+                            ])
 
                 match result with
                 | WorkingDirectoryUpdate.Topology.Rejected rejection ->
@@ -747,5 +906,8 @@ module WorkingDirectoryUpdateTopologyTests =
                 | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
                     Assert.Fail($"Expected a rejection, got {WorkingDirectoryUpdate.Topology.Plan.actions topologyPlan}.")
             finally
-                if Directory.Exists(link) then Directory.Delete(link)
-                if Directory.Exists(otherCheckout) then Directory.Delete(otherCheckout, true))
+                if Directory.Exists(link) then
+                    Directory.Delete(link)
+
+                if Directory.Exists(otherCheckout) then
+                    Directory.Delete(otherCheckout, true))

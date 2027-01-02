@@ -59,6 +59,9 @@ param freeLimitExhaustionBehavior string = 'AutoPause'
 @description('Optional public client IPv4 address allowed to connect to the lab database.')
 param clientIpAddress string = ''
 
+@description('Allow connections from Azure networks. SQL still requires Microsoft Entra authentication.')
+param allowAzureServices bool = false
+
 @description('Grace operations database name.')
 param databaseName string = 'GraceOperations'
 
@@ -91,6 +94,15 @@ resource clientFirewallRule 'Microsoft.Sql/servers/firewallRules@2025-01-01' = i
   }
 }
 
+resource azureServicesFirewallRule 'Microsoft.Sql/servers/firewallRules@2025-01-01' = if (allowAzureServices) {
+  parent: sqlServer
+  name: 'AllowAllWindowsAzureIps'
+  properties: {
+    endIpAddress: '0.0.0.0'
+    startIpAddress: '0.0.0.0'
+  }
+}
+
 resource database 'Microsoft.Sql/servers/databases@2025-01-01' = {
   parent: sqlServer
   name: databaseName
@@ -117,6 +129,6 @@ resource database 'Microsoft.Sql/servers/databases@2025-01-01' = {
   )
 }
 
-output databaseName string = database.name
-output fullyQualifiedDomainName string = sqlServer.properties.fullyQualifiedDomainName
-output entraConnectionString string = 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Initial Catalog=${database.name};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;Authentication=Active Directory Default;'
+var connection = 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Initial Catalog=${database.name};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
+output connectionPrefix string = connection
+output entraConnectionString string = '${connection}Authentication=Active Directory Default;'

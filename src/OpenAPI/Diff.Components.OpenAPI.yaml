@@ -32,16 +32,6 @@
       description: Parameters for retrieving a diff.
       allOf:
         - $ref: './Diff.Components.OpenAPI.yaml#/DiffParameters'
-    GetDiffByReferenceTypeParameters:
-      description: Parameters for retrieving a diff by reference type.
-      allOf:
-        - $ref: './Diff.Components.OpenAPI.yaml#/DiffParameters'
-        - type: object
-          properties:
-            BranchId:
-              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
-            BranchName:
-              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     GetDiffBySha256HashParameters:
       description: Parameters for retrieving a diff by SHA-256 hash or unique SHA-256 prefix.
       allOf:

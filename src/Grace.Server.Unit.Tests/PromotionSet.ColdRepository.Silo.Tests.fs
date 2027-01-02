@@ -74,7 +74,7 @@ type RepositoryHistory =
 /// new activation on the other silo while the same Recompute turn is still running.
 ///
 /// The PromotionSet and Repository grains are real and run in two Orleans silos over loopback, sharing JSON grain storage.
-/// Branch, Reference, DirectoryVersion and Artifact are test doubles.
+/// RepositoryName, Branch, Reference, DirectoryVersion and Artifact are test doubles.
 [<NonParallelizable>]
 type PromotionSetColdRepositoryTests() =
 
@@ -89,7 +89,9 @@ type PromotionSetColdRepositoryTests() =
                 met <- result
 
                 if not met then
-                    if elapsed.Elapsed > TimeSpan.FromSeconds 30.0 then Assert.Fail failure
+                    if elapsed.Elapsed > TimeSpan.FromSeconds 30.0 then
+                        Assert.Fail failure
+
                     do! Task.Delay 50
         }
 
@@ -103,6 +105,7 @@ type PromotionSetColdRepositoryTests() =
             let promotionSetId, targetBranchId = Guid.NewGuid(), Guid.NewGuid()
             let storage = home.Storage
             let creationCommands = ConcurrentQueue<string>()
+            let clearedNames = ConcurrentQueue<string>()
 
             /// Accept a command that Repository creation sends to a test double.
             let accept command (metadata: EventMetadata) (properties: (string * obj) list) =
@@ -110,7 +113,7 @@ type PromotionSetColdRepositoryTests() =
                 let accepted = GraceReturnValue.Create "Accepted." metadata.CorrelationId
 
                 for name, value in properties do
-                    accepted.Properties[ name ] <- value
+                    accepted.Properties[name] <- value
 
                 box (Task.FromResult(Ok accepted: GraceResult<string>))
 
@@ -152,22 +155,22 @@ type PromotionSetColdRepositoryTests() =
 
             // The PromotionSet's silo sends its Repository calls, as Grace.Server's own client does.
             let factory =
-                ActorTestHarness.grainFactory (fun kind key ->
-                    let key = unbox<Guid> key
+                /// Only the grains below use GUID keys. RepositoryName uses a scoped string key.
+                let resolveById (kind: Type) (key: Guid) =
                     let grainId = GrainId.Create(kind.Name, string key)
                     let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
 
                     if kind = typeof<IRepositoryActor> then
                         box (home.GrainFactory.GetGrain<IRepositoryActor> key)
                     elif kind = typeof<IBranchActor> then
-                        ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo arguments ->
+                        ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo arguments ->
                             if methodInfo.Name = "Handle" then
                                 let metadata = arguments[1] :?> EventMetadata
 
                                 match arguments[0] :?> BranchCommand with
-                                | BranchCommand.Create (branchId, _, _, _, _, _, _, branchRepositoryId, _, _, _, _) ->
+                                | BranchCommand.Create(branchId, _, _, _, _, _, _, branchRepositoryId, _, _, _, _) ->
                                     accept $"Create Branch {branchId} in {branchRepositoryId}" metadata []
-                                | BranchCommand.Promote (referenceId, directoryVersionId, _, _, _, _, _) ->
+                                | BranchCommand.Promote(referenceId, directoryVersionId, _, _, _, _, _) ->
                                     accept $"Promote {directoryVersionId} on Branch {key}" metadata [ nameof ReferenceId, box referenceId ]
                                 | command -> failwith $"Unexpected Branch command {command}."
                             elif methodInfo.Name = "GetLatestPromotion" then
@@ -177,7 +180,7 @@ type PromotionSetColdRepositoryTests() =
                         |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                         |> box
                     elif kind = typeof<IReferenceActor> then
-                        ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
+                        ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ ->
                             [ original; receiving; input ]
                             |> List.find (fun reference -> reference.ReferenceId = key)
                             |> Task.FromResult
@@ -185,13 +188,16 @@ type PromotionSetColdRepositoryTests() =
                         |> ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                         |> box
                     elif kind = typeof<IDirectoryVersionActor> then
-                        ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                        ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
                             match methodInfo.Name with
                             | "Exists" -> box (Task.FromResult false)
                             | "Handle" ->
                                 match arguments[0] :?> DirectoryVersionCommand with
-                                | DirectoryVersionCommand.Create (created, _) ->
-                                    accept $"Create DirectoryVersion {created.DirectoryVersionId} in {created.RepositoryId}" (arguments[1] :?> EventMetadata) []
+                                | DirectoryVersionCommand.Create(created, _) ->
+                                    accept
+                                        $"Create DirectoryVersion {created.DirectoryVersionId} in {created.RepositoryId}"
+                                        (arguments[1] :?> EventMetadata)
+                                        []
                                 | command -> failwith $"Unexpected DirectoryVersion command {command}."
                             | "Get" -> box (Task.FromResult(directoryVersion key))
                             | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| directoryVersion key |]))
@@ -200,11 +206,17 @@ type PromotionSetColdRepositoryTests() =
                         |> box
                     elif kind = typeof<IArtifactActor> then
                         // Blocked is saved without a report, so nothing is uploaded.
-                        ActorTestHarness.dispatchProxy<IArtifactActor> (fun _ _ -> failwith "Report unavailable")
+                        ActorTestHarness.dispatchProxy<IArtifactActor>(fun _ _ -> failwith "Report unavailable")
                         |> ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
                         |> box
                     else
-                        failwith $"Unexpected grain {kind.Name}.")
+                        failwith $"Unexpected grain {kind.Name}."
+
+                ActorTestHarness.grainFactory (fun kind key ->
+                    if kind = typeof<IRepositoryNameActor> then
+                        ActorTestHarness.clearingNameGrain<IRepositoryNameActor> key "ClearRepositoryId" clearedNames.Enqueue
+                    else
+                        resolveById kind (unbox<Guid> key))
 
             do!
                 ActorTestHarness.withActorContext factory (fun () ->
@@ -222,7 +234,12 @@ type PromotionSetColdRepositoryTests() =
                             let addresses = silos |> Array.map (fun silo -> silo.Address)
 
                             let promotionSetEvent eventType : StoredPromotionSetEvent =
-                                { Event = eventType; Metadata = EventMetadata.New "seed" "contributor"; BlockedDetails = Skippable.Skip }
+                                {
+                                    Event = eventType
+                                    Metadata = EventMetadata.New "seed" "contributor"
+                                    RecomputeIdentity = Skippable.Skip
+                                    BlockedDetails = Skippable.Skip
+                                }
 
                             let repositoryCreated =
                                 RepositoryEventType.Created("cold-repository", repositoryId, ownerId, organizationId, ObjectStorageProvider.Unknown)
@@ -254,11 +271,10 @@ type PromotionSetColdRepositoryTests() =
                                             )
                                         )
                                         promotionSetEvent (
-                                            PromotionSetEventType.InputPromotionsUpdated [ {
-                                                                                               BranchId = input.BranchId
-                                                                                               ReferenceId = input.ReferenceId
-                                                                                               DirectoryVersionId = input.DirectoryId
-                                                                                           } ]
+                                            PromotionSetEventType.InputPromotionsUpdated
+                                                [
+                                                    { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId }
+                                                ]
                                         )
                                     ]
                                 )
@@ -302,11 +318,7 @@ type PromotionSetColdRepositoryTests() =
                             let recordDocument operation grain =
                                 if grain = repositoryGrain then
                                     let struct (documentId, partition) =
-                                        documentIds
-                                            .GetDocumentIdentifiers(StateName.Repository, grain)
-                                            .AsTask()
-                                            .GetAwaiter()
-                                            .GetResult()
+                                        documentIds.GetDocumentIdentifiers(StateName.Repository, grain).AsTask().GetAwaiter().GetResult()
 
                                     documents.Enqueue(operation, partition, documentId)
 
@@ -324,7 +336,7 @@ type PromotionSetColdRepositoryTests() =
                                             recordDocument "write" grain
 
                                     InProcessSilo.Incoming <-
-                                        Func<_, _> (fun context ->
+                                        Func<_, _>(fun context ->
                                             if context.TargetId = repositoryGrain then
                                                 calls.Enqueue(context.MethodName, received context false)
 
@@ -333,9 +345,11 @@ type PromotionSetColdRepositoryTests() =
                                     // Orleans registers each activation in its in-memory directory, so count only calls to Grace's grains.
                                     // The Library catalog needs services this silo does not have, so its call stops here.
                                     InProcessSilo.Outgoing <-
-                                        Func<_, _> (fun context ->
-                                            if context.SourceId = Nullable repositoryGrain
-                                               && context.InterfaceMethod.DeclaringType.Assembly = typeof<IRepositoryActor>.Assembly then
+                                        Func<_, _>(fun context ->
+                                            if
+                                                context.SourceId = Nullable repositoryGrain
+                                                && context.InterfaceMethod.DeclaringType.Assembly = typeof<IRepositoryActor>.Assembly
+                                            then
                                                 sent.Enqueue context.MethodName
 
                                             if context.MethodName = "InitializeCatalog" then
@@ -352,6 +366,7 @@ type PromotionSetColdRepositoryTests() =
                                     // That activation saved nothing and called no other Grace grain.
                                     Assert.That(saves, Is.Empty)
                                     Assert.That(sent, Is.Empty)
+                                    Assert.That(clearedNames, Is.Empty)
                                     Assert.That(creationCommands, Is.Empty)
                                     Assert.That(storage.Stored<List<RepositoryEvent>> repositoryGrain, Is.EqualTo Option.None)
 
@@ -368,24 +383,24 @@ type PromotionSetColdRepositoryTests() =
                                     let activation = (snd (Seq.head calls)).Activation
 
                                     Assert.That(
-                                        calls
-                                        |> Seq.map (fun (name, call) -> name, call.Silo, call.Activation),
-                                        Is.EqualTo [ "Get", destination.Address, activation
-                                                     "Handle", destination.Address, activation ]
+                                        calls |> Seq.map (fun (name, call) -> name, call.Silo, call.Activation),
+                                        Is.EqualTo
+                                            [
+                                                "Get", destination.Address, activation
+                                                "Handle", destination.Address, activation
+                                            ]
                                     )
 
                                     Assert.That(saves, Is.EqualTo [ repositoryGrain ])
 
                                     Assert.That(
-                                        storage
-                                            .Stored<List<RepositoryEvent>>(
-                                                repositoryGrain
-                                            )
-                                            .Value
+                                        storage.Stored<List<RepositoryEvent>>(repositoryGrain).Value
                                         |> Seq.map (fun saved -> saved.Event),
                                         Is.EqualTo [ repositoryCreated ]
                                     )
 
+                                    // The name clear goes through the test client, while the catalog call goes through the silo.
+                                    Assert.That(clearedNames, Is.EqualTo [ $"{ownerId}|{organizationId}|cold-repository" ])
                                     Assert.That(sent, Is.EqualTo [ "InitializeCatalog" ])
 
                                     let branchId = Grace.Actors.Repository.buildInitialWorkflowId "branch" repositoryId
@@ -393,9 +408,12 @@ type PromotionSetColdRepositoryTests() =
 
                                     Assert.That(
                                         creationCommands,
-                                        Is.EqualTo [ $"Create Branch {branchId} in {repositoryId}"
-                                                     $"Create DirectoryVersion {directoryVersionId} in {repositoryId}"
-                                                     $"Promote {directoryVersionId} on Branch {branchId}" ]
+                                        Is.EqualTo
+                                            [
+                                                $"Create Branch {branchId} in {repositoryId}"
+                                                $"Create DirectoryVersion {directoryVersionId} in {repositoryId}"
+                                                $"Promote {directoryVersionId} on Branch {branchId}"
+                                            ]
                                     )
 
                                     return activation
@@ -407,10 +425,7 @@ type PromotionSetColdRepositoryTests() =
                                     let! active = activeOn repositoryGrain
                                     Assert.That(active, Is.EqualTo [| destination.Address |])
 
-                                    do!
-                                        repository
-                                            .AsReference<IGrainManagementExtension>()
-                                            .DeactivateOnIdle()
+                                    do! repository.AsReference<IGrainManagementExtension>().DeactivateOnIdle()
 
                                     do!
                                         waitFor "The Repository did not retire." (fun () ->
@@ -442,12 +457,7 @@ type PromotionSetColdRepositoryTests() =
                             let lastSavedAtActivation = ConcurrentQueue<StoredPromotionSetEvent>()
                             use handling = new Threading.ManualResetEventSlim(false)
 
-                            let savedEvents () =
-                                storage
-                                    .Stored<List<StoredPromotionSetEvent>>(
-                                        promotionSetGrain
-                                    )
-                                    .Value
+                            let savedEvents () = storage.Stored<List<StoredPromotionSetEvent>>(promotionSetGrain).Value
 
                             storage.BeforeRead <-
                                 fun grain ->
@@ -457,10 +467,9 @@ type PromotionSetColdRepositoryTests() =
                                         lastSavedAtActivation.Enqueue(Seq.last (savedEvents ()))
 
                             InProcessSilo.Incoming <-
-                                Func<_, _> (fun context ->
+                                Func<_, _>(fun context ->
                                     task {
-                                        if context.TargetId = promotionSetGrain
-                                           && context.MethodName = "Handle" then
+                                        if context.TargetId = promotionSetGrain && context.MethodName = "Handle" then
                                             handles.Enqueue(received context handling.IsSet)
                                             handling.Set()
 
@@ -468,8 +477,7 @@ type PromotionSetColdRepositoryTests() =
                                                 do! context.Invoke()
                                             finally
                                                 handling.Reset()
-                                        elif context.TargetId = repositoryGrain
-                                             && context.MethodName = "Get" then
+                                        elif context.TargetId = repositoryGrain && context.MethodName = "Get" then
                                             gets.Enqueue(received context handling.IsSet)
                                             do! context.Invoke()
                                             loaded.Enqueue(context.Result :?> RepositoryDto)
@@ -498,11 +506,12 @@ type PromotionSetColdRepositoryTests() =
                             let handle = Seq.exactlyOne handles
                             Assert.That(handle.Silo, Is.EqualTo home.Address)
 
-                            match savedEvents ()
-                                  |> Seq.filter (fun saved -> saved.Metadata.CorrelationId = correlationId)
-                                  |> Seq.map (fun saved -> saved.Event)
-                                  |> Seq.toList
-                                with
+                            match
+                                savedEvents ()
+                                |> Seq.filter (fun saved -> saved.Metadata.CorrelationId = correlationId)
+                                |> Seq.map (fun saved -> saved.Event)
+                                |> Seq.toList
+                            with
                             | [ PromotionSetEventType.RecomputeStarted _; PromotionSetEventType.Blocked _ ] -> ()
                             | events -> Assert.Fail $"Expected RecomputeStarted then Blocked, but found {events}."
 
@@ -542,7 +551,10 @@ type PromotionSetColdRepositoryTests() =
 
                                 Assert.That(
                                     documents,
-                                    Is.EqualTo [ for operation in [ "read"; "write"; "read" ] -> operation, string repositoryId, documentId ]
+                                    Is.EqualTo
+                                        [
+                                            for operation in [ "read"; "write"; "read" ] -> operation, string repositoryId, documentId
+                                        ]
                                 )
                             | Option.None -> ()
 
@@ -583,9 +595,7 @@ type PromotionSetColdRepositoryTests() =
                         task {
                             let! active = management.GetHosts true
 
-                            return
-                                HashSet(active.Keys).SetEquals addresses
-                                && silo.KnownSilos.SetEquals addresses
+                            return HashSet(active.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
                         })
 
             TestContext.Out.WriteLine($"Active silos {addresses[0]} and {addresses[1]}")

@@ -33,12 +33,7 @@ module ManifestContributionAccounting =
         member val public PartitionKey = String.Empty with get, set
 
     /// Addresses one edge within its canonical relationship partition.
-    let private relationshipKey (scope: string) (id: string) =
-        PartitionKeyBuilder()
-            .Add(scope)
-            .Add("ExactRelationship")
-            .Add(id)
-            .Build()
+    let private relationshipKey (scope: string) (id: string) = PartitionKeyBuilder().Add(scope).Add("ExactRelationship").Add(id).Build()
 
     /// Creates the exact JSON property names required by the shared Cosmos container.
     let internal createExactRelationshipWriteDocument itemId partitionKey =
@@ -70,8 +65,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsurePresent relationship "changed"
 
                         return ExactRelationshipWriteOutcome.Changed
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.Conflict ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.Conflict ->
                         ManifestContributionTelemetry.recordRelationship
                             ManifestContributionRelationshipOperation.EnsurePresent
                             relationship
@@ -95,8 +89,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsureAbsent relationship "changed"
 
                         return ExactRelationshipWriteOutcome.Changed
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.EnsureAbsent relationship "already_converged"
 
                         return ExactRelationshipWriteOutcome.AlreadyConverged
@@ -164,8 +157,7 @@ module ManifestContributionAccounting =
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.Verify relationship "present"
 
                         return ExactRelationshipPresence.Present
-                    with
-                    | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                    with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
                         ManifestContributionTelemetry.recordRelationship ManifestContributionRelationshipOperation.Verify relationship "absent"
 
                         return ExactRelationshipPresence.Absent
@@ -176,6 +168,8 @@ module ManifestContributionAccounting =
         {
             GetReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
             GetDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
+            /// None means the parent no longer accepts writes. Invoke the callback only after every write succeeds.
+            BeginGroup: RepositoryId -> DirectoryVersionId -> ExactRelationshipKey array -> CorrelationId -> Task<(int * (unit -> Task)) option>
             /// Reads whether a DirectoryVersion still exists in the Repository without DeletedAt, without copying its contents.
             AcceptsOutgoingEdges: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<bool>
             ExactRelationships: IExactRelationshipStore
@@ -185,20 +179,24 @@ module ManifestContributionAccounting =
             ScheduleRootReclaim: RepositoryId -> ReferenceId -> DirectoryVersionId -> OwnerId -> OrganizationId -> CorrelationId -> Task
         }
 
+    /// A failed presence read has no pending write and must not hold the group open.
+    let internal whenManifestAbsent (presence: Task<ExactRelationshipPresence>) alreadyPresent (write: unit -> Task<'T>) =
+        task {
+            match! presence with
+            | ExactRelationshipPresence.Present -> return alreadyPresent
+            | ExactRelationshipPresence.Absent -> return! write ()
+        }
+
     /// Runs contribution effects before recording the exact relationship so an unknown counter outcome remains repairable.
-    let ensureDirectoryVersionManifestWith
-        (verify: ExactRelationship -> CancellationToken -> Task<ExactRelationshipPresence>)
+    let internal applyAndRecordManifest
         (applyContribution: unit -> Task)
         (ensurePresent: ExactRelationship -> CancellationToken -> Task<ExactRelationshipWriteOutcome>)
         relationship
         cancellationToken
         =
         task {
-            match! verify relationship cancellationToken with
-            | ExactRelationshipPresence.Present -> return ExactRelationshipWriteOutcome.AlreadyConverged
-            | ExactRelationshipPresence.Absent ->
-                do! applyContribution ()
-                return! ensurePresent relationship cancellationToken
+            do! applyContribution ()
+            return! ensurePresent relationship cancellationToken
         }
 
     /// Returns the direct finalized manifests currently recorded by one DirectoryVersion actor snapshot.
@@ -216,10 +214,71 @@ module ManifestContributionAccounting =
     [<Literal>]
     let private MaximumConcurrentChildLinks = 8
 
+    /// Child writes run concurrently. A failed read elsewhere in the traversal cannot make this group's
+    /// already acknowledged writes uncertain.
+    type private AccountingWrites(finish: unit -> Task) =
+        let mutable outstanding = 0
+
+        /// Keep the admission if the caller lost the answer to this mutation.
+        member _.Run(write: unit -> Task) =
+            task {
+                Interlocked.Increment(&outstanding) |> ignore
+                do! write ()
+                Interlocked.Decrement(&outstanding) |> ignore
+            }
+
+        /// All concurrent child tasks have joined, including on the error path.
+        member _.Finish() = if outstanding = 0 then finish () else Task.CompletedTask
+
     /// Represents one bounded iterative step while converging a retained DirectoryVersion DAG.
     type private DirectoryTraversalStep =
         | VisitDirectory of directoryVersionId: DirectoryVersionId
-        | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
+        | AccountGroup of DirectoryVersionId * FileManifest array * DirectoryVersionId array
+        | FinishGroup of AccountingWrites
+        | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId * writes: AccountingWrites
+
+    /// On a failed traversal, release the unaffected ancestors. Keep groups with unanswered writes.
+    let private finishOpenGroups (pending: Stack<DirectoryTraversalStep>) =
+        { new IAsyncDisposable with
+            member _.DisposeAsync() =
+                let completions =
+                    pending
+                    |> Seq.choose (function
+                        | FinishGroup writes -> Some(writes.Finish())
+                        | _ -> None)
+
+                ValueTask(Task.WhenAll completions)
+        }
+
+    /// Use the same order as physical deletion, including the group that straddles files and children.
+    let private groupKeys repositoryId parentId (manifests: FileManifest array) children =
+        [|
+            for manifest in manifests do
+                yield
+                    ExactRelationship.DirectoryVersionManifest
+                        {
+                            RepositoryId = repositoryId
+                            DirectoryVersionId = parentId
+                            StoragePoolId = manifest.StoragePoolId
+                            ManifestAddress = manifest.ManifestAddress
+                        }
+            for childId in children do
+                yield ExactRelationship.ParentChild { RepositoryId = repositoryId; ParentDirectoryVersionId = parentId; ChildDirectoryVersionId = childId }
+        |]
+        |> Array.map (fun relationship ->
+            match ExactRelationshipKey.create relationship with
+            | Ok key -> key
+            | Error error -> invalidOp error)
+
+    /// Only an acknowledged registration permits a write. A failed completion must leave its outcome to storage.
+    let beginAccountingGroup (actor: IDirectoryVersionActor) repositoryId keys correlationId =
+        task {
+            let! id = actor.BeginAccountingGroup repositoryId keys correlationId
+
+            return
+                id
+                |> Option.map (fun (groupId, count) -> count, fun () -> actor.CompleteAccountingGroup groupId)
+        }
 
     /// Confirms a Reference actor read is the same Reference with the same root named by this delivery.
     let private isSameReference repositoryId referenceId rootDirectoryVersionId (currentReference: ReferenceDto) =
@@ -298,14 +357,15 @@ module ManifestContributionAccounting =
     let handleReferenceCreatedWith (dependencies: ManifestContributionAccountingDependencies) cancellationToken (referenceEvent: ReferenceEvent) =
         task {
             match referenceEvent.Event with
-            | ReferenceEventType.Created (eventReferenceId, eventOwnerId, eventOrganizationId, eventRepositoryId, _, eventDirectoryVersionId, _, _, _, _, _, _) ->
+            | ReferenceEventType.Created(eventReferenceId, eventOwnerId, eventOrganizationId, eventRepositoryId, _, eventDirectoryVersionId, _, _, _, _, _, _) ->
                 let correlationId = referenceEvent.Metadata.CorrelationId
                 let! currentReference = dependencies.GetReference eventRepositoryId eventReferenceId correlationId
 
-                if currentReference.ReferenceId = eventReferenceId
-                   && currentReference.RepositoryId = eventRepositoryId
-                   && currentReference.DirectoryId
-                      <> DirectoryVersionId.Empty then
+                if
+                    currentReference.ReferenceId = eventReferenceId
+                    && currentReference.RepositoryId = eventRepositoryId
+                    && currentReference.DirectoryId <> DirectoryVersionId.Empty
+                then
                     let referenceRoot =
                         ExactRelationship.ReferenceRoot
                             {
@@ -353,7 +413,7 @@ module ManifestContributionAccounting =
                     else
                         /// Links a parent to a child whose contents an incoming edge shows are already recorded. Returns true for a
                         /// child with no incoming edge, which must be visited before it is linked.
-                        let linkConvergedChild parentDirectoryVersionId childDirectoryVersionId =
+                        let linkConvergedChild (writes: AccountingWrites) parentDirectoryVersionId childDirectoryVersionId =
                             task {
                                 let! referenceStillRetained = isRetained ()
                                 let! currentParent = dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
@@ -393,20 +453,24 @@ module ManifestContributionAccounting =
                                             let! latestChild =
                                                 dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                                            if latestReferenceStillRetained
-                                               && isCurrentDirectChild
-                                                   currentReference.RepositoryId
-                                                   parentDirectoryVersionId
-                                                   childDirectoryVersionId
-                                                   latestParent
-                                               && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild then
-                                                let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
-                                                ()
+                                            if
+                                                latestReferenceStillRetained
+                                                && isCurrentDirectChild
+                                                    currentReference.RepositoryId
+                                                    parentDirectoryVersionId
+                                                    childDirectoryVersionId
+                                                    latestParent
+                                                && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild
+                                            then
+                                                do!
+                                                    writes.Run(fun () ->
+                                                        dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken) :> Task)
 
                                             return false
                             }
 
                         let pending = Stack<DirectoryTraversalStep>()
+                        use cleanup = finishOpenGroups pending
                         pending.Push(VisitDirectory currentReference.DirectoryId)
 
                         while pending.Count > 0 do
@@ -417,12 +481,35 @@ module ManifestContributionAccounting =
                                 let! candidateState = dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
 
                                 if isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId candidateState then
-                                    // A DirectoryVersion's contents never change under its id, so one read lists its
-                                    // manifests. Only its DeletedAt can change, and that is read again before each write.
-                                    let manifestCandidates = directManifests correlationId candidateState
+                                    let manifests = directManifests correlationId candidateState
+                                    let children = candidateState.DirectoryVersion.Directories |> Seq.distinct |> Seq.toArray
+                                    let total = manifests.Length + children.Length
+
+                                    for index in (total + 99) / 100 - 1 .. -1 .. 0 do
+                                        let first = index * 100
+                                        let last = min total (first + 100)
+                                        let files = manifests[min first manifests.Length .. min last manifests.Length - 1]
+                                        let links = children[max 0 (first - manifests.Length) .. last - manifests.Length - 1]
+                                        pending.Push(AccountGroup(directoryVersionId, files, links))
+                            | FinishGroup writes -> do! writes.Finish()
+                            | AccountGroup(directoryVersionId, manifestCandidates, childCandidates) ->
+                                let keys = groupKeys currentReference.RepositoryId directoryVersionId manifestCandidates childCandidates
+
+                                match! dependencies.BeginGroup currentReference.RepositoryId directoryVersionId keys correlationId with
+                                | None -> ()
+                                | Some(count, finish) ->
+                                    let files = min count manifestCandidates.Length
+                                    let links = count - files
+
+                                    if count < keys.Length then
+                                        pending.Push(AccountGroup(directoryVersionId, manifestCandidates[files..], childCandidates[links..]))
+
+                                    let childCandidates = childCandidates[.. links - 1]
+                                    let writes = AccountingWrites finish
+                                    pending.Push(FinishGroup writes)
                                     let mutable manifestIndex = 0
 
-                                    while manifestIndex < manifestCandidates.Length do
+                                    while manifestIndex < files do
                                         cancellationToken.ThrowIfCancellationRequested()
                                         let manifest = manifestCandidates[manifestIndex]
 
@@ -445,14 +532,25 @@ module ManifestContributionAccounting =
                                                     DirectoryVersionId = directoryVersionId
                                                 }
 
-                                            do! dependencies.EnsureDirectoryVersionManifest relationship manifest referenceEvent.Metadata cancellationToken
+                                            let presence =
+                                                dependencies.ExactRelationships.VerifyAsync(
+                                                    ExactRelationship.DirectoryVersionManifest relationship,
+                                                    cancellationToken
+                                                )
+
+                                            do!
+                                                whenManifestAbsent presence () (fun () ->
+                                                    task {
+                                                        do!
+                                                            writes.Run(fun () ->
+                                                                dependencies.EnsureDirectoryVersionManifest
+                                                                    relationship
+                                                                    manifest
+                                                                    referenceEvent.Metadata
+                                                                    cancellationToken)
+                                                    })
 
                                         manifestIndex <- manifestIndex + 1
-
-                                    let childCandidates =
-                                        candidateState.DirectoryVersion.Directories
-                                        |> Seq.distinct
-                                        |> Seq.toArray
 
                                     // Unchanged children are linked a few at a time. New ones are then visited one at a time,
                                     // in order, because a link may only follow everything below the child it points to.
@@ -466,7 +564,7 @@ module ManifestContributionAccounting =
                                             (fun (childIndex, childDirectoryVersionId) _ ->
                                                 ValueTask(
                                                     task {
-                                                        let! isNew = linkConvergedChild directoryVersionId childDirectoryVersionId
+                                                        let! isNew = linkConvergedChild writes directoryVersionId childDirectoryVersionId
                                                         isNewChild[childIndex] <- isNew
                                                     }
                                                 ))
@@ -474,9 +572,9 @@ module ManifestContributionAccounting =
 
                                     for childIndex in childCandidates.Length - 1 .. -1 .. 0 do
                                         if isNewChild[childIndex] then
-                                            pending.Push(ConvergeParentChild(directoryVersionId, childCandidates[childIndex]))
+                                            pending.Push(ConvergeParentChild(directoryVersionId, childCandidates[childIndex], writes))
                                             pending.Push(VisitDirectory childCandidates[childIndex])
-                            | ConvergeParentChild (parentDirectoryVersionId, childDirectoryVersionId) ->
+                            | ConvergeParentChild(parentDirectoryVersionId, childDirectoryVersionId, writes) ->
                                 let! referenceStillRetained =
                                     isCurrentRetainedReference
                                         dependencies
@@ -489,9 +587,11 @@ module ManifestContributionAccounting =
 
                                 let! currentChild = dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
 
-                                if referenceStillRetained
-                                   && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent
-                                   && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId currentChild then
+                                if
+                                    referenceStillRetained
+                                    && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent
+                                    && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId currentChild
+                                then
                                     let relationship =
                                         ExactRelationship.ParentChild
                                             {
@@ -500,28 +600,29 @@ module ManifestContributionAccounting =
                                                 ChildDirectoryVersionId = childDirectoryVersionId
                                             }
 
-                                    let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
-                                    ()
+                                    do! writes.Run(fun () -> dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken) :> Task)
 
                         // Automatic expiry applies only to a Reference that isn't logically deleted; a deleted one already
                         // has its physical-deletion reminder.
                         let! latestReference = dependencies.GetReference currentReference.RepositoryId currentReference.ReferenceId correlationId
 
-                        if isSameReference currentReference.RepositoryId currentReference.ReferenceId currentReference.DirectoryId latestReference
-                           && latestReference.DeletedAt.IsNone then
+                        if
+                            isSameReference currentReference.RepositoryId currentReference.ReferenceId currentReference.DirectoryId latestReference
+                            && latestReference.DeletedAt.IsNone
+                        then
                             do!
                                 dependencies.EnsureAutomaticPhysicalDeletionReminder
                                     currentReference.RepositoryId
                                     currentReference.ReferenceId
                                     correlationId
                                     cancellationToken
-                else
-                // A delivery that finds its Reference gone may follow one that wrote this edge and was interrupted
-                // before it could remove the edge or ask for reclaim. The event names that Reference's root, which
-                // never changes, so remove that exact edge and ask for reclaim again. The stable reminder id makes a
-                // repeat harmless, and a reclaim that finds the root still held or already cleared changes nothing.
-                if eventDirectoryVersionId
-                   <> DirectoryVersionId.Empty then
+                else if
+                    // A delivery that finds its Reference gone may follow one that wrote this edge and was interrupted
+                    // before it could remove the edge or ask for reclaim. The event names that Reference's root, which
+                    // never changes, so remove that exact edge and ask for reclaim again. The stable reminder id makes a
+                    // repeat harmless, and a reclaim that finds the root still held or already cleared changes nothing.
+                    eventDirectoryVersionId <> DirectoryVersionId.Empty
+                then
                     let referenceRoot =
                         ExactRelationship.ReferenceRoot
                             { RepositoryId = eventRepositoryId; RootDirectoryVersionId = eventDirectoryVersionId; ReferenceId = eventReferenceId }
@@ -555,11 +656,6 @@ module ManifestContributionAccounting =
         RepositoryContentCounterOperationId
             $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:add"
 
-    /// Builds the deterministic ContentBlock fan-out operation for one exact DirectoryVersion-manifest relationship.
-    let internal directoryVersionManifestWorkflowOperationId (relationship: DirectoryVersionManifestRelationship) =
-        ManifestContributionWorkflowOperationId
-            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:fanout"
-
     /// Applies the durable repository counter and zero-to-one ContentBlock retention transition.
     let private applyManifestContribution (relationship: DirectoryVersionManifestRelationship) (manifest: FileManifest) (metadata: EventMetadata) =
         task {
@@ -578,43 +674,26 @@ module ManifestContributionAccounting =
                     manifest.Size
                 )
 
-            match! counterActor.Handle counterCommand metadata with
+            let ranges: ManifestContributionWorkflowRange array =
+                manifest.Blocks
+                |> Seq.distinctBy (fun block -> block.Address)
+                |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
+                |> Seq.toArray
+
+            let workflowId =
+                Reference.workflowOperationId
+                    relationship.DirectoryVersionId
+                    relationship.StoragePoolId
+                    relationship.ManifestAddress
+                    ManifestContributionDirection.Increment
+
+            match! counterActor.AddDirectoryVersionReference counterCommand workflowId ranges metadata with
             | Error graceError -> invalidOp graceError.Error
-            | Ok counterReturnValue ->
-                let! counterEvents = counterActor.GetEvents metadata.CorrelationId
-
-                let plan: Reference.ManifestSaveContributionPlan =
-                    {
-                        RepositoryId = relationship.RepositoryId
-                        ReferenceId = relationship.DirectoryVersionId
-                        Manifest = manifest
-                        CounterCommand = counterCommand
-                        WorkflowRanges =
-                            manifest.Blocks
-                            |> Seq.distinctBy (fun block -> block.Address)
-                            |> Seq.map (fun block -> { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = block.Address })
-                            |> Seq.toArray
-                    }
-
-                match Reference.tryCreateManifestContributionStartForCounterDecision plan counterReturnValue.ReturnValue counterEvents with
-                | None -> ()
-                | Some startCommand ->
-                    let workflowActor =
-                        grainFactory.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
-                            ManifestContributionWorkflow.primaryKey relationship.RepositoryId relationship.StoragePoolId relationship.ManifestAddress,
-                            metadata.CorrelationId
-                        )
-
-                    match startCommand with
-                    | ManifestContributionWorkflowCommand.Start (operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, counterRevision) ->
-                        match! workflowActor.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata with
-                        | Ok _ -> ()
-                        | Error graceError -> invalidOp graceError.Error
-                    | _ -> invalidOp "Manifest contribution accounting expected a workflow start command."
+            | Ok _ -> ()
         }
         :> Task
 
-    /// Ensures one direct manifest relationship using current durable counter and exact relationship state.
+    /// Apply the counter before writing a relationship already verified absent by the caller.
     let internal ensureDirectoryVersionManifest
         (store: IExactRelationshipStore)
         (relationship: DirectoryVersionManifestRelationship)
@@ -624,10 +703,9 @@ module ManifestContributionAccounting =
         =
         let exactRelationship = ExactRelationship.DirectoryVersionManifest relationship
 
-        ensureDirectoryVersionManifestWith
-            (fun relationship cancellationToken -> store.VerifyAsync(relationship, cancellationToken))
+        applyAndRecordManifest
             (fun () -> applyManifestContribution relationship manifest metadata)
-            (fun relationship cancellationToken -> store.EnsurePresentAsync(relationship, cancellationToken))
+            (fun link token -> store.EnsurePresentAsync(link, token))
             exactRelationship
             cancellationToken
         :> Task
@@ -646,6 +724,9 @@ module ManifestContributionAccounting =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
                         actor.Get correlationId
+                BeginGroup =
+                    fun repositoryId directoryVersionId keys correlationId ->
+                        beginAccountingGroup (DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId) repositoryId keys correlationId
                 AcceptsOutgoingEdges =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId

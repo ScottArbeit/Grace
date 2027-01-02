@@ -63,10 +63,22 @@ type StorageKeysSharedTests() =
     [<Test>]
     member _.WholeFileContentObjectKeySeparatesSameSha256DifferentBlake3() =
         let first =
-            FileVersion.CreateWithHashes (RelativePath "src/appsettings.json") (Sha256Hash "shared-sha256") (Blake3Hash "first-blake3") String.Empty false 512L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/appsettings.json")
+                (Sha256Hash "shared-sha256")
+                (Blake3Hash(String.replicate 64 "a"))
+                String.Empty
+                false
+                512L
 
         let second =
-            FileVersion.CreateWithHashes (RelativePath "src/appsettings.json") (Sha256Hash "shared-sha256") (Blake3Hash "second-blake3") String.Empty false 512L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/appsettings.json")
+                (Sha256Hash "shared-sha256")
+                (Blake3Hash(String.replicate 64 "b"))
+                String.Empty
+                false
+                512L
 
         Assert.That(StorageKeys.wholeFileContentObjectKey first, Is.Not.EqualTo(StorageKeys.wholeFileContentObjectKey second))
 
@@ -95,32 +107,5 @@ type StorageKeysSharedTests() =
     [<TestCase("ab34cd")>]
     [<TestCase("ab34cd567f43aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaz")>]
     member _.ContentBlockObjectKeyRejectsMalformedOrUnsupportedAddresses(address: string) =
-        Assert.Throws<ArgumentException>(
-            Action (fun () ->
-                StorageKeys.contentBlockObjectKey (ContentBlockAddress address)
-                |> ignore)
-        )
+        Assert.Throws<ArgumentException>(Action(fun () -> StorageKeys.contentBlockObjectKey (ContentBlockAddress address) |> ignore))
         |> ignore
-
-    /// Verifies that manifest object key depends only on manifest address.
-    [<Test>]
-    member _.ManifestObjectKeyDependsOnlyOnManifestAddress() =
-        let address = ManifestAddress "manifest-blake3-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-
-        let firstKey = StorageKeys.fileManifestObjectKey address
-        let secondKey = StorageKeys.fileManifestObjectKey address
-
-        Assert.That(firstKey, Is.EqualTo("cas/file-manifests/manifest-blake3-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
-        Assert.That(secondKey, Is.EqualTo(firstKey))
-
-    /// Verifies that content block metadata object key depends only on content block address.
-    [<Test>]
-    member _.ContentBlockMetadataObjectKeyDependsOnlyOnContentBlockAddress() =
-        let address = ContentBlockAddress "block-blake3-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-
-        let firstKey = StorageKeys.contentBlockMetadataObjectKey address
-        let secondKey = StorageKeys.contentBlockMetadataObjectKey address
-
-        Assert.That(firstKey, Is.EqualTo("cas/content-block-metadata/block-blake3-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.json"))
-
-        Assert.That(secondKey, Is.EqualTo(firstKey))

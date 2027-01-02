@@ -49,12 +49,11 @@
           type: string
           enum: [root, item]
         LibraryPath:
-          type: string
-          nullable: true
+          type: [string, 'null']
         ItemId:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryItemId'
-          nullable: true
+            - type: 'null'
       required: [Kind, LibraryPath, ItemId]
     LibraryNamespaceDto:
       type: object
@@ -83,22 +82,22 @@
         DeleteCursor: { $ref: '#/LibraryCursor' }
         LastNamespace: { $ref: '#/LibraryNamespaceDto' }
         LastContentVersionId:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryContentVersionId'
-          nullable: true
+            - type: 'null'
       required: [DeletedAt, DeletedBy, DeleteCursor, LastNamespace, LastContentVersionId]
     LibraryConflictProvenanceDto:
       type: object
       properties:
         OriginalItemId: { $ref: '#/LibraryItemId' }
         BaseContentVersionId:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryContentVersionId'
-          nullable: true
+            - type: 'null'
         BaseContentRevision:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryCursor'
-          nullable: true
+            - type: 'null'
       required: [OriginalItemId, BaseContentVersionId, BaseContentRevision]
     LibraryItemDto:
       type: object
@@ -107,21 +106,21 @@
         ItemKind: { $ref: '#/LibraryItemKind' }
         LastChangeCursor: { $ref: '#/LibraryCursor' }
         Namespace:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryNamespaceDto'
-          nullable: true
+            - type: 'null'
         Content:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryContentVersionDto'
-          nullable: true
+            - type: 'null'
         ContentRevision:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryCursor'
-          nullable: true
+            - type: 'null'
         Tombstone:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryTombstoneDto'
-          nullable: true
+            - type: 'null'
       required: [ItemId, ItemKind, LastChangeCursor, Namespace, Content, ContentRevision, Tombstone]
     LibraryCatalogDto:
       type: object
@@ -135,9 +134,9 @@
         CreatedAt: { $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant' }
         CreatedBy: { type: string }
         PreviousVersion:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryCatalogVersion'
-          nullable: true
+            - type: 'null'
       required: [RepositoryId, Version, Libraries, CreatedAt, CreatedBy, PreviousVersion]
     LibraryNamespacePreconditionDto:
       type: object
@@ -162,9 +161,9 @@
         LibraryCatalogVersion: { $ref: '#/LibraryCatalogVersion' }
         Item: { $ref: '#/LibraryItemDto' }
         Conflict:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryConflictProvenanceDto'
-          nullable: true
+            - type: 'null'
       required: [OperationId, ChangeKind, AcceptedAt, AcceptedBy, LibraryCatalogVersion, Item, Conflict]
     LibraryOperationReceiptDto:
       type: object
@@ -173,16 +172,15 @@
         RequestHash: { type: string }
         Outcome: { $ref: '#/LibraryOutcomeKind' }
         Change:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryChangeDto'
-          nullable: true
+            - type: 'null'
         ReasonCode:
-          type: string
-          nullable: true
+          type: [string, 'null']
         CurrentLibraryCatalog:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryCatalogDto'
-          nullable: true
+            - type: 'null'
       required: [OperationId, RequestHash, Outcome, Change, ReasonCode, CurrentLibraryCatalog]
     LibraryCatalogChangeResultDto:
       type: object
@@ -191,8 +189,7 @@
         Outcome: { $ref: '#/LibraryOutcomeKind' }
         LibraryCatalog: { $ref: '#/LibraryCatalogDto' }
         ReasonCode:
-          type: string
-          nullable: true
+          type: [string, 'null']
         RecordedAt: { $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant' }
       required: [OperationId, Outcome, LibraryCatalog, ReasonCode, RecordedAt]
     LibraryBootstrapPageDto:
@@ -205,9 +202,9 @@
           type: array
           items: { $ref: '#/LibraryItemDto' }
         NextPageToken:
-          allOf:
+          anyOf:
             - $ref: '#/LibraryPageToken'
-          nullable: true
+            - type: 'null'
       required: [BootstrapId, BoundaryCursor, LibraryCatalog, Items, NextPageToken]
     LibraryChangePageDto:
       type: object
@@ -252,9 +249,9 @@
           format: int32
           minimum: 0
         LastCompletedAt:
-          allOf:
+          anyOf:
             - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-          nullable: true
+            - type: 'null'
       required: [State, RepositoryId, LibraryCatalogVersion, PendingOperationCount, LastCompletedAt]
     LibraryContentAvailable:
       type: object

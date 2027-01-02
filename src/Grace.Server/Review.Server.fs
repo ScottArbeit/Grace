@@ -14,7 +14,6 @@ open Grace.Shared.Parameters.Review
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Queue
 open Grace.Types.Review
@@ -25,7 +24,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server review behavior and supporting helpers.
@@ -34,8 +32,6 @@ module Review =
     type Validations<'T when 'T :> ReviewParameters> = 'T -> ValueTask<Result<unit, ReviewError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Review.Server")
-
-    let activitySource = new ActivitySource("Review")
 
     /// Resolves resolve candidate promotion set with data from request or repository state.
     let private resolveCandidatePromotionSetWith
@@ -51,10 +47,10 @@ module Review =
                     (GraceError.Create "CandidateId must be a valid non-empty Guid." parameters.CorrelationId)
                         .enhance("CandidateId", parameters.CandidateId)
                         .enhance("NormalizedCandidateId", normalizedCandidateId)
-                        .enhance (nameof RepositoryId, parameters.RepositoryId)
+                        .enhance(nameof RepositoryId, parameters.RepositoryId)
 
                 return Error graceError
-            | Ok (candidateGuid, canonicalCandidateId) ->
+            | Ok(candidateGuid, canonicalCandidateId) ->
                 let! promotionSet = resolvePromotionSet candidateGuid
 
                 match promotionSet with
@@ -64,7 +60,7 @@ module Review =
                         (GraceError.Create $"Candidate '{canonicalCandidateId}' was not found in repository scope." parameters.CorrelationId)
                             .enhance("CandidateId", parameters.CandidateId)
                             .enhance("NormalizedCandidateId", canonicalCandidateId)
-                            .enhance (nameof RepositoryId, parameters.RepositoryId)
+                            .enhance(nameof RepositoryId, parameters.RepositoryId)
 
                     return Error graceError
         }
@@ -80,12 +76,7 @@ module Review =
             if exists then
                 let! promotionSet = actorProxy.Get correlationId
 
-                if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                    return Option.None
-                else
-                    let! isObservable = Grace.Server.PromotionSet.canObservePromotionSet context promotionSet
-
-                    if isObservable then return Option.Some promotionSet else return Option.None
+                return! Grace.Server.PromotionSet.observableRequestedPromotionSet context graceIds.RepositoryId promotionSet
             else
                 return Option.None
         }
@@ -95,7 +86,7 @@ module Review =
         task {
             match! resolveCandidatePromotionSetWith (resolveObservablePromotionSetById context) parameters with
             | Error error -> return Error error
-            | Ok (_, normalizedCandidateId, promotionSet) ->
+            | Ok(_, normalizedCandidateId, promotionSet) ->
                 let identity =
                     ReviewModels.createCandidateIdentityProjection
                         normalizedCandidateId
@@ -126,12 +117,12 @@ module Review =
     /// Copies the owning PromotionSet id and its visibility facts onto review event metadata at creation, so public
     /// fanout re-checks that PromotionSet without inferring it from the event payload or actor id.
     let internal inheritPromotionSetVisibilityMetadata (metadata: EventMetadata) (promotionSet: PromotionSetDto) =
-        metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSet.PromotionSetId}"
-        metadata.Properties[ "InheritedVisibility" ] <- $"{promotionSet.Visibility}"
-        metadata.Properties[ "InheritedOwnership" ] <- $"{promotionSet.Ownership}"
+        metadata.Properties[nameof PromotionSetId] <- $"{promotionSet.PromotionSetId}"
+        metadata.Properties["InheritedVisibility"] <- $"{promotionSet.Visibility}"
+        metadata.Properties["InheritedOwnership"] <- $"{promotionSet.Ownership}"
 
         promotionSet.CreatorUserId
-        |> Option.iter (fun creatorUserId -> metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+        |> Option.iter (fun creatorUserId -> metadata.Properties["InheritedCreatorUserId"] <- $"{creatorUserId}")
 
         metadata
 
@@ -147,9 +138,7 @@ module Review =
             let queuedWorkVisible =
                 queuedIds.Length = observablePromotionSetIds.Length
                 && queuedIds
-                   |> List.forall (fun promotionSetId ->
-                       observablePromotionSetIds
-                       |> List.contains promotionSetId)
+                   |> List.forall (fun promotionSetId -> observablePromotionSetIds |> List.contains promotionSetId)
 
             let runningWorkVisible =
                 match queue.RunningPromotionSetId with
@@ -177,8 +166,7 @@ module Review =
             | QueueState.Running -> if isNull (box queue.UpdatedAt) then Option.None else queue.UpdatedAt
             | _ -> Option.None
 
-        if observablePromotionSetIds.IsEmpty
-           && observableRunningPromotionSetId.IsNone then
+        if observablePromotionSetIds.IsEmpty && observableRunningPromotionSetId.IsNone then
             PromotionQueue.Default
         else
             { queue with
@@ -214,9 +202,7 @@ module Review =
                         task {
                             let! observablePromotionSet = resolveObservablePromotionSetById context runningPromotionSetId
 
-                            return
-                                observablePromotionSet
-                                |> Option.map (fun _ -> runningPromotionSetId)
+                            return observablePromotionSet |> Option.map (fun _ -> runningPromotionSetId)
                         }
                     | Option.None -> Task.FromResult Option.None
 
@@ -247,8 +233,10 @@ module Review =
         let requiredActions = ResizeArray<string>()
         let diagnostics = ResizeArray<string>()
 
-        if stepsComputationStatus = StepsComputationStatus.NotComputed
-           || stepsComputationStatus = StepsComputationStatus.ComputeFailed then
+        if
+            stepsComputationStatus = StepsComputationStatus.NotComputed
+            || stepsComputationStatus = StepsComputationStatus.ComputeFailed
+        then
             requiredActions.Add("RetryComputation")
 
         if promotionSetStatus = PromotionSetStatus.Blocked then
@@ -260,12 +248,14 @@ module Review =
         | Option.Some _ -> ()
         | Option.None -> diagnostics.Add("Queue state is unavailable for this candidate.")
 
-        if unresolvedFindingCount > 0 then requiredActions.Add("ResolveFindings")
+        if unresolvedFindingCount > 0 then
+            requiredActions.Add("ResolveFindings")
 
         if not validationSummaryAvailable then
             requiredActions.Add("ConfirmValidationSummary")
 
-        if requiredActions.Count = 0 then requiredActions.Add("NoActionRequired")
+        if requiredActions.Count = 0 then
+            requiredActions.Add("NoActionRequired")
 
         requiredActions |> Seq.distinct |> Seq.toList, diagnostics |> Seq.toList
 
@@ -301,9 +291,7 @@ module Review =
             reviewNotes
             |> Option.map (fun notes ->
                 notes.Findings
-                |> List.filter (fun finding ->
-                    finding.ResolutionState
-                    <> FindingResolutionState.Approved)
+                |> List.filter (fun finding -> finding.ResolutionState <> FindingResolutionState.Approved)
                 |> List.length)
             |> Option.defaultValue 0
 
@@ -324,10 +312,7 @@ module Review =
             if reviewNotes.IsSome then
                 diagnostics
             else
-                diagnostics
-                @ [
-                    "Review notes are not available for this candidate."
-                ]
+                diagnostics @ [ "Review notes are not available for this candidate." ]
 
         let result = CandidateProjectionSnapshotResult()
         result.Identity <- identity
@@ -352,18 +337,8 @@ module Review =
         result.SourceStates <- buildCandidateProjectionSourceStates queue.IsSome reviewNotes.IsSome
         result
 
-    /// Produces report attestation rows that show whether policy snapshot and checkpoint context were available.
-    let internal buildCandidateAttestationEntries (policySnapshotId: string option) (latestCheckpoint: ReviewCheckpoint option) =
-        let policyAttestation = CandidateAttestation(Name = "PolicySnapshot")
-
-        match policySnapshotId with
-        | Option.Some snapshotId ->
-            policyAttestation.Status <- ProjectionSourceStates.Authoritative
-            policyAttestation.Detail <- $"Policy snapshot '{snapshotId}' is available."
-        | Option.None ->
-            policyAttestation.Status <- ProjectionSourceStates.NotAvailable
-            policyAttestation.Detail <- "Policy snapshot context is unavailable for this candidate."
-
+    /// Produces report attestation details that show whether a checkpoint was available.
+    let internal buildCandidateAttestationEntries (latestCheckpoint: ReviewCheckpoint option) =
         let checkpointAttestation = CandidateAttestation(Name = "ReviewCheckpoint")
 
         match latestCheckpoint with
@@ -377,8 +352,6 @@ module Review =
 
         let diagnostics =
             [
-                if policySnapshotId.IsNone then
-                    "Policy snapshot context is unavailable for this candidate."
                 if latestCheckpoint.IsNone then
                     "Review checkpoint context is unavailable for this candidate."
             ]
@@ -386,13 +359,6 @@ module Review =
         let sourceStates =
             [
                 ReviewModels.createProjectionSourceStateMetadata "identity" ProjectionSourceStates.Authoritative "Resolved from candidate identity projection."
-                ReviewModels.createProjectionSourceStateMetadata
-                    "policy"
-                    (if policySnapshotId.IsSome then
-                         ProjectionSourceStates.Authoritative
-                     else
-                         ProjectionSourceStates.NotAvailable)
-                    "Resolved from Policy.GetCurrent."
                 ReviewModels.createProjectionSourceStateMetadata
                     "checkpoint"
                     (if latestCheckpoint.IsSome then
@@ -402,12 +368,7 @@ module Review =
                     "Resolved from Review.GetCheckpoints."
             ]
 
-        [
-            policyAttestation
-            checkpointAttestation
-        ],
-        diagnostics,
-        sourceStates
+        [ checkpointAttestation ], diagnostics, sourceStates
 
     /// Implements finding severity rank for the server request pipeline.
     let private findingSeverityRank (severity: FindingSeverity) =
@@ -537,17 +498,13 @@ module Review =
         let promotionSetId = promotionSet.PromotionSetId.ToString()
         let targetBranchId = promotionSet.TargetBranchId.ToString()
 
-        let requiredActions =
-            snapshot.RequiredActions
-            |> List.sortBy requiredActionRank
+        let requiredActions = snapshot.RequiredActions |> List.sortBy requiredActionRank
 
         let queueDiagnostics = snapshot.Diagnostics |> List.sort
 
         let identitySectionSourceStates =
             snapshot.SourceStates
-            |> List.filter (fun sourceState ->
-                sourceState.Section = "identity"
-                || sourceState.Section = "promotionSet")
+            |> List.filter (fun sourceState -> sourceState.Section = "identity" || sourceState.Section = "promotionSet")
             |> sortSourceStates
 
         let identitySection =
@@ -573,9 +530,7 @@ module Review =
 
         let queueSectionSourceStates =
             snapshot.SourceStates
-            |> List.filter (fun sourceState ->
-                sourceState.Section = "queue"
-                || sourceState.Section = "identity")
+            |> List.filter (fun sourceState -> sourceState.Section = "queue" || sourceState.Section = "identity")
             |> sortSourceStates
 
         let queueSection =
@@ -598,16 +553,11 @@ module Review =
                 ]
                 queueDiagnostics
 
-        let validationSummary =
-            reviewNotes
-            |> Option.bind (fun notes -> notes.ValidationSummary)
+        let validationSummary = reviewNotes |> Option.bind (fun notes -> notes.ValidationSummary)
 
         let validationResultIds =
             validationSummary
-            |> Option.map (fun summary ->
-                summary.ValidationResultIds
-                |> List.map string
-                |> List.sort)
+            |> Option.map (fun summary -> summary.ValidationResultIds |> List.map string |> List.sort)
             |> Option.defaultValue [ ProjectionSourceStates.NotAvailable ]
 
         let gateOutcomes =
@@ -634,9 +584,7 @@ module Review =
             if validationSummary.IsSome then
                 []
             else
-                [
-                    "Validation summary is not available for this candidate."
-                ]
+                [ "Validation summary is not available for this candidate." ]
 
         let validationSection =
             ReviewModels.createReviewReportSection
@@ -681,9 +629,7 @@ module Review =
                 |> List.map (fun (severity, findings) ->
                     let unresolvedCount =
                         findings
-                        |> List.filter (fun finding ->
-                            finding.ResolutionState
-                            <> FindingResolutionState.Approved)
+                        |> List.filter (fun finding -> finding.ResolutionState <> FindingResolutionState.Approved)
                         |> List.length
 
                     $"{getDiscriminatedUnionCaseName severity}: total={findings.Length}; unresolved={unresolvedCount}"))
@@ -691,7 +637,8 @@ module Review =
 
         let reviewDiagnostics =
             [
-                if reviewNotes.IsNone then "Review notes are not available for this candidate."
+                if reviewNotes.IsNone then
+                    "Review notes are not available for this candidate."
                 if latestCheckpoint.IsNone then
                     "Review checkpoint context is unavailable for this candidate."
             ]
@@ -741,11 +688,7 @@ module Review =
                             |> Option.map (fun notes -> notes.Findings.Length.ToString())
                             |> Option.defaultValue "0"
                         ]
-                    ReviewModels.createReviewReportEntry
-                        "FindingsUnresolved"
-                        [
-                            snapshot.UnresolvedFindingCount.ToString()
-                        ]
+                    ReviewModels.createReviewReportEntry "FindingsUnresolved" [ snapshot.UnresolvedFindingCount.ToString() ]
                     ReviewModels.createReviewReportEntry "FindingsBySeverity" findingsBySeverity
                     ReviewModels.createReviewReportEntry
                         "LatestCheckpoint"
@@ -789,8 +732,7 @@ module Review =
             |> List.sortBy (fun (severity, section, reason, _, _) -> blockerSeverityRank severity, reportSectionRank section, reason)
 
         let diagnosticBlockers =
-            (queueDiagnostics
-             @ validationDiagnostics @ reviewDiagnostics)
+            (queueDiagnostics @ validationDiagnostics @ reviewDiagnostics)
             |> List.distinct
             |> List.sort
             |> List.map (fun diagnostic ->
@@ -809,10 +751,7 @@ module Review =
             blockers
             |> List.map (fun (severity, section, reason, _, _) -> $"{severity}|{section}|{reason}")
             |> function
-                | [] ->
-                    [
-                        "Info|blocking-reasons-and-next-actions|No blockers detected."
-                    ]
+                | [] -> [ "Info|blocking-reasons-and-next-actions|No blockers detected." ]
                 | values -> values
 
         let nextActions =
@@ -858,25 +797,6 @@ module Review =
 
         report
 
-    /// Gets try get current policy snapshot id data needed by the server flow.
-    let private tryGetCurrentPolicySnapshotId (context: HttpContext) (targetBranchId: BranchId) =
-        task {
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let actorProxy = Policy.CreateActorProxy targetBranchId graceIds.RepositoryId correlationId
-            let! currentPolicy = actorProxy.GetCurrent correlationId
-
-            return
-                currentPolicy
-                |> Option.bind (fun policy ->
-                    let snapshotId = string policy.PolicySnapshotId
-
-                    if String.IsNullOrWhiteSpace(snapshotId) then
-                        Option.None
-                    else
-                        Option.Some snapshotId)
-        }
-
     /// Implements enrich candidate return value for the server request pipeline.
     let private enrichCandidateReturnValue (context: HttpContext) (parameters: #ReviewParameters) (returnValue: GraceReturnValue<'T>) =
         let graceIds = getGraceIds context
@@ -887,7 +807,7 @@ module Review =
             .enhance(nameof OrganizationId, graceIds.OrganizationId)
             .enhance(nameof RepositoryId, graceIds.RepositoryId)
             .enhance("Command", context.Items["Command"] :?> string)
-            .enhance ("Path", context.Request.Path.Value)
+            .enhance("Path", context.Request.Path.Value)
         |> ignore
 
         returnValue
@@ -902,7 +822,7 @@ module Review =
             .enhance(nameof OrganizationId, graceIds.OrganizationId)
             .enhance(nameof RepositoryId, graceIds.RepositoryId)
             .enhance("Command", context.Items["Command"] :?> string)
-            .enhance ("Path", context.Request.Path.Value)
+            .enhance("Path", context.Request.Path.Value)
         |> ignore
 
         error
@@ -915,7 +835,7 @@ module Review =
         task {
             match! resolveCandidatePromotionSetWith resolvePromotionSet parameters with
             | Error error -> return Error error
-            | Ok (_, normalizedCandidateId, promotionSet) ->
+            | Ok(_, normalizedCandidateId, promotionSet) ->
                 let projectionResult =
                     ReviewModels.createCandidateIdentityProjectionResult
                         normalizedCandidateId
@@ -940,12 +860,7 @@ module Review =
 
             match promotionSet with
             | Option.Some promotionSet -> return Ok promotionSet
-            | Option.None ->
-                return
-                    Error(
-                        (GraceError.Create "PromotionSet does not exist." correlationId)
-                            .enhance (nameof PromotionSetId, promotionSetId)
-                    )
+            | Option.None -> return Error((GraceError.Create "PromotionSet does not exist." correlationId).enhance(nameof PromotionSetId, promotionSetId))
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -957,7 +872,6 @@ module Review =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -980,7 +894,7 @@ module Review =
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance(nameof PromotionSetId, promotionSetId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             return! context |> result200Ok graceReturnValue
@@ -992,7 +906,7 @@ module Review =
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance(nameof PromotionSetId, promotionSetId)
                                 .enhance("Command", commandName)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
                             return! context |> result400BadRequest graceError
@@ -1014,7 +928,7 @@ module Review =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance("Command", commandName)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
                         return! context |> result400BadRequest graceError
@@ -1029,11 +943,10 @@ module Review =
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
                             .enhance("Command", commandName)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Review.Server.processCommand. CorrelationId: {correlationId}.",
@@ -1047,7 +960,7 @@ module Review =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return!
                     context
@@ -1062,7 +975,6 @@ module Review =
         (query: QueryResult<IReviewActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1081,7 +993,7 @@ module Review =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
                         return! context |> result400BadRequest graceError
@@ -1096,7 +1008,7 @@ module Review =
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance(nameof PromotionSetId, promotionSetId)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
 
                         return! context |> result200Ok graceReturnValue
                 else
@@ -1109,22 +1021,19 @@ module Review =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 let graceError =
                     (GraceError.CreateWithException ex String.Empty correlationId)
                         .enhance(parameterDictionary)
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                return! context |> QueryFailure.answer "/review" ex graceError
         }
 
     /// Packages the outcome of a candidate action with its projection identity, applied operations, and diagnostics.
@@ -1151,7 +1060,17 @@ module Review =
 
         result
 
-    /// Implements execute candidate retry for the server request pipeline.
+    /// Only Recompute can report a PromotionSet conflict. Queue failures keep their original status.
+    let private recomputeFailure (error: GraceError) =
+        let status =
+            if error.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                StatusCodes.Status409Conflict
+            else
+                StatusCodes.Status400BadRequest
+
+        Error(status, error)
+
+    /// Recomputes the candidate before initializing or adding work to its queue.
     let internal executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
@@ -1160,8 +1079,8 @@ module Review =
 
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
 
-            match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some "candidate retry")) metadata with
-            | Error error -> return Error error
+            match! promotionSetActorProxy.Recompute (Option.Some "candidate retry") metadata with
+            | Error error -> return recomputeFailure error
             | Ok result when
                 result.Properties.ContainsKey("Status")
                 && string result.Properties["Status"] = "Succeeded"
@@ -1169,52 +1088,24 @@ module Review =
                 return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]
+                let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
 
-                let! queueExists = queueActorProxy.Exists correlationId
-
-                if not queueExists then
-                    let policyActorProxy = Policy.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
-                    let! policySnapshot = policyActorProxy.GetCurrent correlationId
-
-                    match policySnapshot with
-                    | Option.Some snapshot ->
-                        let snapshotId = string snapshot.PolicySnapshotId
-
-                        if String.IsNullOrWhiteSpace(snapshotId) then
-                            return
-                                Error(
-                                    GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
-                                )
-                        else
-                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
-                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
-
-                            match!
-                                queueActorProxy.Handle
-                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
-                                    initializeMetadata
-                                with
-                            | Error error -> return Error error
-                            | Ok _ ->
-                                appliedOperations <- appliedOperations @ [ "Queue.Initialize" ]
-
-                                match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
-                                | Ok _ ->
-                                    appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
-                                    return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                                | Error error -> return Error error
-                    | Option.None ->
-                        return
-                            Error(
-                                GraceError.Create "Candidate retry requires queue initialization, but no policy snapshot is currently available." correlationId
-                            )
-                else
+                match! queueActorProxy.InitializeForRoute promotionSet.TargetBranchId initializeMetadata with
+                | Error error -> return Error(StatusCodes.Status400BadRequest, error)
+                | Ok initialization ->
                     match! queueActorProxy.Handle (PromotionQueueCommand.Enqueue promotionSet.PromotionSetId) metadata with
+                    | Error error -> return Error(StatusCodes.Status400BadRequest, error)
                     | Ok _ ->
-                        appliedOperations <- appliedOperations @ [ "Queue.Enqueue" ]
+                        // Only the call that persisted Initialized reports the operation.
+                        let appliedOperations =
+                            [
+                                "PromotionSet.RecomputeStepsIfStale"
+                                if initialization.Properties.ContainsKey(nameof PromotionQueueEventType) then
+                                    "Queue.Initialize"
+                                "Queue.Enqueue"
+                            ]
+
                         return Ok(createCandidateActionResult identity "retry" appliedOperations [])
-                    | Error error -> return Error error
         }
 
     /// Implements execute candidate cancel for the server request pipeline.
@@ -1246,7 +1137,7 @@ module Review =
 
             let gateReason = $"candidate gate rerun ({gateName.Trim()})"
 
-            match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some gateReason)) metadata with
+            match! promotionSetActorProxy.Recompute (Option.Some gateReason) metadata with
             | Ok _ ->
                 return
                     Ok(
@@ -1258,7 +1149,7 @@ module Review =
                                 "Gate-specific validation trigger is unavailable; requested deterministic promotion-set recompute instead."
                             ]
                     )
-            | Error error -> return Error error
+            | Error error -> return recomputeFailure error
         }
 
     /// Resolves candidate identity mapping to the underlying PromotionSet identity.
@@ -1269,14 +1160,12 @@ module Review =
                 let graceIds = getGraceIds context
 
                 try
-                    let! parameters =
-                        context
-                        |> parse<ResolveCandidateIdentityParameters>
+                    let! parameters = context |> parse<ResolveCandidateIdentityParameters>
 
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "ResolveCandidateIdentity"
+                    context.Items["Command"] <- "ResolveCandidateIdentity"
 
                     match! resolveCandidateIdentityProjection context parameters with
                     | Ok projection ->
@@ -1288,15 +1177,12 @@ module Review =
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (ResolveCandidateIdentityParameters())
 
-                    return!
-                        context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
+                    return! context |> QueryFailure.answer "/review" ex candidateError
             }
 
     /// Gets candidate projection details from PromotionSet, Queue, and Review sources.
@@ -1311,13 +1197,13 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "GetCandidate"
+                    context.Items["Command"] <- "GetCandidate"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
+                    | Ok(identity, promotionSet) ->
                         let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, _ = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let projection = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
@@ -1327,15 +1213,12 @@ module Review =
                             |> enrichCandidateReturnValue context parameters
 
                         return! context |> result200Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return!
-                        context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
+                    return! context |> QueryFailure.answer "/review" ex candidateError
             }
 
     /// Gets deterministic required actions for a candidate.
@@ -1350,13 +1233,13 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "GetCandidateRequiredActions"
+                    context.Items["Command"] <- "GetCandidateRequiredActions"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
+                    | Ok(identity, promotionSet) ->
                         let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, _ = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let snapshot = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
@@ -1372,18 +1255,15 @@ module Review =
                             |> enrichCandidateReturnValue context parameters
 
                         return! context |> result200Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return!
-                        context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
+                    return! context |> QueryFailure.answer "/review" ex candidateError
             }
 
-    /// Gets candidate attestation state from policy and review checkpoint contexts.
+    /// Reports whether the candidate has a review checkpoint.
     let GetCandidateAttestations: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
@@ -1395,32 +1275,23 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "GetCandidateAttestations"
+                    context.Items["Command"] <- "GetCandidateAttestations"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
-                        let! reviewNotes, checkpoints = getReviewStateForPromotionSet context promotionSet.PromotionSetId
-
-                        let policySnapshotFromNotes =
-                            reviewNotes
-                            |> Option.map (fun notes -> string notes.PolicySnapshotId)
-                            |> Option.filter (fun snapshotId -> not <| String.IsNullOrWhiteSpace snapshotId)
-
-                        let! policySnapshotFromActor = tryGetCurrentPolicySnapshotId context promotionSet.TargetBranchId
-
-                        let policySnapshotId =
-                            policySnapshotFromNotes
-                            |> Option.orElse policySnapshotFromActor
+                    | Ok(identity, promotionSet) ->
+                        let actorProxy = Review.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
+                        let! checkpoints = actorProxy.GetCheckpoints correlationId
 
                         let latestCheckpoint =
                             checkpoints
+                            |> Seq.toList
                             |> List.sortByDescending (fun checkpoint -> checkpoint.Timestamp)
                             |> List.tryHead
 
-                        let attestations, diagnostics, sourceStates = buildCandidateAttestationEntries policySnapshotId latestCheckpoint
+                        let attestations, diagnostics, sourceStates = buildCandidateAttestationEntries latestCheckpoint
 
                         let result = CandidateAttestationsResult()
                         result.Identity <- identity
@@ -1433,15 +1304,12 @@ module Review =
                             |> enrichCandidateReturnValue context parameters
 
                         return! context |> result200Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return!
-                        context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
+                    return! context |> QueryFailure.answer "/review" ex candidateError
             }
 
     /// Gets a unified review report for candidate-first reviewer workflows.
@@ -1456,13 +1324,13 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "GetReviewReport"
+                    context.Items["Command"] <- "GetReviewReport"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
+                    | Ok(identity, promotionSet) ->
                         let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, checkpoints = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let snapshot = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
@@ -1473,15 +1341,12 @@ module Review =
                             |> enrichCandidateReturnValue context parameters
 
                         return! context |> result200Ok returnValue
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return!
-                        context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
+                    return! context |> QueryFailure.answer "/review" ex candidateError
             }
 
     /// Retries a candidate by recomputing the PromotionSet and re-enqueueing queue work.
@@ -1496,13 +1361,13 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "RetryCandidate"
+                    context.Items["Command"] <- "RetryCandidate"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
+                    | Ok(identity, promotionSet) ->
                         match! executeCandidateRetry context identity promotionSet with
                         | Ok actionResult ->
                             let returnValue =
@@ -1510,11 +1375,10 @@ module Review =
                                 |> enrichCandidateReturnValue context parameters
 
                             return! context |> result200Ok returnValue
-                        | Error error ->
+                        | Error(status, error) ->
                             let candidateError = enrichCandidateError context parameters error
-                            return! context |> result400BadRequest candidateError
-                with
-                | ex ->
+                            return! context |> returnResult status candidateError
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
@@ -1536,13 +1400,13 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "CancelCandidate"
+                    context.Items["Command"] <- "CancelCandidate"
 
                     match! resolveCandidateProjectionContext context parameters with
                     | Error error ->
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
-                    | Ok (identity, promotionSet) ->
+                    | Ok(identity, promotionSet) ->
                         match! executeCandidateCancel context identity promotionSet with
                         | Ok actionResult ->
                             let returnValue =
@@ -1553,8 +1417,7 @@ module Review =
                         | Error error ->
                             let candidateError = enrichCandidateError context parameters error
                             return! context |> result400BadRequest candidateError
-                with
-                | ex ->
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
@@ -1576,7 +1439,7 @@ module Review =
                     parameters.OwnerId <- graceIds.OwnerIdString
                     parameters.OrganizationId <- graceIds.OrganizationIdString
                     parameters.RepositoryId <- graceIds.RepositoryIdString
-                    context.Items[ "Command" ] <- "RerunCandidateGate"
+                    context.Items["Command"] <- "RerunCandidateGate"
 
                     if String.IsNullOrWhiteSpace parameters.Gate then
                         let candidateError =
@@ -1589,7 +1452,7 @@ module Review =
                         | Error error ->
                             let candidateError = enrichCandidateError context parameters error
                             return! context |> result400BadRequest candidateError
-                        | Ok (identity, promotionSet) ->
+                        | Ok(identity, promotionSet) ->
                             match! executeCandidateGateRerun context identity promotionSet parameters.Gate with
                             | Ok actionResult ->
                                 let returnValue =
@@ -1597,11 +1460,10 @@ module Review =
                                     |> enrichCandidateReturnValue context parameters
 
                                 return! context |> result200Ok returnValue
-                            | Error error ->
+                            | Error(status, error) ->
                                 let candidateError = enrichCandidateError context parameters error
-                                return! context |> result400BadRequest candidateError
-                with
-                | ex ->
+                                return! context |> returnResult status candidateError
+                with ex ->
                     let candidateError =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateGateRerunParameters())
@@ -1630,7 +1492,7 @@ module Review =
                 parameters.OwnerId <- graceIds.OwnerIdString
                 parameters.OrganizationId <- graceIds.OrganizationIdString
                 parameters.RepositoryId <- graceIds.RepositoryIdString
-                context.Items[ "Command" ] <- "GetNotes"
+                context.Items["Command"] <- "GetNotes"
                 return! processQuery context parameters validations query
             }
 
@@ -1646,7 +1508,6 @@ module Review =
                     [|
                         Guid.isValidAndNotEmptyGuid parameters.PromotionSetId ReviewError.InvalidPromotionSetId
                         Guid.isValidAndNotEmptyGuid parameters.ReviewedUpToReferenceId ReviewError.InvalidReferenceId
-                        String.isNotEmpty parameters.PolicySnapshotId ReviewError.InvalidPolicySnapshotId
                     |]
 
                 /// Credit the mapped Grace user even when the authenticated identity has no display name.
@@ -1662,15 +1523,13 @@ module Review =
                             ReviewCheckpointId = Guid.NewGuid()
                             PromotionSetId = Option.Some promotionSetId
                             ReviewedUpToReferenceId = Guid.Parse(parameters.ReviewedUpToReferenceId)
-                            PolicySnapshotId = PolicySnapshotId parameters.PolicySnapshotId
                             Reviewer = UserId reviewer
                             Timestamp = getCurrentInstant ()
                         }
 
-                    ReviewCommand.AddCheckpoint checkpoint
-                    |> returnValueTask
+                    ReviewCommand.AddCheckpoint checkpoint |> returnValueTask
 
-                context.Items[ "Command" ] <- nameof Checkpoint
+                context.Items["Command"] <- nameof Checkpoint
                 return! processCommand context validations command
             }
 
@@ -1713,15 +1572,6 @@ module Review =
                     ReviewCommand.ResolveFinding(Guid.Parse(parameters.FindingId), resolutionState, UserId principal, note)
                     |> returnValueTask
 
-                context.Items[ "Command" ] <- nameof ResolveFinding
+                context.Items["Command"] <- nameof ResolveFinding
                 return! processCommand context validations command
-            }
-
-    /// Requests deeper analysis (placeholder).
-    let Deepen: HttpHandler =
-        fun (_next: HttpFunc) (context: HttpContext) ->
-            task {
-                let correlationId = getCorrelationId context
-                let graceError = GraceError.Create "Deepen is not implemented yet." correlationId
-                return! context |> result400BadRequest graceError
             }
