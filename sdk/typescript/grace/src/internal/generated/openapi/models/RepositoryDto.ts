@@ -20,13 +20,6 @@ import {
     ObjectStorageProviderToJSON,
     ObjectStorageProviderToJSONTyped,
 } from './ObjectStorageProvider.js';
-import type { RepositoryStatus } from './RepositoryStatus.js';
-import {
-    RepositoryStatusFromJSON,
-    RepositoryStatusFromJSONTyped,
-    RepositoryStatusToJSON,
-    RepositoryStatusToJSONTyped,
-} from './RepositoryStatus.js';
 import type { RepositoryVisibility } from './RepositoryVisibility.js';
 import {
     RepositoryVisibilityFromJSON,
@@ -109,22 +102,10 @@ export interface RepositoryDto {
     RepositoryVisibility?: RepositoryVisibility;
     /**
      *
-     * @type {RepositoryStatus}
-     * @memberof RepositoryDto
-     */
-    RepositoryStatus?: RepositoryStatus;
-    /**
-     *
      * @type {Array<string>}
      * @memberof RepositoryDto
      */
     Branches?: Array<string>;
-    /**
-     *
-     * @type {string}
-     * @memberof RepositoryDto
-     */
-    DefaultServerApiVersion?: string;
     /**
      *
      * @type {string}
@@ -175,9 +156,7 @@ export function RepositoryDtoFromJSONTyped(json: any, ignoreDiscriminator: boole
         'StorageContainerName': json['StorageContainerName'] == null ? undefined : json['StorageContainerName'],
         'RepositoryType': json['RepositoryType'] == null ? undefined : RepositoryVisibilityFromJSON(json['RepositoryType']),
         'RepositoryVisibility': json['RepositoryVisibility'] == null ? undefined : RepositoryVisibilityFromJSON(json['RepositoryVisibility']),
-        'RepositoryStatus': json['RepositoryStatus'] == null ? undefined : RepositoryStatusFromJSON(json['RepositoryStatus']),
         'Branches': json['Branches'] == null ? undefined : json['Branches'],
-        'DefaultServerApiVersion': json['DefaultServerApiVersion'] == null ? undefined : json['DefaultServerApiVersion'],
         'DefaultBranchName': json['DefaultBranchName'] == null ? undefined : json['DefaultBranchName'],
         'SaveDays': json['SaveDays'] == null ? undefined : json['SaveDays'],
         'CheckpointDays': json['CheckpointDays'] == null ? undefined : json['CheckpointDays'],
@@ -206,9 +185,7 @@ export function RepositoryDtoToJSONTyped(value?: RepositoryDto | null, ignoreDis
         'StorageContainerName': value['StorageContainerName'],
         'RepositoryType': RepositoryVisibilityToJSON(value['RepositoryType']),
         'RepositoryVisibility': RepositoryVisibilityToJSON(value['RepositoryVisibility']),
-        'RepositoryStatus': RepositoryStatusToJSON(value['RepositoryStatus']),
         'Branches': value['Branches'],
-        'DefaultServerApiVersion': value['DefaultServerApiVersion'],
         'DefaultBranchName': value['DefaultBranchName'],
         'SaveDays': value['SaveDays'],
         'CheckpointDays': value['CheckpointDays'],

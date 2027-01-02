@@ -23,10 +23,9 @@ class GeneratedEnumDecodeTests(unittest.TestCase):
     """Check the actual model values, including enums nested in other models."""
 
     def test_repository(self):
-        """Check both storage providers, repository status, and the case of the RepositoryType token."""
+        """Check both storage providers and the case of the RepositoryType token."""
         repo = decode(VECTORS["Repository"])
         self.assertEqual(repo.object_storage_provider.value, "azureBlobStorage")
-        self.assertEqual(repo.repository_status.value, "active")
         self.assertEqual(decode(VECTORS["S3Repository"]).object_storage_provider.value, "awsS3")
         self.assertEqual(RepositoryVisibility(VECTORS["Repository"]["RepositoryType"]).value, "private")
         with self.assertRaises(ValueError):
@@ -61,7 +60,6 @@ class GeneratedEnumDecodeTests(unittest.TestCase):
         for name, path, wrong in [
             ("Repository", "ObjectStorageProvider", "AzureBlobStorage"),
             ("S3Repository", "ObjectStorageProvider", "AWSS3"),
-            ("Repository", "RepositoryStatus", "Active"),
             ("ApprovalPolicy", "Status", "Disabled"),
             ("WebhookRule", "Url.Safety", "PublicHttps"),
             ("FileVersion", "ContentReference.ReferenceType", "WholeFileContent"),

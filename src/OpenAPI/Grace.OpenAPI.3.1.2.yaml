@@ -3287,114 +3287,6 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
-  /repository/setStatus:
-    post:
-      tags:
-        - Repositories
-      summary: Set repository status.
-      description: Sets the repository operational status.
-      operationId: SetRepositoryStatus
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SetRepositoryStatusParameters'
-            examples:
-              setRepositoryStatus:
-                summary: Set repository status
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  Status: active
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
-  /repository/setDefaultServerApiVersion:
-    post:
-      tags:
-        - Repositories
-      summary: Set the default server API version.
-      description: Sets the default server API version clients should use for the repository.
-      operationId: SetRepositoryDefaultServerApiVersion
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SetDefaultServerApiVersionParameters'
-            examples:
-              setRepositoryDefaultServerApiVersion:
-                summary: Set default server API version
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  DefaultServerApiVersion: '2026-06-04'
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
-  /repository/setRecordSaves:
-    post:
-      tags:
-        - Repositories
-      summary: Set whether saves are recorded.
-      description: Sets the repository default for whether save references should be kept.
-      operationId: SetRepositoryRecordSaves
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RecordSavesParameters'
-            examples:
-              setRepositoryRecordSaves:
-                summary: Enable save recording
-                value:
-                  CorrelationId: cli-20260604T181500Z-0001
-                  Principal: user:alice
-                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
-                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
-                  RepositoryName: sample-repository
-                  ObjectStorageProvider: azureBlobStorage
-                  RecordSaves: true
-      responses:
-        '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
-        '400':
-          $ref: '#/components/responses/400'
-        '403':
-          $ref: '#/components/responses/403'
-        '404':
-          $ref: '#/components/responses/EntityNotFound'
-        '500':
-          $ref: '#/components/responses/500'
   /repository/setDescription:
     post:
       tags:
@@ -5407,14 +5299,10 @@ components:
           $ref: '#/components/schemas/RepositoryVisibility'
         RepositoryVisibility:
           $ref: '#/components/schemas/RepositoryVisibility'
-        RepositoryStatus:
-          $ref: '#/components/schemas/RepositoryStatus'
         Branches:
           type: array
           items:
             $ref: '#/components/schemas/BranchName'
-        DefaultServerApiVersion:
-          type: string
         DefaultBranchName:
           $ref: '#/components/schemas/BranchName'
         SaveDays:
@@ -5584,23 +5472,6 @@ components:
           properties:
             Visibility:
               $ref: '#/components/schemas/RepositoryVisibility'
-    SetRepositoryStatusParameters:
-      description: Parameters for the /repository/setStatus endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            Status:
-              $ref: '#/components/schemas/RepositoryStatus'
-    RecordSavesParameters:
-      description: Parameters for the /repository/setRecordSaves endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            RecordSaves:
-              type: boolean
-              example: true
     SetSaveDaysParameters:
       description: Parameters for the /repository/setSaveDays endpoint.
       allOf:
@@ -5633,15 +5504,6 @@ components:
               type: string
               maxLength: 2048
               example: Repository for release candidates.
-    SetDefaultServerApiVersionParameters:
-      description: Parameters for the /repository/setDefaultServerApiVersion endpoint.
-      allOf:
-        - $ref: '#/components/schemas/RepositoryParameters'
-        - type: object
-          properties:
-            DefaultServerApiVersion:
-              type: string
-              example: '2026-06-04'
     SetRepositoryNameParameters:
       description: Parameters for the /repository/setName endpoint.
       allOf:
@@ -7178,13 +7040,6 @@ components:
       enum:
         - private
         - public
-    RepositoryStatus:
-      type: string
-      enum:
-        - active
-        - suspended
-        - closed
-        - deleted
     ApprovalScope:
       type: object
       properties:
