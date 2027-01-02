@@ -171,6 +171,7 @@ try {
         if ($secrets.Count -ne $secretNames.Count) { throw "az inherited $($secrets.Count) generated values, not $($secretNames.Count)." }
         # The password reaches az only inside the encoded ACL, so check it in plain form too.
         $acl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($secrets[3]))
+        if (($acl -split '\s+') -notcontains '&grace:live:v1:*') { throw 'The lab Redis user needs the Grace notification channels.' }
         $password = [regex]::Match($acl, ' >(\S+) ').Groups[1].Value
         if ($password.Length -lt 40) { throw 'The generated password was not found in the ACL.' }
         foreach ($secret in $secrets + $password) {

@@ -344,6 +344,10 @@ module Library =
                         context.RequestServices.GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>().Clients
 
                     do! Notification.notifyLibraryCatalogChanged clients ids.RepositoryId result.Outcome
+
+                    if result.Outcome = OutcomeKind.Accepted then
+                        do! Notification.publish context.RequestServices (Notification.LiveNotification.Catalog ids.RepositoryId)
+
                     return! ok context result
                 | Error reason -> return! refusal context reason
             }

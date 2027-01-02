@@ -242,9 +242,10 @@ type RecomputeRepository
     /// Observe actual Reference calls, including a read that would fail before returning a value.
     member val OnReferenceRead: ReferenceId -> unit = ignore with get, set
 
-    /// Observe metadata and Repository reads during report access.
+    /// Observe metadata, Repository and approval policy reads during report access.
     member val OnArtifactRead: ArtifactId -> unit = ignore with get, set
     member val OnRepositoryRead: RepositoryId -> unit = ignore with get, set
+    member val OnPolicyRead: RepositoryId -> unit = ignore with get, set
 
     /// The PromotionSet's saved events.
     member _.PromotionSetDocument = promotionSetDocument
@@ -487,6 +488,14 @@ type RecomputeRepository
             elif kind = typeof<IReminderActor> then
                 ActorTestHarness.dispatchProxy<IReminderActor>(fun _ _ -> box Task.CompletedTask)
                 |> ActorTestHarness.turnGated<IGatedReminderActor> turns grainId
+                |> box
+            elif kind = typeof<IApprovalPoliciesActor> then
+                ActorTestHarness.dispatchProxy<IApprovalPoliciesActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetAll" ->
+                        this.OnPolicyRead key
+                        box (Task.FromResult Array.empty<Grace.Types.Webhooks.ApprovalPolicy>)
+                    | name -> failwith $"Unexpected approval policy call {name}.")
                 |> box
             elif kind = typeof<IArtifactActor> then
                 ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo args ->
@@ -1057,6 +1066,8 @@ type PromotionSetRecomputeTreesTests() =
 
                             let metadata = ResizeArray<Guid>()
                             let repositories = ResizeArray<Guid>()
+                            let policyReads = ResizeArray<Guid>()
+                            repository.OnPolicyRead <- policyReads.Add
                             repository.OnArtifactRead <- metadata.Add
                             repository.OnRepositoryRead <- repositories.Add
                             let before = reads.Count
@@ -1065,6 +1076,7 @@ type PromotionSetRecomputeTreesTests() =
                             let readerId = grant.Principal.PrincipalId
                             let! denied = inspect outsider
                             Assert.That(denied.Status, Is.EqualTo 200)
+                            Assert.That(policyReads, Is.Empty)
                             let concealed = Utilities.deserialize<GraceReturnValue<PromotionSetDto>> denied.Body
                             Assert.That(concealed.ReturnValue.PromotionSetId, Is.EqualTo Guid.Empty)
                             Assert.That(concealed.Properties.ContainsKey "ConflictInspection", Is.False)
@@ -1099,6 +1111,7 @@ type PromotionSetRecomputeTreesTests() =
                             Assert.That(reads.Count, Is.EqualTo(before + 1))
                             let! visible = inspect readerId
                             Assert.That(visible.Status, Is.EqualTo 200)
+                            Assert.That(policyReads.ToArray(), Is.EqualTo [| dto.RepositoryId |])
                             use json = Text.Json.JsonDocument.Parse visible.Body
                             let inspection = json.RootElement.GetProperty("Properties").GetProperty("ConflictInspection")
                             let page = Text.Json.JsonSerializer.Deserialize<ConflictInspection>(inspection.GetRawText(), Constants.JsonSerializerOptions)

@@ -68,17 +68,18 @@ module RepositoryCounterRecentResult =
         configuration.Password <- password
 
         configuration.add_CertificateValidation (
-            RemoteCertificateValidationCallback (fun _ certificate _ policyErrors ->
-                if isNull certificate
-                   || policyErrors.HasFlag SslPolicyErrors.RemoteCertificateNameMismatch then
+            RemoteCertificateValidationCallback(fun _ certificate _ policyErrors ->
+                if
+                    isNull certificate
+                    || policyErrors.HasFlag SslPolicyErrors.RemoteCertificateNameMismatch
+                then
                     false
                 else
                     use serverCertificate = new X509Certificate2(certificate)
                     use chain = new X509Chain()
                     chain.ChainPolicy.TrustMode <- X509ChainTrustMode.CustomRootTrust
 
-                    chain.ChainPolicy.CustomTrustStore.Add trustedRoot
-                    |> ignore
+                    chain.ChainPolicy.CustomTrustStore.Add trustedRoot |> ignore
 
                     chain.ChainPolicy.RevocationMode <- X509RevocationMode.NoCheck
                     chain.Build serverCertificate)
@@ -133,15 +134,14 @@ module RepositoryCounterRecentResult =
                         | "remove" -> Some RepositoryContentCounterChangeOperation.Removed
                         | _ -> None
 
-                    match operation,
-                          Int64.TryParse(previousCount, NumberStyles.None, CultureInfo.InvariantCulture),
-                          Int64.TryParse(currentCount, NumberStyles.None, CultureInfo.InvariantCulture),
-                          Int64.TryParse(revision, NumberStyles.None, CultureInfo.InvariantCulture)
-                        with
+                    match
+                        operation,
+                        Int64.TryParse(previousCount, NumberStyles.None, CultureInfo.InvariantCulture),
+                        Int64.TryParse(currentCount, NumberStyles.None, CultureInfo.InvariantCulture),
+                        Int64.TryParse(revision, NumberStyles.None, CultureInfo.InvariantCulture)
+                    with
                     | Some operation, (true, previousCount), (true, currentCount), (true, revision) when
-                        previousCount >= 0L
-                        && currentCount >= 0L
-                        && revision > 0L
+                        previousCount >= 0L && currentCount >= 0L && revision > 0L
                         ->
                         Some
                             {
@@ -189,10 +189,7 @@ module RepositoryCounterRecentResult =
                 let database = multiplexer.GetDatabase()
 
                 if requiresReadinessProbe multiplexer.IsConnected then
-                    let! _ =
-                        database
-                            .PingAsync()
-                            .WaitAsync(connectionTimeout, cancellationToken)
+                    let! _ = database.PingAsync().WaitAsync(connectionTimeout, cancellationToken)
 
                     ()
 
@@ -213,15 +210,19 @@ module RepositoryCounterRecentResult =
         new(host: string, port: int, credential: TokenCredential, loggerFactory: ILoggerFactory, log: ILogger) =
             new RedisRepositoryCounterRecentResult(configurationForAzureManagedRedis host port loggerFactory, Some credential, log)
 
+        /// Reuse the authenticated multiplexer for live notifications.
+        member internal _.Subscriber() =
+            task {
+                let! redis = connection.Value
+                return redis.GetSubscriber()
+            }
+
         /// Completes an explicit authenticated PING before Grace reports the configured Redis integration ready.
         member _.PingAsync(cancellationToken: CancellationToken) =
             task {
                 let! redisDatabase = database cancellationToken
 
-                let! _ =
-                    redisDatabase
-                        .PingAsync()
-                        .WaitAsync(connectionTimeout, cancellationToken)
+                let! _ = redisDatabase.PingAsync().WaitAsync(connectionTimeout, cancellationToken)
 
                 return ()
             }
@@ -234,10 +235,7 @@ module RepositoryCounterRecentResult =
                     try
                         let! database = database cancellationToken
 
-                        let! value =
-                            database
-                                .StringGetAsync(cacheKey)
-                                .WaitAsync(commandTimeout, cancellationToken)
+                        let! value = database.StringGetAsync(cacheKey).WaitAsync(commandTimeout, cancellationToken)
 
                         let result = if value.IsNullOrEmpty then None else tryDeserialize (string value)
                         ManifestContributionTelemetry.recordRedisOperation ManifestContributionRedisOperation.Get (if result.IsSome then "hit" else "miss")
@@ -260,10 +258,7 @@ module RepositoryCounterRecentResult =
                     try
                         let! database = database cancellationToken
 
-                        let! confirmed =
-                            database
-                                .StringSetAsync(cacheKey, serialize change, expiry)
-                                .WaitAsync(commandTimeout, cancellationToken)
+                        let! confirmed = database.StringSetAsync(cacheKey, serialize change, expiry).WaitAsync(commandTimeout, cancellationToken)
 
                         ManifestContributionTelemetry.recordRedisOperation
                             ManifestContributionRedisOperation.Set
@@ -284,8 +279,7 @@ module RepositoryCounterRecentResult =
         interface IDisposable with
             /// Releases the singleton multiplexer when application shutdown follows a completed connection attempt.
             member _.Dispose() =
-                if connection.IsValueCreated
-                   && connection.Value.IsCompletedSuccessfully then
+                if connection.IsValueCreated && connection.Value.IsCompletedSuccessfully then
                     connection.Value.Result.Dispose()
 
     /// Requires the configured Redis endpoint to complete PING during Grace host startup.

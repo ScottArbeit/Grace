@@ -93,8 +93,8 @@ module private AgentSessionTestHelpers =
                     if not response.IsSuccessStatusCode then
                         let! body = response.Content.ReadAsStringAsync()
                         TestContext.Error.WriteLine($"Agent session cleanup failed: {response.StatusCode}; {body}")
-                with
-                | ex -> TestContext.Error.WriteLine($"Agent session cleanup threw: {ex}")
+                with ex ->
+                    TestContext.Error.WriteLine($"Agent session cleanup threw: {ex}")
         }
 
     /// Defines status behavior for the surrounding tests used by the server integration agent Session scenario.
@@ -109,6 +109,110 @@ module private AgentSessionTestHelpers =
 /// Covers agent session server scenarios.
 [<Parallelizable(ParallelScope.Self)>]
 type AgentSessionServerTests() =
+
+    /// Two agents may reuse a start operation ID. Each CLI sends its own saved session ID on status and stop.
+    [<TestCase(0, "262")>]
+    [<TestCase(0, "263")>]
+    [<TestCase(1, "262")>]
+    member _.SharedOperationIdKeepsAgentSessionsIndependent(secondRepository: int, secondWorkItem: string) =
+        task {
+            let operationId = $"start-{Guid.NewGuid():N}"
+            let first = AgentSessionTestHelpers.startParameters repositoryIds[0] $"agent-{Guid.NewGuid():N}" "262" operationId
+            let second = AgentSessionTestHelpers.startParameters repositoryIds[secondRepository] $"agent-{Guid.NewGuid():N}" secondWorkItem operationId
+
+            /// Check the returned identity as well as lifecycle, even when both agents chose the same WorkItem.
+            let checkSession
+                (request: Parameters.Common.StartAgentSessionParameters)
+                (sessionId: string)
+                (state: AgentSessionLifecycleState)
+                (session: AgentSessionInfo)
+                =
+                Assert.That(session.SessionId, Is.EqualTo(sessionId))
+                Assert.That(session.AgentId, Is.EqualTo(request.AgentId))
+                Assert.That(session.WorkItemIdOrNumber, Is.EqualTo(request.WorkItemIdOrNumber))
+                Assert.That(session.LifecycleState, Is.EqualTo(state))
+
+            /// Resolve status by the saved ID, just as the CLI does.
+            let status (request: Parameters.Common.StartAgentSessionParameters) sessionId state =
+                task {
+                    let! result =
+                        AgentSessionTestHelpers.statusAsync (
+                            AgentSessionTestHelpers.statusParameters request.RepositoryId request.AgentId sessionId request.WorkItemIdOrNumber
+                        )
+
+                    checkSession request sessionId state result.ReturnValue.Session
+                }
+
+            /// Stop one session and confirm the server removed its active lookup.
+            let stop (request: Parameters.Common.StartAgentSessionParameters) sessionId =
+                task {
+                    let! result =
+                        AgentSessionTestHelpers.stopAsync (
+                            AgentSessionTestHelpers.stopParameters
+                                request.RepositoryId
+                                request.AgentId
+                                sessionId
+                                request.WorkItemIdOrNumber
+                                $"stop-{Guid.NewGuid():N}"
+                        )
+
+                    checkSession request sessionId AgentSessionLifecycleState.Stopped result.ReturnValue.Session
+                    do! status request sessionId AgentSessionLifecycleState.Inactive
+                }
+
+            try
+                let retry = AgentSessionTestHelpers.startParameters first.RepositoryId first.AgentId first.WorkItemIdOrNumber operationId
+                retry.PromotionSetId <- first.PromotionSetId
+
+                let! starts =
+                    Task.WhenAll
+                        [|
+                            AgentSessionTestHelpers.startAsync first
+                            AgentSessionTestHelpers.startAsync retry
+                        |]
+
+                let a = starts[0]
+                Assert.That(starts[1].ReturnValue.Session.SessionId, Is.EqualTo(a.ReturnValue.Session.SessionId))
+                Assert.That(starts[1].ReturnValue.WasIdempotentReplay, Is.Not.EqualTo(a.ReturnValue.WasIdempotentReplay))
+                let! b = AgentSessionTestHelpers.startAsync second
+                Assert.That(b.ReturnValue.WasIdempotentReplay, Is.False)
+                let firstId = a.ReturnValue.Session.SessionId
+                let secondId = b.ReturnValue.Session.SessionId
+                Assert.That(firstId, Is.Not.Empty)
+                Assert.That(secondId, Is.Not.Empty)
+                Assert.That(secondId, Is.Not.EqualTo(firstId))
+
+                for request, id in [ first, firstId; second, secondId ] do
+                    let! replay = AgentSessionTestHelpers.startAsync request
+                    Assert.That(replay.ReturnValue.WasIdempotentReplay, Is.True)
+                    Assert.That(replay.ReturnValue.OperationId, Is.EqualTo(operationId))
+                    checkSession request id AgentSessionLifecycleState.Active replay.ReturnValue.Session
+                    do! status request id AgentSessionLifecycleState.Active
+
+                do! stop first firstId
+                do! status second secondId AgentSessionLifecycleState.Active
+                do! stop second secondId
+            with ex ->
+                // Clean up by the test's own agent keys even if the returned IDs were not distinct.
+                for request in [ first; second ] do
+                    try
+                        let! _ =
+                            AgentSessionTestHelpers.stopAsync (
+                                AgentSessionTestHelpers.stopParameters
+                                    request.RepositoryId
+                                    request.AgentId
+                                    String.Empty
+                                    request.WorkItemIdOrNumber
+                                    $"cleanup-{Guid.NewGuid():N}"
+                            )
+
+                        ()
+                    with _ ->
+                        ()
+
+                return raise ex
+        }
+
 
     /// Verifies the agent session lifecycle preserves replay conflict wrong repository and stop idempotency scenario.
     [<Test>]
@@ -131,7 +235,7 @@ type AgentSessionServerTests() =
 
                 Assert.That(started.ReturnValue.WasIdempotentReplay, Is.False)
                 Assert.That(started.ReturnValue.OperationId, Is.EqualTo(firstStartOperationId))
-                Assert.That(started.ReturnValue.Session.SessionId, Is.EqualTo(firstStartOperationId))
+                Assert.That(firstSessionId, Is.Not.Empty)
                 Assert.That(started.ReturnValue.Session.AgentId, Is.EqualTo(agentId))
                 Assert.That(started.ReturnValue.Session.WorkItemIdOrNumber, Is.EqualTo(firstWorkItem))
                 Assert.That(started.ReturnValue.Session.Source, Is.EqualTo("server-tests"))
@@ -225,7 +329,8 @@ type AgentSessionServerTests() =
                 replacementSessionId <- replacementStart.ReturnValue.Session.SessionId
 
                 Assert.That(replacementStart.ReturnValue.WasIdempotentReplay, Is.False)
-                Assert.That(replacementStart.ReturnValue.Session.SessionId, Is.EqualTo(secondStartOperationId))
+                Assert.That(replacementStart.ReturnValue.OperationId, Is.EqualTo(secondStartOperationId))
+                Assert.That(replacementSessionId, Is.Not.EqualTo(firstSessionId))
                 Assert.That(replacementStart.ReturnValue.Session.WorkItemIdOrNumber, Is.EqualTo(secondWorkItem))
                 Assert.That(replacementStart.ReturnValue.Session.LifecycleState, Is.EqualTo(AgentSessionLifecycleState.Active))
 
@@ -240,8 +345,7 @@ type AgentSessionServerTests() =
                     )
 
                 Assert.That(replacementStopped.ReturnValue.Session.LifecycleState, Is.EqualTo(AgentSessionLifecycleState.Stopped))
-            with
-            | ex ->
+            with ex ->
                 do! AgentSessionTestHelpers.tryStopAsync repositoryId agentId replacementSessionId secondWorkItem
                 do! AgentSessionTestHelpers.tryStopAsync repositoryId agentId firstSessionId firstWorkItem
                 return raise ex
@@ -264,17 +368,18 @@ module internal AgentSessionRestartScenario =
 
                 let! started = AgentSessionTestHelpers.startAsync (AgentSessionTestHelpers.startParameters repositoryId agentId workItemId startOperationId)
 
-                Assert.That(started.ReturnValue.Session.SessionId, Is.EqualTo(startOperationId))
+                Assert.That(started.ReturnValue.OperationId, Is.EqualTo(startOperationId))
+                Assert.That(started.ReturnValue.Session.SessionId, Is.Not.Empty)
                 Assert.That(started.ReturnValue.Session.LifecycleState, Is.EqualTo(AgentSessionLifecycleState.Active))
 
                 let! activeBeforeRestart = AgentSessionTestHelpers.activeAsync (AgentSessionTestHelpers.activeParameters repositoryId agentId workItemId)
 
-                Assert.That(activeBeforeRestart.ReturnValue.Session.SessionId, Is.EqualTo(startOperationId))
+                Assert.That(activeBeforeRestart.ReturnValue.Session.SessionId, Is.EqualTo(started.ReturnValue.Session.SessionId))
                 Assert.That(activeBeforeRestart.ReturnValue.Session.LifecycleState, Is.EqualTo(AgentSessionLifecycleState.Active))
 
-                return { RepositoryId = repositoryId; AgentId = agentId; WorkItemId = workItemId; SessionId = startOperationId }
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart Agent Session preparation failed.", ex))
+                return { RepositoryId = repositoryId; AgentId = agentId; WorkItemId = workItemId; SessionId = started.ReturnValue.Session.SessionId }
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart Agent Session preparation failed.", ex))
         }
 
     /// Confirms the prepared Agent Session is absent after the shared Grace.Server restart.
