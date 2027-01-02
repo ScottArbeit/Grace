@@ -326,6 +326,131 @@ module AuthTests =
                             "/authenticate/token/revoke"
                         |])))
 
+    /// Runs real CLI processes against a stand-in server, in the current directory. Each answer is an HTTP status and a JSON body.
+    /// The server records each request as its method, path and body.
+    let private withCliProcesses (answer: string -> string -> int * string) action =
+        let requests = Collections.Concurrent.ConcurrentQueue<string * string>()
+        let listener, uri = ServerSelection.startListener ()
+
+        let server =
+            task {
+                try
+                    while listener.IsListening do
+                        let! context = listener.GetContextAsync()
+                        use reader = new StreamReader(context.Request.InputStream)
+                        let! body = reader.ReadToEndAsync()
+                        let route = context.Request.Url.AbsolutePath
+                        requests.Enqueue($"{context.Request.HttpMethod} {route}", body)
+                        let status, json = answer uri route
+                        context.Response.StatusCode <- status
+                        context.Response.ContentType <- "application/json"
+                        context.Response.Close(Encoding.UTF8.GetBytes json, true)
+                with
+                // Stopping the listener ends the server.
+                | :? HttpListenerException
+                | :? ObjectDisposedException -> ()
+            }
+
+        /// Runs one command and returns its exit code and everything it printed. None leaves GRACE_SERVER_URI unset.
+        let run (environmentUri: string option) arguments =
+            let startInfo = ServerSelection.startInfo Environment.CurrentDirectory String.Empty arguments
+
+            match environmentUri with
+            | Some value -> startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- value
+            | None ->
+                startInfo.Environment.Remove Constants.EnvironmentVariables.GraceServerUri
+                |> ignore
+
+            // The sign-in settings must come from the server, not from the developer's environment.
+            for name in
+                [
+                    Constants.EnvironmentVariables.GraceAuthOidcAuthority
+                    Constants.EnvironmentVariables.GraceAuthOidcAudience
+                    Constants.EnvironmentVariables.GraceAuthOidcCliClientId
+                ] do
+                startInfo.Environment.Remove name |> ignore
+
+            use cli = Diagnostics.Process.Start startInfo
+            let output = cli.StandardOutput.ReadToEndAsync()
+            let error = cli.StandardError.ReadToEndAsync()
+
+            if not (cli.WaitForExit(TimeSpan.FromSeconds 60.0)) then
+                cli.Kill true
+                cli.WaitForExit()
+                Assert.Fail $"The command didn't exit: {output.Result}{error.Result}"
+
+            cli.ExitCode, output.Result + error.Result
+
+        try
+            action uri run requests
+        finally
+            listener.Close()
+            server.GetAwaiter().GetResult()
+
+    /// Login asks the selected server for its sign-in settings and starts device sign-in with them. The stand-in identity provider
+    /// refuses, so nobody signs in and no token is issued. Login opens secure storage first, which is a file in the throwaway
+    /// profile on Windows but the developer's own keychain or keyring elsewhere.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    [<Platform("Win")>]
+    let ``authenticate login starts sign-in through the configured server or the environment server outside a Repository`` (configured: bool) =
+        let answer uri route =
+            match route with
+            | "/authenticate/oidc/config" ->
+                let config: Grace.Types.Auth.OidcClientConfig = { Authority = $"{uri}/identity"; Audience = "stand-in-api"; CliClientId = "stand-in-cli" }
+                200, Utilities.serialize (GraceReturnValue.Create config "login")
+            | _ -> 403, """{"error":"access_denied","error_description":"The stand-in refuses every sign-in."}"""
+
+        withServerSelection (fun () ->
+            withCliProcesses answer (fun uri run requests ->
+                if configured then
+                    configureServer uri
+
+                let exitCode, output = run (if configured then None else Some uri) [ "authenticate"; "login"; "--auth"; "device" ]
+
+                Assert.That(requests |> Seq.map fst, Is.EqualTo [ "GET /authenticate/oidc/config"; "POST /identity/oauth/device/code" ], output)
+
+                Assert.That(requests |> Seq.last |> snd, Does.StartWith "client_id=stand-in-cli&audience=stand-in-api&")
+                Assert.That(exitCode, Is.Not.Zero, output)
+                Assert.That(output, Does.Contain "access_denied")))
+
+    /// The stand-in answers with made-up token records, so this shows where the commands go, not that Grace Server accepts them.
+    [<Test>]
+    let ``authenticate token create, list and revoke use the configured server`` () =
+        let tokenId = Guid.NewGuid()
+
+        let summary: PersonalAccessToken.PersonalAccessTokenSummary =
+            { TokenId = tokenId; Name = "stand-in"; CreatedAt = Instant.FromUtc(2027, 1, 1, 0, 0); ExpiresAt = None; LastUsedAt = None; RevokedAt = None }
+
+        let answer _ route =
+            match route with
+            | "/authenticate/token/create" ->
+                let created: PersonalAccessToken.PersonalAccessTokenCreated = { Token = "made-up"; Summary = summary }
+                200, Utilities.serialize (GraceReturnValue.Create created "token")
+            | "/authenticate/token/list" -> 200, Utilities.serialize (GraceReturnValue.Create [ summary ] "token")
+            | "/authenticate/token/revoke" -> 200, Utilities.serialize (GraceReturnValue.Create summary "token")
+            | _ -> 404, "{}"
+
+        withServerSelection (fun () ->
+            withCliProcesses answer (fun uri run requests ->
+                configureServer uri
+
+                for arguments in [ [ "create"; "--name"; "stand-in" ]; [ "list" ]; [ "revoke"; string tokenId ] ] do
+                    let exitCode, output = run None ("authenticate" :: "token" :: arguments)
+                    Assert.That(exitCode, Is.Zero, output)
+
+                Assert.That(
+                    requests |> Seq.map fst,
+                    Is.EqualTo
+                        [
+                            "POST /authenticate/token/create"
+                            "POST /authenticate/token/list"
+                            "POST /authenticate/token/revoke"
+                        ]
+                )
+
+                Assert.That(requests |> Seq.last |> snd, Does.Contain(string tokenId))))
+
     /// Checks the serialized result after the environment changes during Watch.
     [<TestCase(" https://override.example.test/grace ", "https://override.example.test/grace")>]
     [<TestCase(" ", "https://configured.example.test")>]

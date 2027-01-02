@@ -104,7 +104,6 @@ module PromotionSetOutputTests =
                 ]
 
             let info = ServerSelection.startInfo root.FullName uri args
-            info.Environment["NO_PROXY"] <- "127.0.0.1"
             use child = Diagnostics.Process.Start info
             let output = child.StandardOutput.ReadToEndAsync()
             let errors = child.StandardError.ReadToEndAsync()
