@@ -6,6 +6,7 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.DirectoryVersion
+open Grace.Types.PromotionSet
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -19,7 +20,7 @@ open System.Threading.Tasks
 /// tree or a smaller size. This uses the real routes, Orleans, and the Cosmos DB and Azure Blob Storage emulators.
 ///
 /// The record is damaged so that Orleans can't load it. That fails the grain's activation, as a failed Cosmos DB read does,
-/// but Cosmos DB itself answers normally. Applying a PromotionSet isn't covered.
+/// but Cosmos DB itself answers normally.
 type UnreadableDirectoryVersionServerTests() =
 
     /// Reads or replaces the stored state of one DirectoryVersion in this test's own Repository.
@@ -83,6 +84,28 @@ type UnreadableDirectoryVersionServerTests() =
                     | DirectoryVersionEventType.RecursiveSizeSet size -> Some size
                     | _ -> Option.None)
                 |> Seq.toList
+        }
+
+    /// The ids of every DirectoryVersion record stored in this test's own Repository.
+    let storedDirectoryVersionIdsAsync (repositoryId: RepositoryId) =
+        task {
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+
+            let query =
+                Microsoft.Azure.Cosmos
+                    .QueryDefinition("SELECT VALUE c.id FROM c WHERE c.PartitionKey = @repositoryId AND c.PartitionKey2 = @grainType")
+                    .WithParameter("@repositoryId", string repositoryId)
+                    .WithParameter("@grainType", StateName.DirectoryVersion)
+
+            use iterator = container.GetItemQueryIterator<string>(query)
+            let ids = ResizeArray<string>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                ids.AddRange page
+
+            return ids.ToArray()
         }
 
     /// Requires an answer's status and returns its body.
@@ -225,4 +248,224 @@ type UnreadableDirectoryVersionServerTests() =
                 let exitCode, output = listThroughCli ()
                 Assert.That(exitCode, Is.Zero, output)
                 Assert.That(output, Does.Contain "grand.txt")
+            })
+
+    /// Applying a PromotionSet through the real route while a directory of the submitted tree can't be read. The set is
+    /// never queued, so only this test's two Apply requests can apply it. The first must be refused before it starts to
+    /// apply, and must leave the receiving Branch alone and store no merged DirectoryVersion. The second, once the record
+    /// is readable, must publish every file, without the one the submitter really deleted.
+    [<Test; NonParallelizable>]
+    member _.ApplyPublishesNothingUntilEveryStoredDirectoryCanBeRead() =
+        MissingDirectoryVersionRecoveryHelpers.withFirstSaveAsync (fun saved ->
+            task {
+                let repositoryId = saved.RepositoryId
+                let repository = string repositoryId
+                let! status, tree = MissingDirectoryVersionRecoveryHelpers.assertLatestSaveTreeIsCompleteAsync saved
+                let parent = MissingDirectoryVersionRecoveryHelpers.idInStatus status "a"
+                let unreadable = MissingDirectoryVersionRecoveryHelpers.idInStatus status "a/b"
+
+                let submittedRoot =
+                    tree
+                    |> Array.find (fun directoryVersion -> directoryVersion.DirectoryVersionId = status.RootDirectoryId)
+
+                let! main = BranchServerTestHelpers.getBranchAsync repository (string saved.BranchId)
+
+                /// Creates a Branch whose Promotion holds `files`.
+                let branchWithPromotionAsync label files =
+                    task {
+                        let! branch = BranchServerTestHelpers.createBranchAsync repository main $"{label}{Guid.NewGuid():N}"
+                        do! BranchServerTestHelpers.enablePromotionAsync repository branch
+                        do! BranchServerTestHelpers.enableAssignAsync repository branch
+                        let! root = BranchServerTestHelpers.saveRootWithFilesAsync repository files
+                        let! _ = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/assign" branch root
+                        return! BranchServerTestHelpers.getBranchAsync repository (string branch.BranchId)
+                    }
+
+                // The submitter started from deleted.txt and promoted the saved tree, which doesn't have it. The receiving
+                // Branch has since added receiving.txt.
+                let! deletedFile = BranchServerTestHelpers.uploadTextFileAsync repository "deleted.txt" "the submitter deletes this"
+                let! receivingFile = BranchServerTestHelpers.uploadTextFileAsync repository "receiving.txt" "only on the receiving Branch"
+                let! submitted = branchWithPromotionAsync "Submitted" [ deletedFile ]
+                let! receiving = branchWithPromotionAsync "Receiving" [ deletedFile; receivingFile ]
+                let! source = BranchServerTestHelpers.createBranchAsync repository submitted $"Source{Guid.NewGuid():N}"
+                let! _ = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/commit" source submittedRoot
+                let promotionId = Guid.NewGuid()
+
+                let! promoteStatus, promoteBody =
+                    BranchServerTestHelpers.promoteAsync (
+                        BranchServerTestHelpers.promoteParameters repository submitted source submitted.LatestPromotion.ReferenceId promotionId submittedRoot
+                    )
+
+                Assert.That(promoteStatus, Is.EqualTo HttpStatusCode.OK, promoteBody)
+
+                // New ids have no saved listing and no activation that already read the record.
+                let copies =
+                    [ status.RootDirectoryId; parent; unreadable; promotionId ]
+                    |> List.map (fun id -> id, Guid.NewGuid())
+                    |> dict
+
+                for source, children in [ status.RootDirectoryId, [ parent ]; parent, [ unreadable ]; unreadable, [] ] do
+                    do!
+                        MissingDirectoryVersionRecoveryHelpers.copyGrainDocumentAsync
+                            repositoryId
+                            StateName.DirectoryVersion
+                            source
+                            (source :: children |> List.map (fun id -> id, copies[id]))
+                            ignore
+
+                do!
+                    MissingDirectoryVersionRecoveryHelpers.copyGrainDocumentAsync
+                        repositoryId
+                        StateName.Reference
+                        promotionId
+                        [
+                            promotionId, copies[promotionId]
+                            status.RootDirectoryId, copies[status.RootDirectoryId]
+                        ]
+                        ignore
+
+                let! readable = withStateAsync repositoryId copies[unreadable] (Some(JsonValue.Create "This state can't be read."))
+                let promotionSetId = Guid.NewGuid()
+
+                /// Names this test's PromotionSet in one request.
+                let scope (parameters: #Parameters.PromotionSet.PromotionSetParameters) =
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repository
+                    parameters.PromotionSetId <- string promotionSetId
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    parameters
+
+                /// Sends one request and never repeats it.
+                let post name (route: string) parameters expected =
+                    requireStatusAsync expected name (Client.PostAsync(route, createJsonContent (scope parameters)))
+
+                let apply name expected = post name "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) expected
+
+                let getSetAsync () =
+                    task {
+                        let! body = post "get" "/promotion-set/get" (Parameters.PromotionSet.GetPromotionSetParameters()) HttpStatusCode.OK
+                        return (deserialize<GraceReturnValue<PromotionSetDto>> body).ReturnValue
+                    }
+
+                let getEventsAsync () =
+                    task {
+                        let! body = post "get-events" "/promotion-set/get-events" (Parameters.PromotionSet.GetPromotionSetEventsParameters()) HttpStatusCode.OK
+
+                        return
+                            (deserialize<GraceReturnValue<PromotionSetEvent array>> body).ReturnValue
+                            |> Array.map (fun stored -> stored.Event)
+                    }
+
+                let! directoriesBefore = storedDirectoryVersionIdsAsync repositoryId
+
+                let! _ =
+                    post
+                        "create"
+                        "/promotion-set/create"
+                        (Parameters.PromotionSet.CreatePromotionSetParameters(TargetBranchId = string receiving.BranchId))
+                        HttpStatusCode.OK
+
+                let pointer = { BranchId = submitted.BranchId; ReferenceId = copies[promotionId]; DirectoryVersionId = copies[status.RootDirectoryId] }
+
+                let! submitBody =
+                    post
+                        "update-input-promotions"
+                        "/promotion-set/update-input-promotions"
+                        (Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(PromotionPointers = [ pointer ]))
+                        HttpStatusCode.BadRequest
+
+                let refusal = $"DirectoryVersion {copies[status.RootDirectoryId]} could not be read completely. Try again."
+                Assert.That((deserialize<GraceError> submitBody).Error, Is.EqualTo refusal)
+
+                let! refusedBody = apply "Apply while a directory can't be read" HttpStatusCode.BadRequest
+                Assert.That((deserialize<GraceError> refusedBody).Error, Is.EqualTo refusal)
+
+                let! refused = getSetAsync ()
+                Assert.That(refused.Status, Is.EqualTo PromotionSetStatus.Failed)
+                Assert.That(refused.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                let! refusedEvents = getEventsAsync ()
+
+                Assert.That(
+                    refusedEvents
+                    |> Array.exists (function
+                        | PromotionSetEventType.StepsUpdated _
+                        | PromotionSetEventType.ApplyStarted
+                        | PromotionSetEventType.Applied _ -> true
+                        | _ -> false),
+                    Is.False,
+                    "Nothing was computed or applied."
+                )
+
+                let! directoriesAfter = storedDirectoryVersionIdsAsync repositoryId
+                Assert.That(directoriesAfter, Is.EquivalentTo directoriesBefore, "No merged DirectoryVersion is stored.")
+
+                /// The receiving Branch's Promotions, as its References route lists them.
+                let promotionsAsync () =
+                    task {
+                        let! references = BranchServerTestHelpers.getBranchReferencesAsync repository (string receiving.BranchId)
+
+                        return
+                            references
+                            |> Seq.filter (fun reference -> reference.ReferenceType = ReferenceType.Promotion)
+                            |> Seq.map (fun reference -> reference.ReferenceId)
+                            |> Seq.toList
+                    }
+
+                let! promotionsAfterRefusal = promotionsAsync ()
+                Assert.That(promotionsAfterRefusal, Is.EqualTo [ receiving.LatestPromotion.ReferenceId ], "No Promotion is created.")
+
+                let! _ = withStateAsync repositoryId copies[unreadable] (Some readable)
+                let! _ = apply "Apply once every directory can be read" HttpStatusCode.OK
+
+                let! applied = getSetAsync ()
+                Assert.That(applied.Status, Is.EqualTo PromotionSetStatus.Succeeded)
+                let! appliedEvents = getEventsAsync ()
+
+                let terminalId =
+                    appliedEvents
+                    |> Array.choose (function
+                        | PromotionSetEventType.Applied referenceId -> Some referenceId
+                        | _ -> Option.None)
+                    |> Array.exactlyOne
+
+                let! published = BranchServerTestHelpers.getBranchAsync repository (string receiving.BranchId)
+                Assert.That(published.LatestPromotion.ReferenceId, Is.EqualTo terminalId)
+                let! promotions = promotionsAsync ()
+                Assert.That(promotions, Is.EquivalentTo [ receiving.LatestPromotion.ReferenceId; terminalId ])
+
+                let! body =
+                    requireStatusAsync
+                        HttpStatusCode.OK
+                        "listContents"
+                        (Client.PostAsync(
+                            "/branch/listContents",
+                            createJsonContent (
+                                Parameters.Branch.ListContentsParameters(
+                                    OwnerId = ownerId,
+                                    OrganizationId = organizationId,
+                                    RepositoryId = repository,
+                                    BranchId = string receiving.BranchId,
+                                    ReferenceId = string terminalId,
+                                    CorrelationId = generateCorrelationId ()
+                                )
+                            )
+                        ))
+
+                /// Each file's path and content hash.
+                let contents (files: FileVersion seq) =
+                    files
+                    |> Seq.map (fun file -> string file.RelativePath, string file.Sha256Hash)
+                    |> Seq.toList
+
+                let publishedFiles =
+                    (deserialize<GraceReturnValue<DirectoryVersionDto array>> body).ReturnValue
+                    |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
+
+                let expectedFiles =
+                    tree
+                    |> Seq.collect (fun directoryVersion -> directoryVersion.Files)
+                    |> Seq.append [ receivingFile ]
+
+                Assert.That(contents publishedFiles, Is.EquivalentTo(contents expectedFiles))
             })
