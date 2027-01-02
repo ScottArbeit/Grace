@@ -4513,6 +4513,111 @@ module LibraryLocalStateTests =
             CurrentLibraryCatalog = None
         }
 
+    /// Count rows returned by SQLite, including reads whose results are discarded after validation.
+    [<TestCase(false); TestCase(true)>]
+    let ``submission reads follow capture order and refresh after replacement`` (expireFirst: bool) =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, _ = prepared ()
+            let repo = state.RepositoryId
+            enable db state
+
+            let saves =
+                [|
+                    for i in 1..4 do
+                        let name = $"file{i}.txt"
+                        let item = fileItem (Guid.NewGuid()) name [| 0uy |] "before"
+                        let intent = { SourcePath = $"Library/{name}"; Object = objectReference [| byte i |]; Base = SavedBase.MaterializedItem item }
+                        yield { OperationId = Guid.NewGuid(); CreatedAtTicks = int64 i; Work = OperationWork.SavedFile(intent, SavedFileProgress.Captured) }
+                |]
+
+            for save in Array.rev saves do
+                insertOperation db repo save
+
+            let reads = ResizeArray<Guid array>()
+            let observe (rows: PendingOperation array) = reads.Add(rows |> Array.map _.OperationId)
+            let calls = ResizeArray<Guid>()
+            let replacement = Guid.NewGuid()
+            let ids = saves |> Array.map _.OperationId
+
+            let! submitted =
+                withSubmissionOperationsObserved observe db repo (fun pending validate update ->
+                    let reply (save: PendingOperation) =
+                        task {
+                            let rows = validate save
+                            calls.Add save.OperationId
+
+                            if expireFirst && calls.Count > 1 then
+                                let original = rows |> Array.find (fun row -> row.OperationId = ids[0])
+                                Assert.That(replacementOf original, Is.EqualTo(Some replacement))
+                                Assert.That(rows.Length, Is.EqualTo 5)
+                            else
+                                Assert.That(rows, Is.Empty)
+
+                            let frozen = LibraryOperation.freezeRequest "frozen-request" save
+                            update save frozen
+                            let uploaded = LibraryOperation.uploaded frozen
+                            update frozen uploaded
+
+                            if expireFirst && save.OperationId = ids[0] then
+                                let rejected = LibraryOperation.receive (expiredReceipt uploaded) uploaded
+                                update uploaded rejected
+                                let noop _ _ = ()
+                                return replaceExpiredSaveWith noop noop db repo rejected replacement
+                            else
+                                let i = int save.CreatedAtTicks
+
+                                let item =
+                                    match save.Work with
+                                    | OperationWork.SavedFile({ Base = SavedBase.MaterializedItem item }, _) -> item
+                                    | _ -> failwith "Expected an independent save."
+
+                                let accepted = acceptSave (fileItem item.ItemId $"file{i}.txt" [| byte i |] "after") None save
+                                update uploaded accepted
+                                return accepted
+                        }
+
+                    LibrarySynchronization.submitReady Threading.CancellationToken.None reply pending)
+
+            Assert.That(submitted, Is.True)
+            let expected = if expireFirst then Array.insertAt 1 replacement ids else ids
+            Assert.That(calls.ToArray(), Is.EqualTo expected)
+            Assert.That(reads[0], Is.EqualTo ids)
+
+            if expireFirst then
+                Assert.That(reads |> Seq.map Array.length |> Seq.toArray, Is.EqualTo [| 4; 5; 5; 5; 5 |])
+            else
+                Assert.That(reads |> Seq.skip 1 |> Seq.toArray, Is.EqualTo [| for id in ids[..2] -> [| id |] |])
+
+            let accepted = readOperations db repo |> Array.choose _.Accepted
+            Assert.That(accepted |> Array.map _.OperationId, Is.EqualTo expected[expected.Length - 4 ..])
+        }
+
+    /// A normal transition committed by another connection makes the next validation reload the queue.
+    [<Test>]
+    let ``submission reads include another connection's committed progress`` () =
+        task {
+            let _, db = location ()
+            do! initialize db
+            let state, _ = prepared ()
+            enable db state
+            let capture tick = savedNotes tick [| 1uy |] (SavedBase.MaterializedItem(fileItem (Guid.NewGuid()) "notes.txt" [| 0uy |] "before"))
+            let first, next = capture 1L, capture 2L
+            let repo = state.RepositoryId
+            insertOperation db repo first
+            insertOperation db repo next
+
+            do!
+                withSubmissionOperations db repo (fun pending validate _ ->
+                    task {
+                        Assert.That(validate pending[0], Is.Empty)
+                        let frozen = LibraryOperation.freezeRequest "frozen-request" first
+                        updateOperation db repo first frozen
+                        Assert.That(validate pending[1], Is.EqualTo [| frozen; next |])
+                    })
+        }
+
     /// Prepare committed before its reply was lost. Even a second lost reply must leave the original request replayable.
     [<Test>]
     let ``a lost Prepare before freeze recovers one Save after expiry and a lost receipt`` () =
