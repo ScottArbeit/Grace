@@ -142,8 +142,7 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
 
             let logicalConverged =
                 selectedCounters.Length = assets.Length
-                && selectedCounters
-                   |> Array.forall (fun counter -> counter.Count = 1L)
+                && selectedCounters |> Array.forall (fun counter -> counter.Count = 1L)
 
             let workflowConverged =
                 selectedWorkflows.Length = assets.Length
@@ -163,29 +162,16 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
                        dto.Metadata
                        |> Option.exists (fun value ->
                            value.Ranges.Length > 0
-                           && value.Ranges
-                              |> Array.forall (fun range -> range.ActiveManifestCount = 1)))
+                           && value.Ranges |> Array.forall (fun range -> range.ActiveManifestCount = 1)))
 
             return
                 {
                     ReferenceRoots = referenceRoots.ToArray() |> Array.sort
                     ManifestRelationships = manifestRelationships.ToArray() |> Array.sort
-                    LogicalState =
-                        selectedCounters
-                        |> Array.map serialize
-                        |> Array.sort
-                    WorkflowState =
-                        selectedWorkflows
-                        |> Array.map serialize
-                        |> Array.sort
-                    PhysicalState =
-                        selectedMetadataRecords
-                        |> Array.map serialize
-                        |> Array.sort
-                    IsConverged =
-                        logicalConverged
-                        && workflowConverged
-                        && physicalConverged
+                    LogicalState = selectedCounters |> Array.map serialize |> Array.sort
+                    WorkflowState = selectedWorkflows |> Array.map serialize |> Array.sort
+                    PhysicalState = selectedMetadataRecords |> Array.map serialize |> Array.sort
+                    IsConverged = logicalConverged && workflowConverged && physicalConverged
                 }
         }
 
@@ -204,8 +190,7 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
                     IsConverged = false
                 }
 
-            while not (snapshotComplete assets.Length snapshot)
-                  && DateTime.UtcNow < timeoutAt do
+            while not (snapshotComplete assets.Length snapshot) && DateTime.UtcNow < timeoutAt do
                 let! current = readSnapshotAsync state repositoryId assets
                 snapshot <- current
 
@@ -237,7 +222,7 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
 
                     while propertyIndex < properties.Length do
                         let property = properties[propertyIndex]
-                        message.ApplicationProperties[ property.Key ] <- property.Value
+                        message.ApplicationProperties[property.Key] <- property.Value
                         propertyIndex <- propertyIndex + 1
 
                     do! sender.SendMessageAsync message
@@ -245,7 +230,7 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
 
                 let unrelatedMetadata = EventMetadata.New (generateCorrelationId ()) "MCA-08B-R3"
 
-                let unrelatedEvent = GraceEvent.RepositoryEvent { Event = RepositoryEventType.Initialized; Metadata = unrelatedMetadata }
+                let unrelatedEvent = GraceEvent.RepositoryEvent { Event = RepositoryEventType.AccessStarted; Metadata = unrelatedMetadata }
 
                 let unrelatedMessage = ServiceBusMessage(JsonSerializer.SerializeToUtf8Bytes(unrelatedEvent, Constants.JsonSerializerOptions))
 
@@ -253,14 +238,10 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
                 unrelatedMessage.CorrelationId <- unrelatedMetadata.CorrelationId
                 unrelatedMessage.Subject <- "GraceEvent"
                 unrelatedMessage.ContentType <- "application/json"
-                unrelatedMessage.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName unrelatedEvent
+                unrelatedMessage.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName unrelatedEvent
                 do! sender.SendMessageAsync unrelatedMessage
             finally
-                sender
-                    .DisposeAsync()
-                    .AsTask()
-                    .GetAwaiter()
-                    .GetResult()
+                sender.DisposeAsync().AsTask().GetAwaiter().GetResult()
         }
 
     /// Peeks the server subscription until every selected replay identity has been observed at least once.
@@ -275,14 +256,14 @@ grace_manifest_contribution_processing_duration_milliseconds_count{otel_scope_na
             while not complete && DateTime.UtcNow < timeoutAt do
                 let! messages = receiver.PeekMessagesAsync(50)
 
-                messages
-                |> Seq.iter (fun message -> observed.Add message.MessageId |> ignore)
+                messages |> Seq.iter (fun message -> observed.Add message.MessageId |> ignore)
 
                 complete <-
                     DuplicateBacklog.validateStoppedBacklogVisibility selectedMessageIds (observed |> Seq.toArray)
                     |> Array.isEmpty
 
-                if not complete then do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                if not complete then
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             return observed |> Seq.toArray
         }
@@ -317,27 +298,16 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
         task {
             let runId = Guid.NewGuid().ToString("N")
 
-            let worktree =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE"
-                |> Path.GetFullPath
+            let worktree = BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE" |> Path.GetFullPath
 
             let command = BaselineRuntime.requireEnvironment "GRACE_MCA_HOSTED_COMMAND"
 
-            let evidenceRoot =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT"
-                |> Path.GetFullPath
+            let evidenceRoot = BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT" |> Path.GetFullPath
 
             let evidenceDirectory = Path.Combine(evidenceRoot, runId)
             let! commitSha = BaselineRuntime.runGitAsync worktree [| "rev-parse"; "HEAD" |]
 
-            let! status =
-                BaselineRuntime.runGitAsync
-                    worktree
-                    [|
-                        "status"
-                        "--porcelain=v1"
-                        "--untracked-files=all"
-                    |]
+            let! status = BaselineRuntime.runGitAsync worktree [| "status"; "--porcelain=v1"; "--untracked-files=all" |]
 
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| DuplicateBacklogRuntime.ScenarioId |]
@@ -367,8 +337,7 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
                 let! defaultBranchId, defaultReferenceId = BaselineRuntime.createRepositoryAsync state ownerId organizationId repositoryId
                 let! defaultBranch = BaselineRuntime.getBranchAsync state ownerId organizationId repositoryId defaultBranchId
 
-                if defaultBranch.LatestReference.ReferenceId
-                   <> defaultReferenceId then
+                if defaultBranch.LatestReference.ReferenceId <> defaultReferenceId then
                     invalidOp "The duplicate-backlog repository default Reference did not match its persisted branch."
 
                 let defaultMessageId = $"Reference/{defaultReferenceId}/Created"
@@ -439,15 +408,10 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
 
                 let! saveMessageDelta, saveDurationDelta, _ = BaselineRuntime.waitForCompletedSettlementDeltaAsync state (int64 assets.Count) saveBaseline
 
-                let allSeedExpected =
-                    Array.concat [| [| defaultMessageId |]
-                                    rebaseMessageIds
-                                    saveMessageIds |]
+                let allSeedExpected = Array.concat [| [| defaultMessageId |]; rebaseMessageIds; saveMessageIds |]
 
                 let allSeedObserved =
-                    Array.concat [| defaultObserved
-                                    rebaseObserved
-                                    saveObserved |]
+                    Array.concat [| defaultObserved; rebaseObserved; saveObserved |]
                     |> Array.map (fun envelope -> envelope.MessageId)
 
                 let persistedSeedComplete =
@@ -472,9 +436,7 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
 
                 recordAssertion
                     "duplicate-backlog.seed-deliveries-completed"
-                    (persistedSeedComplete
-                     && seedDeliveryCompleted
-                     && seedInventoryErrors.Length = 0)
+                    (persistedSeedComplete && seedDeliveryCompleted && seedInventoryErrors.Length = 0)
                     $"persisted={persistedSeedComplete}; rebaseMessages={rebaseMessageDelta}; rebaseDurations={rebaseDurationDelta}; saveMessages={saveMessageDelta}; saveDurations={saveDurationDelta}; inventoryErrors={seedInventoryDetail}"
 
                 let barrierErrors = DuplicateBacklog.validatePreStopBarrier allSeedExpected allSeedObserved seedDeliveryCompleted durableConverged
@@ -527,9 +489,7 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
 
                 let! afterSnapshot = DuplicateBacklogRuntime.waitForSnapshotAsync state repositoryId assetArray
 
-                let replayObservedIds =
-                    replayObserved
-                    |> Array.map (fun envelope -> envelope.MessageId)
+                let replayObservedIds = replayObserved |> Array.map (fun envelope -> envelope.MessageId)
 
                 let replayIdentityErrors = ProducerInventory.validate saveMessageIds replayObservedIds
 
@@ -578,8 +538,7 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
 
                 recordAssertion
                     "duplicate-backlog.identity-isolation"
-                    (seedInventoryErrors.Length = 0
-                     && replayIdentityErrors.Length = 0)
+                    (seedInventoryErrors.Length = 0 && replayIdentityErrors.Length = 0)
                     $"seedErrors={seedInventoryDetail}; replayErrors={replayIdentityDetail}"
 
                 DuplicateBacklogRuntime.recordSample writer runId "replay-messages" "grace_manifest_contribution_messages_total.delta" replayMessageDelta
@@ -592,8 +551,8 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
                     replayDurationDelta
 
                 DuplicateBacklogRuntime.recordReplayMetricSnapshots writer runId replayTerminal
-            with
-            | ex -> failures.Add(ex.ToString())
+            with ex ->
+                failures.Add(ex.ToString())
 
             match host with
             | Some state ->
@@ -602,37 +561,30 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
                         let! _ = AspireTestHost.startGraceServerAsync state "duplicate-backlog failed-scenario cleanup"
 
                         serverStopped <- false
-                    with
-                    | ex -> failures.Add($"cleanup-start: {ex}")
+                    with ex ->
+                        failures.Add($"cleanup-start: {ex}")
 
                 try
                     do! ManifestContributionGroupedRuntime.releaseAsync state
-                with
-                | ex -> failures.Add($"cleanup-host: {ex}")
+                with ex ->
+                    failures.Add($"cleanup-host: {ex}")
             | None -> ()
 
             if
-                not
-                    (
-                        assertions
-                        |> Seq.exists (fun assertion -> assertion.AssertionId = "duplicate-backlog.evidence-integrity")
-                    )
+                not (
+                    assertions
+                    |> Seq.exists (fun assertion -> assertion.AssertionId = "duplicate-backlog.evidence-integrity")
+                )
             then
                 try
                     let valid = BaselineRuntime.verifyEvidenceIntegrity writer
                     recordAssertion "duplicate-backlog.evidence-integrity" valid $"path={writer.Path}"
-                with
-                | ex -> recordAssertion "duplicate-backlog.evidence-integrity" false ex.Message
+                with ex ->
+                    recordAssertion "duplicate-backlog.evidence-integrity" false ex.Message
 
             DuplicateBacklog.requiredAssertionIds
             |> Array.iter (fun assertionId ->
-                if
-                    not
-                        (
-                            assertions
-                            |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)
-                        )
-                then
+                if not (assertions |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)) then
                     recordAssertion assertionId false "The runtime failed before this assertion could be evaluated.")
 
             let summary =

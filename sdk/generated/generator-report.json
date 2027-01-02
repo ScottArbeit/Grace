@@ -4,10 +4,10 @@
   "generatorVersion": "0.1.0",
   "generatedClientBoundary": "internal-behind-facades",
   "sourceProjection": "src/OpenAPI/Grace.OpenAPI.3.1.2.yaml",
-  "sourceProjectionSha256": "ffd2924a67fb353651210f2f7c548811479c46716eea64c0b6bdb28eb321fca4",
+  "sourceProjectionSha256": "2b4710e093204242e2882013f43e1bf1c0c6a9ee2f97f3759f5649fd68cf8c45",
   "openApiVersion": "3.1.2",
   "apiContractVersion": "2023-10-01",
-  "pathCount": 134,
+  "pathCount": 131,
   "generatedFiles": [
     {
       "path": "sdk/typescript/grace/src/internal/generated/grace-raw-client-metadata.ts",

@@ -24,13 +24,10 @@ type EventMetadataTypesTests() =
                 Properties = Dictionary<string, string>()
             }
 
-        let roundTrip =
-            metadata
-            |> serialize
-            |> deserialize<EventMetadata>
+        let roundTrip = metadata |> serialize |> deserialize<EventMetadata>
 
         match roundTrip.ClientType with
-        | Some (ClientType.CLI version) -> Assert.That(version, Is.EqualTo("0.1.2.3"))
+        | Some(ClientType.CLI version) -> Assert.That(version, Is.EqualTo("0.1.2.3"))
         | other -> Assert.Fail($"Expected CLI client type, got {other}.")
 
 /// Contains tests covering the deletion and initialization fields that each UpdateDto function sets from an event.
@@ -49,7 +46,7 @@ type EventTimestampUpdateDtoTests() =
     /// Checks that a deleted item shows the deletion event's time and reason.
     let assertDeleted (deletedAt: Instant option) (deleteReason: DeleteReason) =
         Assert.Multiple(
-            System.Action (fun () ->
+            System.Action(fun () ->
                 Assert.That(deletedAt, Is.EqualTo(Some eventTime), "DeletedAt")
                 Assert.That(deleteReason, Is.EqualTo(reason), "DeleteReason"))
         )
@@ -57,7 +54,7 @@ type EventTimestampUpdateDtoTests() =
     /// Checks that an undeleted item shows no deletion time or reason.
     let assertCleared (deletedAt: Instant option) (deleteReason: DeleteReason) =
         Assert.Multiple(
-            System.Action (fun () ->
+            System.Action(fun () ->
                 Assert.That(deletedAt.IsNone, Is.True, "DeletedAt")
                 Assert.That(deleteReason, Is.EqualTo(String.Empty), "DeleteReason"))
         )
@@ -171,6 +168,23 @@ type EventTimestampUpdateDtoTests() =
     /// Verifies that a Repository's InitializedAt is the time of its initialization event.
     [<Test>]
     member _.RepositoryInitializationUsesEventTime() =
-        let event: Repository.RepositoryEvent = { Event = Repository.RepositoryEventType.Initialized; Metadata = metadata }
+        let event: Repository.RepositoryEvent =
+            {
+                Event =
+                    Repository.RepositoryEventType.Initialized("sample", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+                Metadata = metadata
+            }
+
         let updated = Repository.RepositoryDto.UpdateDto event Repository.RepositoryDto.Default
         Assert.That(updated.InitializedAt, Is.EqualTo(Some eventTime))
+        Assert.That(updated.CreatedAt, Is.EqualTo Repository.RepositoryDto.Default.CreatedAt)
+        let apply kind dto = Repository.RepositoryDto.UpdateDto { event with Event = kind } dto
+
+        let completed =
+            updated
+            |> apply (Repository.NameSet "changed")
+            |> apply Repository.AccessStarted
+            |> apply (Repository.Created("sample", updated.RepositoryId, updated.OwnerId, updated.OrganizationId, updated.ObjectStorageProvider))
+
+        Assert.That(completed.RepositoryName, Is.EqualTo "changed")
+        Assert.That(completed.CreatedAt, Is.EqualTo eventTime)

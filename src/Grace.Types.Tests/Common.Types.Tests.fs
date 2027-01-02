@@ -592,7 +592,6 @@ module UnionCaseNamesTests =
             [| typeof<SearchVisibility>; SearchVisibility.Names |]
             [| typeof<ReferenceType>; ReferenceType.Names |]
             [| typeof<RepositoryType>; RepositoryType.Names |]
-            [| typeof<RepositoryStatus>; RepositoryStatus.Names |]
             [| typeof<BranchPromotionMode>; BranchPromotionMode.Names |]
             [| typeof<ConflictResolutionPolicy>; ConflictResolutionPolicy.Names |]
             [| typeof<ReminderTypes>; ReminderTypes.Names |]

@@ -211,7 +211,7 @@ type ReferenceProducerIdentityTests() =
         let repositoryName = RepositoryName "stable-reference-retry"
         let provider = ObjectStorageProvider.AzureBlobStorage
 
-        let created = RepositoryEventType.Created(repositoryName, repositoryId, ownerId, organizationId, provider)
+        let created = RepositoryEventType.Initialized(repositoryName, repositoryId, ownerId, organizationId, provider)
 
         let historyAfterMutation =
             [

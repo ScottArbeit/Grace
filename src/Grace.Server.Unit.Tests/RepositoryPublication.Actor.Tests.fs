@@ -39,14 +39,14 @@ type RepositoryPublicationTests() =
             let branch = silo.GrainFactory.GetGrain<IBranchActor>(id)
             let repositoryId, branchId = repository.GetGrainId(), branch.GetGrainId()
             let creation = metadata "branch"
-            creation.Properties[ "basedOnReferenceDto" ] <- serialize ReferenceDto.Default
+            creation.Properties["basedOnReferenceDto"] <- serialize ReferenceDto.Default
 
             silo.Storage.Seed(
                 repositoryId,
                 List<RepositoryEvent>(
                     [
                         {
-                            Event = RepositoryEventType.Created("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
+                            Event = RepositoryEventType.Initialized("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
                             Metadata = metadata "repository"
                         }
                         { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" }
@@ -75,7 +75,8 @@ type RepositoryPublicationTests() =
                                 )
                             Metadata = creation
                         }
-                    ]: BranchEvent list
+                    ]
+                    : BranchEvent list
                 )
             )
 
@@ -83,7 +84,7 @@ type RepositoryPublicationTests() =
                 ActorTestHarness.grainFactory (fun kind key ->
                     if kind = typeof<IReminderActor> then
                         let reminder =
-                            ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo _ ->
+                            ActorTestHarness.dispatchProxy<IReminderActor>(fun methodInfo _ ->
                                 if methodInfo.Name <> "Create" then
                                     failwith $"Unexpected reminder call {methodInfo.Name}"
 
@@ -107,22 +108,25 @@ type RepositoryPublicationTests() =
                             Assert.That(committed.RepositoryType, Is.EqualTo(RepositoryType.Private))
 
                             InProcessSilo.Outgoing <-
-                                Func<_, _> (fun context ->
-                                    if context.SourceId = Nullable branchId
-                                       && context.TargetId = repositoryId
-                                       && context.MethodName = "Get" then
+                                Func<_, _>(fun context ->
+                                    if
+                                        context.SourceId = Nullable branchId
+                                        && context.TargetId = repositoryId
+                                        && context.MethodName = "Get"
+                                    then
                                         task {
                                             reading.TrySetResult() |> ignore
                                             do! publishing.Task.WaitAsync(limit)
                                             do! context.Invoke()
 
-                                            snapshot.TrySetResult(context.Result :?> RepositoryDto)
-                                            |> ignore
+                                            snapshot.TrySetResult(context.Result :?> RepositoryDto) |> ignore
                                         }
                                         :> Task
-                                    elif context.SourceId = Nullable repositoryId
-                                         && context.TargetId = branchId
-                                         && context.MethodName = "Handle" then
+                                    elif
+                                        context.SourceId = Nullable repositoryId
+                                        && context.TargetId = branchId
+                                        && context.MethodName = "Handle"
+                                    then
                                         match context.Request.GetArgument(0) :?> BranchCommand with
                                         | BranchCommand.PublishDefault _ ->
                                             // Dispatch first so the Repository is waiting on the occupied Branch when Get resumes.
@@ -139,10 +143,7 @@ type RepositoryPublicationTests() =
                             let publish = repository.Handle (RepositoryCommand.SetRepositoryType RepositoryType.Public) (metadata "publish")
                             do! publishing.Task.WaitAsync(limit)
 
-                            do!
-                                Task
-                                    .WhenAll([| delete :> Task; publish :> Task |])
-                                    .WaitAsync(limit)
+                            do! Task.WhenAll([| delete :> Task; publish :> Task |]).WaitAsync(limit)
 
                             let! observed = snapshot.Task.WaitAsync(limit)
                             Assert.That(observed, Is.EqualTo(committed))
@@ -151,13 +152,9 @@ type RepositoryPublicationTests() =
                             let! after = repository.Get "after"
                             Assert.That(after, Is.EqualTo(committed))
 
-                            let events =
-                                silo.Storage.Stored<List<BranchEvent>>(branchId)
-                                |> Option.get
+                            let events = silo.Storage.Stored<List<BranchEvent>>(branchId) |> Option.get
 
-                            let repositoryEvents =
-                                silo.Storage.Stored<List<RepositoryEvent>>(repositoryId)
-                                |> Option.get
+                            let repositoryEvents = silo.Storage.Stored<List<RepositoryEvent>>(repositoryId) |> Option.get
 
                             Assert.That(events.Count, Is.EqualTo(2))
                             Assert.That(events[1].Event, Is.EqualTo(BranchEventType.LogicalDeleted(false, "delete default", false, None)))
@@ -193,17 +190,20 @@ type RepositoryPublicationTests() =
         let metadata key = EventMetadata.New key "admin"
 
         let repository =
-            document [ yield
-                           {
-                               Event = RepositoryEventType.Created("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
-                               Metadata = metadata "repository"
-                           }
-                       yield { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" }
-                       if scenario = "deleted repository" then
-                           yield { Event = RepositoryEventType.LogicalDeleted(false, "deleted"); Metadata = metadata "delete repository" } ]
+            document
+                [
+                    yield
+                        {
+                            Event = RepositoryEventType.Initialized("publication", repo, owner, org, ObjectStorageProvider.AzureBlobStorage)
+                            Metadata = metadata "repository"
+                        }
+                    yield { Event = RepositoryEventType.DefaultBranchNameSet name; Metadata = metadata "default" }
+                    if scenario = "deleted repository" then
+                        yield { Event = RepositoryEventType.LogicalDeleted(false, "deleted"); Metadata = metadata "delete repository" }
+                ]
 
         let creation = metadata "branch"
-        creation.Properties[ "basedOnReferenceDto" ] <- serialize ReferenceDto.Default
+        creation.Properties["basedOnReferenceDto"] <- serialize ReferenceDto.Default
 
         let created =
             BranchEventType.Created(
@@ -224,21 +224,23 @@ type RepositoryPublicationTests() =
             )
 
         let branch: StoredGrainDocument<List<BranchEvent>> =
-            document [ if scenario <> "missing" then
-                           yield { Event = created; Metadata = creation }
-                           // Exercise duplicate correlation checking on retries after the fourth event.
-                           yield { Event = BranchEventType.EnabledCommit true; Metadata = metadata "commit" }
-                           yield { Event = BranchEventType.EnabledSave true; Metadata = metadata "save" }
+            document
+                [
+                    if scenario <> "missing" then
+                        yield { Event = created; Metadata = creation }
+                        // Exercise duplicate correlation checking on retries after the fourth event.
+                        yield { Event = BranchEventType.EnabledCommit true; Metadata = metadata "commit" }
+                        yield { Event = BranchEventType.EnabledSave true; Metadata = metadata "save" }
 
-                           if scenario = "deleted" then
-                               yield { Event = BranchEventType.LogicalDeleted(false, "deleted", false, None); Metadata = metadata "delete" } ]
+                        if scenario = "deleted" then
+                            yield { Event = BranchEventType.LogicalDeleted(false, "deleted", false, None); Metadata = metadata "delete" }
+                ]
 
         let mutable active = Unchecked.defaultof<IBranchActor>
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
-                if kind = typeof<IBranchActor>
-                   && unbox<Guid> key = id then
+                if kind = typeof<IBranchActor> && unbox<Guid> key = id then
                     box active
                 else
                     failwith $"Unexpected grain {kind.Name} {key}")
@@ -264,7 +266,7 @@ type RepositoryPublicationTests() =
                 active <-
                     if scenario = "deleted after write" then
                         // A separate turn deletes the Branch before the Repository receives the successful reply.
-                        ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo arguments ->
+                        ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo arguments ->
                             if methodInfo.Name = "Handle" then
                                 box (
                                     task {

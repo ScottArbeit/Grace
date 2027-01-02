@@ -259,12 +259,8 @@ module MemoryCache =
         : (OwnerId * OrganizationName) list
         =
         match eventType with
-        | Grace.Types.Organization.OrganizationEventType.Created (_, organizationName, createdOwnerId) -> [ createdOwnerId, organizationName ]
-        | Grace.Types.Organization.OrganizationEventType.NameSet newName ->
-            [
-                ownerId, currentName
-                ownerId, newName
-            ]
+        | Grace.Types.Organization.OrganizationEventType.Created(_, organizationName, createdOwnerId) -> [ createdOwnerId, organizationName ]
+        | Grace.Types.Organization.OrganizationEventType.NameSet newName -> [ ownerId, currentName; ownerId, newName ]
         | Grace.Types.Organization.OrganizationEventType.LogicalDeleted _
         | Grace.Types.Organization.OrganizationEventType.PhysicalDeleted -> [ ownerId, currentName ]
         | _ -> []
@@ -279,15 +275,9 @@ module MemoryCache =
         : (OwnerId * OrganizationId * RepositoryName) list
         =
         match eventType with
-        | Grace.Types.Repository.RepositoryEventType.Created (repositoryName, _, createdOwnerId, createdOrganizationId, _) ->
-            [
-                createdOwnerId, createdOrganizationId, repositoryName
-            ]
-        | Grace.Types.Repository.RepositoryEventType.NameSet newName ->
-            [
-                ownerId, organizationId, currentName
-                ownerId, organizationId, newName
-            ]
+        | Grace.Types.Repository.RepositoryEventType.Initialized(repositoryName, _, createdOwnerId, createdOrganizationId, _) ->
+            [ createdOwnerId, createdOrganizationId, repositoryName ]
+        | Grace.Types.Repository.RepositoryEventType.NameSet newName -> [ ownerId, organizationId, currentName; ownerId, organizationId, newName ]
         | Grace.Types.Repository.RepositoryEventType.LogicalDeleted _
         | Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> [ ownerId, organizationId, currentName ]
         | _ -> []
@@ -305,10 +295,7 @@ module MemoryCache =
     /// Lists the names a physical deletion must release: the name the resource was created with, which the storage lookup
     ///   still matches, and its current name, once each regardless of case.
     let namesReleasedByPhysicalDeletion (createdName: string option) (currentName: string) =
-        [
-            yield! Option.toList createdName
-            currentName
-        ]
+        [ yield! Option.toList createdName; currentName ]
         |> List.filter (fun name -> not (String.IsNullOrEmpty name))
         |> List.distinctBy normalizeNameForKey
 
@@ -317,7 +304,7 @@ module MemoryCache =
         events
         |> Seq.tryPick (fun organizationEvent ->
             match organizationEvent.Event with
-            | Grace.Types.Organization.OrganizationEventType.Created (_, organizationName, _) -> Some organizationName
+            | Grace.Types.Organization.OrganizationEventType.Created(_, organizationName, _) -> Some organizationName
             | _ -> None)
 
     /// Returns the name a repository was created with, from its stored events.
@@ -325,7 +312,7 @@ module MemoryCache =
         events
         |> Seq.tryPick (fun repositoryEvent ->
             match repositoryEvent.Event with
-            | Grace.Types.Repository.RepositoryEventType.Created (repositoryName, _, _, _, _) -> Some repositoryName
+            | Grace.Types.Repository.RepositoryEventType.Initialized(repositoryName, _, _, _, _) -> Some repositoryName
             | _ -> None)
 
     /// One key's semaphore in a NameGate, with the number of callers holding or waiting for it.

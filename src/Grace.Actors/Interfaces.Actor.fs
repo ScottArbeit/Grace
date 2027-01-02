@@ -847,6 +847,12 @@ module Interfaces =
         /// Returns true if this actor already exists in the database, otherwise false.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
 
+        /// Checks that this caller can resume precisely the same unfinished Repository.
+        abstract member CanCreate: command: RepositoryCommand -> creator: string -> Task<bool>
+
+        /// Records successful completion after the server confirms the original creator's access.
+        abstract member CompleteCreation: command: RepositoryCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+
         /// Returns true if the repository has been created but is empty; otherwise false.
         abstract member IsEmpty: correlationId: CorrelationId -> Task<bool>
 

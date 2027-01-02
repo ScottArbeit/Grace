@@ -37,12 +37,8 @@ pub struct RepositoryDto {
     pub repository_type: Option<models::RepositoryVisibility>,
     #[serde(rename = "RepositoryVisibility", skip_serializing_if = "Option::is_none")]
     pub repository_visibility: Option<models::RepositoryVisibility>,
-    #[serde(rename = "RepositoryStatus", skip_serializing_if = "Option::is_none")]
-    pub repository_status: Option<models::RepositoryStatus>,
     #[serde(rename = "Branches", skip_serializing_if = "Option::is_none")]
     pub branches: Option<Vec<String>>,
-    #[serde(rename = "DefaultServerApiVersion", skip_serializing_if = "Option::is_none")]
-    pub default_server_api_version: Option<String>,
     #[serde(rename = "DefaultBranchName", skip_serializing_if = "Option::is_none")]
     pub default_branch_name: Option<String>,
     #[serde(rename = "SaveDays", skip_serializing_if = "Option::is_none")]
@@ -66,9 +62,7 @@ impl RepositoryDto {
             storage_container_name: None,
             repository_type: None,
             repository_visibility: None,
-            repository_status: None,
             branches: None,
-            default_server_api_version: None,
             default_branch_name: None,
             save_days: None,
             checkpoint_days: None,
