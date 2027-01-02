@@ -190,6 +190,7 @@ __all__ = [
     "InitParameters",
     "InlineObject",
     "InlineObject1",
+    "InlineObject10",
     "InlineObject2",
     "InlineObject3",
     "InlineObject4",
@@ -357,6 +358,7 @@ __all__ = [
     "WebhookRetryPolicy",
     "WebhookRule",
     "WebhookRuleParameters",
+    "WebhookRuleSecret",
     "WebhookRuleStatus",
     "WebhookScope",
     "WorkItemParameters",
@@ -538,6 +540,7 @@ from grace_sdk._generated.openapi.models.grace_return_value_of_string import Gra
 from grace_sdk._generated.openapi.models.init_parameters import InitParameters as InitParameters
 from grace_sdk._generated.openapi.models.inline_object import InlineObject as InlineObject
 from grace_sdk._generated.openapi.models.inline_object1 import InlineObject1 as InlineObject1
+from grace_sdk._generated.openapi.models.inline_object10 import InlineObject10 as InlineObject10
 from grace_sdk._generated.openapi.models.inline_object2 import InlineObject2 as InlineObject2
 from grace_sdk._generated.openapi.models.inline_object3 import InlineObject3 as InlineObject3
 from grace_sdk._generated.openapi.models.inline_object4 import InlineObject4 as InlineObject4
@@ -705,6 +708,7 @@ from grace_sdk._generated.openapi.models.webhook_delivery_status import WebhookD
 from grace_sdk._generated.openapi.models.webhook_retry_policy import WebhookRetryPolicy as WebhookRetryPolicy
 from grace_sdk._generated.openapi.models.webhook_rule import WebhookRule as WebhookRule
 from grace_sdk._generated.openapi.models.webhook_rule_parameters import WebhookRuleParameters as WebhookRuleParameters
+from grace_sdk._generated.openapi.models.webhook_rule_secret import WebhookRuleSecret as WebhookRuleSecret
 from grace_sdk._generated.openapi.models.webhook_rule_status import WebhookRuleStatus as WebhookRuleStatus
 from grace_sdk._generated.openapi.models.webhook_scope import WebhookScope as WebhookScope
 from grace_sdk._generated.openapi.models.work_item_parameters import WorkItemParameters as WorkItemParameters

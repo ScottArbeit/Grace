@@ -27,6 +27,10 @@ param image string
 @minLength(44)
 param libraryTokenSecret string
 
+@description('Existing Key Vault secret URL for the webhook encryption key.')
+@minLength(1)
+param webhookEncryptionKeySecretUrl string
+
 @description('Auth0 issuer URL used to validate Grace CLI access tokens.')
 param oidcAuthority string
 
@@ -89,6 +93,11 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'library-token-secret'
           value: libraryTokenSecret
         }
+        {
+          name: 'webhook-encryption-key'
+          keyVaultUrl: webhookEncryptionKeySecretUrl
+          identity: identityId
+        }
       ]
       ingress: {
         allowInsecure: false
@@ -117,6 +126,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'grace__auth__oidc__cli_client_id', value: oidcCliClientId }
             { name: 'grace__authz__bootstrap__system_admin_users', value: bootstrapSystemAdminUsers }
             { name: 'grace__libraries__token_secret', secretRef: 'library-token-secret' }
+            { name: 'Grace__Webhooks__EncryptionKey', secretRef: 'webhook-encryption-key' }
             { name: 'grace__pubsub__system', value: 'AzureServiceBus' }
             { name: 'grace__orleans__clusterid', value: 'production' }
             { name: 'grace__orleans__serviceid', value: 'grace-prod' }

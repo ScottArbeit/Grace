@@ -42,6 +42,20 @@ name has `__`. For example, `grace__azure_storage__diff_container_name` becomes 
 file and pass them to `Grace.Server` as environment variables. A `Grace.Server` you start directly gets only the
 variables you set.
 
+## Webhook signing secrets
+
+In Development, set `Grace:Webhooks:EncryptionKey` in the Grace.Server user secrets to the Base64 encoding of 32 random bytes.
+Use a separate development key. Keep it across restarts and use the same key on servers that share a Repository.
+
+Grace uses this key to encrypt each rule's signing secret in the Repository's webhook document. Save the signing secret
+when you run `grace webhook create` or `grace webhook rotate-secret`. Give the receiver the exact text Grace returns.
+The receiver uses its UTF-8 bytes as the HMAC-SHA256 key. The public version in `x-grace-webhook-signature-key-id`
+identifies which signing secret to use.
+
+If the encryption key is missing or invalid, Create and RotateSecret return HTTP 503. If Grace cannot recover a signing
+secret, it schedules the delivery for retry without sending it. Replacing the encryption key makes existing signing
+secrets unreadable until you restore the original key or rotate each affected rule and update its receiver.
+
 ## Azure Service Bus for Local Aspire
 
 For DebugLocal, set `grace__azure_service_bus__connectionstring` to a development SAS policy with Send and Listen. Set `grace__azure_service_bus__topic` and

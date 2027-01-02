@@ -39,6 +39,10 @@ param graceServerImage string
 @minLength(44)
 param libraryTokenSecret string
 
+@description('HTTPS URL of the existing Key Vault secret containing the dedicated webhook encryption key. Supply the secret identifier, never its value.')
+@minLength(1)
+param webhookEncryptionKeySecretUrl string
+
 @description('Auth0 issuer URL used to validate Grace CLI access tokens.')
 @minLength(1)
 param oidcAuthority string
@@ -192,6 +196,7 @@ module graceServer 'modules/container-app.bicep' = {
     name: containerAppName
     bootstrapSystemAdminUsers: bootstrapSystemAdminUsers
     libraryTokenSecret: libraryTokenSecret
+    webhookEncryptionKeySecretUrl: webhookEncryptionKeySecretUrl
     oidcAudience: oidcAudience
     oidcAuthority: oidcAuthority
     oidcCliClientId: oidcCliClientId

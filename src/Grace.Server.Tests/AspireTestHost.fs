@@ -2128,6 +2128,8 @@ module AspireTestHost =
             builder
                 .CreateResourceBuilder(graceServerResource)
                 .WithEnvironment("GRACE_TESTING", "1")
+                // Both test servers use the same fabricated encryption key, independent of developer settings.
+                .WithEnvironment("Grace__Webhooks__EncryptionKey", Convert.ToBase64String(Array.create 32 42uy))
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusConnectionString, serviceBusConnectionString)
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusNamespace, String.Empty)
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusTopic, serviceBusTopic)

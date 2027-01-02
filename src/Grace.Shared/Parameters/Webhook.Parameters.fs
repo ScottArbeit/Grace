@@ -28,7 +28,6 @@ module Webhook =
         member val public Url = String.Empty with get, set
         member val public UrlSafety = OutboundUrlSafety.PublicHttps with get, set
         member val public AcknowledgeUnsafeLocalDevelopment = false with get, set
-        member val public SigningSecretVersion = String.Empty with get, set
         member val public MaxAttempts = WebhookRetryPolicy.Default.MaxAttempts with get, set
         member val public InitialDelaySeconds = WebhookRetryPolicy.Default.InitialDelaySeconds with get, set
         member val public MaxDelaySeconds = WebhookRetryPolicy.Default.MaxDelaySeconds with get, set
@@ -45,6 +44,10 @@ module Webhook =
     /// Parameters for /webhook/rule/update.
     type UpdateWebhookRuleParameters() =
         inherit CreateWebhookRuleParameters()
+
+    /// Identifies the existing rule whose secret should be replaced.
+    type RotateWebhookSecretParameters() =
+        inherit WebhookRuleParameters()
 
     /// Parameters for /webhook/rule/enable.
     type EnableWebhookRuleParameters() =

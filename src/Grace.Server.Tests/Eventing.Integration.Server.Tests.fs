@@ -73,7 +73,6 @@ module private EventingIntegrationHelpers =
         parameters.Url <- "http://127.0.0.1:9/grace-webhook?token=secret"
         parameters.UrlSafety <- OutboundUrlSafety.LocalUnsafeDevOnly
         parameters.AcknowledgeUnsafeLocalDevelopment <- true
-        parameters.SigningSecretVersion <- "test-secret-v1"
         parameters.MaxAttempts <- 2
         parameters.InitialDelaySeconds <- 1
         parameters.MaxDelaySeconds <- 2
@@ -123,9 +122,11 @@ module private EventingIntegrationHelpers =
     let createEnabledRuleAsync ownerId organizationId repositoryId branchId =
         task {
             let! created =
-                postOkAsync<WebhookRule, CreateWebhookRuleParameters> "/webhook/rule/create" (createRuleParameters ownerId organizationId repositoryId branchId)
+                postOkAsync<WebhookRuleSecret, CreateWebhookRuleParameters>
+                    "/webhook/rule/create"
+                    (createRuleParameters ownerId organizationId repositoryId branchId)
 
-            let! enabled = postOkAsync<WebhookRule, EnableWebhookRuleParameters> "/webhook/rule/enable" (enableRuleParameters created)
+            let! enabled = postOkAsync<WebhookRule, EnableWebhookRuleParameters> "/webhook/rule/enable" (enableRuleParameters created.Rule)
             Assert.That(enabled.Status, Is.EqualTo(WebhookRuleStatus.Enabled))
             return enabled
         }

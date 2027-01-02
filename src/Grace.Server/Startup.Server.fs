@@ -675,6 +675,10 @@ module Application =
         let requireWebhookRuleUpdate: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.UpdateWebhookRuleParameters>
 
+        /// Resolve the saved rule before allowing rotation, just as for Update.
+        let requireWebhookRuleRotateSecret: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.RotateWebhookSecretParameters>
+
         /// Handles the Grace Server require webhook rule enable request.
         let requireWebhookRuleEnable: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.EnableWebhookRuleParameters>
@@ -1326,6 +1330,9 @@ module Application =
 
                                 route "/update" (composeHandlers requireWebhookRuleUpdate WebhookRule.Update)
                                 |> addMetadata typeof<Webhook.UpdateWebhookRuleParameters>
+
+                                route "/rotateSecret" (composeHandlers requireWebhookRuleRotateSecret WebhookRule.RotateSecret)
+                                |> addMetadata typeof<Webhook.RotateWebhookSecretParameters>
 
                                 route "/enable" (composeHandlers requireWebhookRuleEnable WebhookRule.Enable)
                                 |> addMetadata typeof<Webhook.EnableWebhookRuleParameters>

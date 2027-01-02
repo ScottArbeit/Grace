@@ -46,8 +46,6 @@ CreateWebhookRuleParameters:
         AcknowledgeUnsafeLocalDevelopment:
           type: boolean
           default: false
-        SigningSecretVersion:
-          type: string
         MaxAttempts:
           type: integer
           default: 8
@@ -57,6 +55,8 @@ CreateWebhookRuleParameters:
         MaxDelaySeconds:
           type: integer
           default: 3600
+RotateWebhookSecretParameters:
+  $ref: '#/WebhookRuleParameters'
 UpdateWebhookRuleParameters:
   $ref: '#/CreateWebhookRuleParameters'
 ListWebhookRulesParameters:
@@ -193,6 +193,7 @@ WebhookRule:
       $ref: '#/ScopedOutboundUrl'
     SigningSecretVersion:
       type: string
+      description: Public key identifier for this version. Never use it as the HMAC key.
     RetryPolicy:
       $ref: '#/WebhookRetryPolicy'
     Status:
@@ -239,6 +240,26 @@ WebhookDelivery:
       nullable: true
     CreatedAt:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+WebhookRuleSecret:
+  type: object
+  required: [Rule, SigningSecret]
+  properties:
+    Rule:
+      $ref: '#/WebhookRule'
+    SigningSecret:
+      type: string
+      description: Shown once. Use the UTF-8 bytes of this exact text as the HMAC-SHA256 key. Do not Base64-decode it.
+WebhookRuleSecretResponse:
+  description: Save the signing secret now. Subsequent reads show only its version.
+  content:
+    application/json:
+      schema:
+        allOf:
+          - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/GraceReturnValue'
+          - type: object
+            properties:
+              ReturnValue:
+                $ref: '#/WebhookRuleSecret'
 WebhookRuleResponse:
   description: OK
   content:

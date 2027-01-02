@@ -46,11 +46,10 @@ class CreateWebhookRuleParameters(BaseModel):
     url: Optional[StrictStr] = Field(default=None, alias="Url")
     url_safety: Optional[OutboundUrlSafety] = Field(default=None, alias="UrlSafety")
     acknowledge_unsafe_local_development: Optional[StrictBool] = Field(default=False, alias="AcknowledgeUnsafeLocalDevelopment")
-    signing_secret_version: Optional[StrictStr] = Field(default=None, alias="SigningSecretVersion")
     max_attempts: Optional[StrictInt] = Field(default=8, alias="MaxAttempts")
     initial_delay_seconds: Optional[StrictInt] = Field(default=30, alias="InitialDelaySeconds")
     max_delay_seconds: Optional[StrictInt] = Field(default=3600, alias="MaxDelaySeconds")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "TargetBranchId", "WebhookRuleId", "Name", "EventName", "EventVersion", "Url", "UrlSafety", "AcknowledgeUnsafeLocalDevelopment", "SigningSecretVersion", "MaxAttempts", "InitialDelaySeconds", "MaxDelaySeconds"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "TargetBranchId", "WebhookRuleId", "Name", "EventName", "EventVersion", "Url", "UrlSafety", "AcknowledgeUnsafeLocalDevelopment", "MaxAttempts", "InitialDelaySeconds", "MaxDelaySeconds"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -119,7 +118,6 @@ class CreateWebhookRuleParameters(BaseModel):
             "Url": obj.get("Url"),
             "UrlSafety": obj.get("UrlSafety"),
             "AcknowledgeUnsafeLocalDevelopment": obj.get("AcknowledgeUnsafeLocalDevelopment") if obj.get("AcknowledgeUnsafeLocalDevelopment") is not None else False,
-            "SigningSecretVersion": obj.get("SigningSecretVersion"),
             "MaxAttempts": obj.get("MaxAttempts") if obj.get("MaxAttempts") is not None else 8,
             "InitialDelaySeconds": obj.get("InitialDelaySeconds") if obj.get("InitialDelaySeconds") is not None else 30,
             "MaxDelaySeconds": obj.get("MaxDelaySeconds") if obj.get("MaxDelaySeconds") is not None else 3600

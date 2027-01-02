@@ -685,7 +685,8 @@ module CommandOutputContract =
             "validation-result.record", typeof<Grace.Types.Validation.ValidationResultDto>
             "validation-set.create", typeof<Grace.CLI.Command.ValidationCommand.CreateValidationSetResult>
             "watch", cliLocalResultType "Grace.CLI.Command.Watch+WatchCheckStatusDto"
-            "webhook.create", typeof<Grace.Types.Webhooks.WebhookRule>
+            "webhook.create", typeof<Grace.Types.Webhooks.WebhookRuleSecret>
+            "webhook.rotate-secret", typeof<Grace.Types.Webhooks.WebhookRuleSecret>
             "webhook.delete", typeof<Grace.Types.Webhooks.WebhookRule>
             "webhook.disable", typeof<Grace.Types.Webhooks.WebhookRule>
             "webhook.enable", typeof<Grace.Types.Webhooks.WebhookRule>

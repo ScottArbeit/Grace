@@ -21,6 +21,7 @@ from grace_sdk._generated.openapi.models.inline_object4 import InlineObject4
 from grace_sdk._generated.openapi.models.inline_object5 import InlineObject5
 from grace_sdk._generated.openapi.models.inline_object6 import InlineObject6
 from grace_sdk._generated.openapi.models.inline_object7 import InlineObject7
+from grace_sdk._generated.openapi.models.inline_object8 import InlineObject8
 from grace_sdk._generated.openapi.models.list_webhook_deliveries_parameters import ListWebhookDeliveriesParameters
 from grace_sdk._generated.openapi.models.list_webhook_rules_parameters import ListWebhookRulesParameters
 from grace_sdk._generated.openapi.models.test_webhook_rule_parameters import TestWebhookRuleParameters
@@ -62,7 +63,7 @@ class WebhooksApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> InlineObject4:
-        """Create a webhook rule.
+        """Create a webhook rule and return the signing secret once.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -103,6 +104,7 @@ class WebhooksApi:
             '403': "str",
             '404': "GraceError",
             '500': "GraceError",
+            '503': "GraceError",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -132,7 +134,7 @@ class WebhooksApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> ApiResponse[InlineObject4]:
-        """Create a webhook rule.
+        """Create a webhook rule and return the signing secret once.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -173,6 +175,7 @@ class WebhooksApi:
             '403': "str",
             '404': "GraceError",
             '500': "GraceError",
+            '503': "GraceError",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -202,7 +205,7 @@ class WebhooksApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> RESTResponseType:
-        """Create a webhook rule.
+        """Create a webhook rule and return the signing secret once.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -243,6 +246,7 @@ class WebhooksApi:
             '403': "str",
             '404': "GraceError",
             '500': "GraceError",
+            '503': "GraceError",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -345,7 +349,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject4:
+    ) -> InlineObject6:
         """Delete a webhook rule.
 
 
@@ -382,7 +386,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -415,7 +419,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject4]:
+    ) -> ApiResponse[InlineObject6]:
         """Delete a webhook rule.
 
 
@@ -452,7 +456,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -522,7 +526,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -629,7 +633,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject4:
+    ) -> InlineObject6:
         """Disable a webhook rule.
 
 
@@ -666,7 +670,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -699,7 +703,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject4]:
+    ) -> ApiResponse[InlineObject6]:
         """Disable a webhook rule.
 
 
@@ -736,7 +740,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -806,7 +810,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -913,7 +917,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject4:
+    ) -> InlineObject6:
         """Enable a webhook rule.
 
 
@@ -950,7 +954,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -983,7 +987,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject4]:
+    ) -> ApiResponse[InlineObject6]:
         """Enable a webhook rule.
 
 
@@ -1020,7 +1024,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1090,7 +1094,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1197,7 +1201,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject7:
+    ) -> InlineObject8:
         """List webhook deliveries.
 
 
@@ -1234,7 +1238,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject7",
+            '200': "InlineObject8",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1267,7 +1271,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject7]:
+    ) -> ApiResponse[InlineObject8]:
         """List webhook deliveries.
 
 
@@ -1304,7 +1308,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject7",
+            '200': "InlineObject8",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1374,7 +1378,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject7",
+            '200': "InlineObject8",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1750,6 +1754,293 @@ class WebhooksApi:
 
 
     @validate_call
+    def rotate_webhook_secret(
+        self,
+        webhook_rule_parameters: WebhookRuleParameters,
+        _request_timeout: Union[
+            None,
+            Annotated[StrictFloat, Field(gt=0)],
+            Tuple[
+                Annotated[StrictFloat, Field(gt=0)],
+                Annotated[StrictFloat, Field(gt=0)]
+            ]
+        ] = None,
+        _request_auth: Optional[Dict[StrictStr, Any]] = None,
+        _content_type: Optional[StrictStr] = None,
+        _headers: Optional[Dict[StrictStr, Any]] = None,
+        _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
+    ) -> InlineObject4:
+        """Replace the signing secret and return it once with the new public version.
+
+
+        :param webhook_rule_parameters: (required)
+        :type webhook_rule_parameters: WebhookRuleParameters
+        :param _request_timeout: timeout setting for this request. If one
+                                 number provided, it will be total request
+                                 timeout. It can also be a pair (tuple) of
+                                 (connection, read) timeouts.
+        :type _request_timeout: int, tuple(int, int), optional
+        :param _request_auth: set to override the auth_settings for an a single
+                              request; this effectively ignores the
+                              authentication in the spec for a single request.
+        :type _request_auth: dict, optional
+        :param _content_type: force content-type for the request.
+        :type _content_type: str, Optional
+        :param _headers: set to override the headers for a single
+                         request; this effectively ignores the headers
+                         in the spec for a single request.
+        :type _headers: dict, optional
+        :param _host_index: set to override the host_index for a single
+                            request; this effectively ignores the host_index
+                            in the spec for a single request.
+        :type _host_index: int, optional
+        :return: Returns the result object.
+        """ # noqa: E501
+
+        _param = self._rotate_webhook_secret_serialize(
+            webhook_rule_parameters=webhook_rule_parameters,
+            _request_auth=_request_auth,
+            _content_type=_content_type,
+            _headers=_headers,
+            _host_index=_host_index
+        )
+
+        _response_types_map: Dict[str, Optional[str]] = {
+            '200': "InlineObject4",
+            '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
+            '500': "GraceError",
+            '503': "GraceError",
+        }
+        response_data = self.api_client.call_api(
+            *_param,
+            _request_timeout=_request_timeout
+        )
+        response_data.read()
+        return self.api_client.response_deserialize(
+            response_data=response_data,
+            response_types_map=_response_types_map,
+        ).data
+
+
+    @validate_call
+    def rotate_webhook_secret_with_http_info(
+        self,
+        webhook_rule_parameters: WebhookRuleParameters,
+        _request_timeout: Union[
+            None,
+            Annotated[StrictFloat, Field(gt=0)],
+            Tuple[
+                Annotated[StrictFloat, Field(gt=0)],
+                Annotated[StrictFloat, Field(gt=0)]
+            ]
+        ] = None,
+        _request_auth: Optional[Dict[StrictStr, Any]] = None,
+        _content_type: Optional[StrictStr] = None,
+        _headers: Optional[Dict[StrictStr, Any]] = None,
+        _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
+    ) -> ApiResponse[InlineObject4]:
+        """Replace the signing secret and return it once with the new public version.
+
+
+        :param webhook_rule_parameters: (required)
+        :type webhook_rule_parameters: WebhookRuleParameters
+        :param _request_timeout: timeout setting for this request. If one
+                                 number provided, it will be total request
+                                 timeout. It can also be a pair (tuple) of
+                                 (connection, read) timeouts.
+        :type _request_timeout: int, tuple(int, int), optional
+        :param _request_auth: set to override the auth_settings for an a single
+                              request; this effectively ignores the
+                              authentication in the spec for a single request.
+        :type _request_auth: dict, optional
+        :param _content_type: force content-type for the request.
+        :type _content_type: str, Optional
+        :param _headers: set to override the headers for a single
+                         request; this effectively ignores the headers
+                         in the spec for a single request.
+        :type _headers: dict, optional
+        :param _host_index: set to override the host_index for a single
+                            request; this effectively ignores the host_index
+                            in the spec for a single request.
+        :type _host_index: int, optional
+        :return: Returns the result object.
+        """ # noqa: E501
+
+        _param = self._rotate_webhook_secret_serialize(
+            webhook_rule_parameters=webhook_rule_parameters,
+            _request_auth=_request_auth,
+            _content_type=_content_type,
+            _headers=_headers,
+            _host_index=_host_index
+        )
+
+        _response_types_map: Dict[str, Optional[str]] = {
+            '200': "InlineObject4",
+            '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
+            '500': "GraceError",
+            '503': "GraceError",
+        }
+        response_data = self.api_client.call_api(
+            *_param,
+            _request_timeout=_request_timeout
+        )
+        response_data.read()
+        return self.api_client.response_deserialize(
+            response_data=response_data,
+            response_types_map=_response_types_map,
+        )
+
+
+    @validate_call
+    def rotate_webhook_secret_without_preload_content(
+        self,
+        webhook_rule_parameters: WebhookRuleParameters,
+        _request_timeout: Union[
+            None,
+            Annotated[StrictFloat, Field(gt=0)],
+            Tuple[
+                Annotated[StrictFloat, Field(gt=0)],
+                Annotated[StrictFloat, Field(gt=0)]
+            ]
+        ] = None,
+        _request_auth: Optional[Dict[StrictStr, Any]] = None,
+        _content_type: Optional[StrictStr] = None,
+        _headers: Optional[Dict[StrictStr, Any]] = None,
+        _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
+    ) -> RESTResponseType:
+        """Replace the signing secret and return it once with the new public version.
+
+
+        :param webhook_rule_parameters: (required)
+        :type webhook_rule_parameters: WebhookRuleParameters
+        :param _request_timeout: timeout setting for this request. If one
+                                 number provided, it will be total request
+                                 timeout. It can also be a pair (tuple) of
+                                 (connection, read) timeouts.
+        :type _request_timeout: int, tuple(int, int), optional
+        :param _request_auth: set to override the auth_settings for an a single
+                              request; this effectively ignores the
+                              authentication in the spec for a single request.
+        :type _request_auth: dict, optional
+        :param _content_type: force content-type for the request.
+        :type _content_type: str, Optional
+        :param _headers: set to override the headers for a single
+                         request; this effectively ignores the headers
+                         in the spec for a single request.
+        :type _headers: dict, optional
+        :param _host_index: set to override the host_index for a single
+                            request; this effectively ignores the host_index
+                            in the spec for a single request.
+        :type _host_index: int, optional
+        :return: Returns the result object.
+        """ # noqa: E501
+
+        _param = self._rotate_webhook_secret_serialize(
+            webhook_rule_parameters=webhook_rule_parameters,
+            _request_auth=_request_auth,
+            _content_type=_content_type,
+            _headers=_headers,
+            _host_index=_host_index
+        )
+
+        _response_types_map: Dict[str, Optional[str]] = {
+            '200': "InlineObject4",
+            '400': "GraceError",
+            '403': "str",
+            '404': "GraceError",
+            '500': "GraceError",
+            '503': "GraceError",
+        }
+        response_data = self.api_client.call_api(
+            *_param,
+            _request_timeout=_request_timeout
+        )
+        return response_data.response
+
+
+    def _rotate_webhook_secret_serialize(
+        self,
+        webhook_rule_parameters,
+        _request_auth,
+        _content_type,
+        _headers,
+        _host_index,
+    ) -> RequestSerialized:
+
+        _host = None
+
+        _collection_formats: Dict[str, str] = {
+        }
+
+        _path_params: Dict[str, str] = {}
+        _query_params: List[Tuple[str, str]] = []
+        _header_params: Dict[str, Optional[str]] = _headers or {}
+        _form_params: List[Tuple[str, str]] = []
+        _files: Dict[
+            str, Union[str, bytes, List[str], List[bytes], List[Tuple[str, bytes]]]
+        ] = {}
+        _body_params: Optional[bytes] = None
+
+        # process the path parameters
+        # process the query parameters
+        # process the header parameters
+        # process the form parameters
+        # process the body parameter
+        if webhook_rule_parameters is not None:
+            _body_params = webhook_rule_parameters
+
+
+        # set the HTTP header `Accept`
+        if 'Accept' not in _header_params:
+            _header_params['Accept'] = self.api_client.select_header_accept(
+                [
+                    'application/json',
+                    'text/plain'
+                ]
+            )
+
+        # set the HTTP header `Content-Type`
+        if _content_type:
+            _header_params['Content-Type'] = _content_type
+        else:
+            _default_content_type = (
+                self.api_client.select_header_content_type(
+                    [
+                        'application/json'
+                    ]
+                )
+            )
+            if _default_content_type is not None:
+                _header_params['Content-Type'] = _default_content_type
+
+        # authentication setting
+        _auth_settings: List[str] = [
+            'bearerAuth'
+        ]
+
+        return self.api_client.param_serialize(
+            method='POST',
+            resource_path='/webhook/rule/rotateSecret',
+            path_params=_path_params,
+            query_params=_query_params,
+            header_params=_header_params,
+            body=_body_params,
+            post_params=_form_params,
+            files=_files,
+            auth_settings=_auth_settings,
+            collection_formats=_collection_formats,
+            _host=_host,
+            _request_auth=_request_auth
+        )
+
+
+
+
+    @validate_call
     def show_webhook_delivery(
         self,
         webhook_delivery_parameters: WebhookDeliveryParameters,
@@ -1765,7 +2056,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject6:
+    ) -> InlineObject7:
         """Show a webhook delivery.
 
 
@@ -1802,7 +2093,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1835,7 +2126,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject6]:
+    ) -> ApiResponse[InlineObject7]:
         """Show a webhook delivery.
 
 
@@ -1872,7 +2163,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1942,7 +2233,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2049,7 +2340,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject4:
+    ) -> InlineObject6:
         """Show a webhook rule.
 
 
@@ -2086,7 +2377,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2119,7 +2410,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject4]:
+    ) -> ApiResponse[InlineObject6]:
         """Show a webhook rule.
 
 
@@ -2156,7 +2447,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2226,7 +2517,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2333,7 +2624,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject6:
+    ) -> InlineObject7:
         """Create a test webhook delivery.
 
 
@@ -2370,7 +2661,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2403,7 +2694,7 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject6]:
+    ) -> ApiResponse[InlineObject7]:
         """Create a test webhook delivery.
 
 
@@ -2440,7 +2731,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2510,7 +2801,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject6",
+            '200': "InlineObject7",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2617,8 +2908,8 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject4:
-        """Update a webhook rule.
+    ) -> InlineObject6:
+        """Update a webhook rule without changing its signing secret or version.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -2654,7 +2945,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2687,8 +2978,8 @@ class WebhooksApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject4]:
-        """Update a webhook rule.
+    ) -> ApiResponse[InlineObject6]:
+        """Update a webhook rule without changing its signing secret or version.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -2724,7 +3015,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -2758,7 +3049,7 @@ class WebhooksApi:
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
     ) -> RESTResponseType:
-        """Update a webhook rule.
+        """Update a webhook rule without changing its signing secret or version.
 
 
         :param create_webhook_rule_parameters: (required)
@@ -2794,7 +3085,7 @@ class WebhooksApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject4",
+            '200': "InlineObject6",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",

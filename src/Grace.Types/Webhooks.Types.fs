@@ -205,12 +205,25 @@ module Webhooks =
                 UpdatedAt = None
             }
 
+    /// Only Create and RotateSecret return this value. Never persist it or include it in diagnostic output.
+    [<CLIMutable; StructuredFormatDisplay("{Display}")>]
+    type WebhookRuleSecret =
+        {
+            Rule: WebhookRule
+            SigningSecret: string
+        }
+
+        member private _.Display = "[redacted webhook secret]"
+        override _.ToString() = "[redacted webhook secret]"
+
     /// A change to one of a Repository's saved webhook rules.
     [<KnownType("GetKnownTypes")>]
     type WebhookRuleCommand =
         /// Saves a new rule. Repeating it returns the saved rule unchanged.
-        | Create of rule: WebhookRule
-        /// Replaces a rule's settings. Its saved Status, Scope, CreatedBy and CreatedAt are kept.
+        | Create of rule: WebhookRule * encryptedSecret: string
+        /// Replace both values in one write without changing unrelated settings.
+        | RotateSecret of webhookRuleId: WebhookRuleId * version: string * encryptedSecret: string * updatedAt: Instant
+        /// Replaces a rule's settings and keeps the saved SigningSecretVersion, Status, Scope, CreatedBy and CreatedAt.
         | Update of rule: WebhookRule
         /// Enables, disables or deletes a rule. A deleted rule stays saved with status Deleted.
         | SetStatus of webhookRuleId: WebhookRuleId * status: WebhookRuleStatus * updatedAt: Instant

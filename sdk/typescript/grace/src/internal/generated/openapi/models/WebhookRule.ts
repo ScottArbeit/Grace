@@ -91,7 +91,7 @@ export interface WebhookRule {
      */
     Url?: ScopedOutboundUrl;
     /**
-     *
+     * Public key identifier for this version. Never use it as the HMAC key.
      * @type {string}
      * @memberof WebhookRule
      */

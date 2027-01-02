@@ -23,6 +23,7 @@ pub enum CreateWebhookRuleError {
     Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
+    Status503(models::GraceError),
     UnknownValue(serde_json::Value),
 }
 
@@ -78,6 +79,18 @@ pub enum ListWebhookRulesError {
     Status403(String),
     Status404(models::GraceError),
     Status500(models::GraceError),
+    UnknownValue(serde_json::Value),
+}
+
+/// struct for typed errors of method [`rotate_webhook_secret`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RotateWebhookSecretError {
+    Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
+    Status500(models::GraceError),
+    Status503(models::GraceError),
     UnknownValue(serde_json::Value),
 }
 
@@ -166,7 +179,7 @@ pub async fn create_webhook_rule(configuration: &configuration::Configuration, c
     }
 }
 
-pub async fn delete_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject4, Error<DeleteWebhookRuleError>> {
+pub async fn delete_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject6, Error<DeleteWebhookRuleError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_webhook_rule_parameters = webhook_rule_parameters;
 
@@ -196,8 +209,8 @@ pub async fn delete_webhook_rule(configuration: &configuration::Configuration, w
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject4`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject4`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -206,7 +219,7 @@ pub async fn delete_webhook_rule(configuration: &configuration::Configuration, w
     }
 }
 
-pub async fn disable_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject4, Error<DisableWebhookRuleError>> {
+pub async fn disable_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject6, Error<DisableWebhookRuleError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_webhook_rule_parameters = webhook_rule_parameters;
 
@@ -236,8 +249,8 @@ pub async fn disable_webhook_rule(configuration: &configuration::Configuration, 
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject4`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject4`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -246,7 +259,7 @@ pub async fn disable_webhook_rule(configuration: &configuration::Configuration, 
     }
 }
 
-pub async fn enable_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject4, Error<EnableWebhookRuleError>> {
+pub async fn enable_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject6, Error<EnableWebhookRuleError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_webhook_rule_parameters = webhook_rule_parameters;
 
@@ -276,8 +289,8 @@ pub async fn enable_webhook_rule(configuration: &configuration::Configuration, w
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject4`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject4`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -286,7 +299,7 @@ pub async fn enable_webhook_rule(configuration: &configuration::Configuration, w
     }
 }
 
-pub async fn list_webhook_deliveries(configuration: &configuration::Configuration, list_webhook_deliveries_parameters: models::ListWebhookDeliveriesParameters) -> Result<models::InlineObject7, Error<ListWebhookDeliveriesError>> {
+pub async fn list_webhook_deliveries(configuration: &configuration::Configuration, list_webhook_deliveries_parameters: models::ListWebhookDeliveriesParameters) -> Result<models::InlineObject8, Error<ListWebhookDeliveriesError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_list_webhook_deliveries_parameters = list_webhook_deliveries_parameters;
 
@@ -316,8 +329,8 @@ pub async fn list_webhook_deliveries(configuration: &configuration::Configuratio
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject7`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject7`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject8`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject8`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -366,51 +379,11 @@ pub async fn list_webhook_rules(configuration: &configuration::Configuration, li
     }
 }
 
-pub async fn show_webhook_delivery(configuration: &configuration::Configuration, webhook_delivery_parameters: models::WebhookDeliveryParameters) -> Result<models::InlineObject6, Error<ShowWebhookDeliveryError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_body_webhook_delivery_parameters = webhook_delivery_parameters;
-
-    let uri_str = format!("{}/webhook/delivery/show", configuration.base_path);
-    let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_webhook_delivery_parameters);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req).await?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text().await?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
-        }
-    } else {
-        let content = resp.text().await?;
-        let entity: Option<ShowWebhookDeliveryError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent { status, content, entity }))
-    }
-}
-
-pub async fn show_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject4, Error<ShowWebhookRuleError>> {
+pub async fn rotate_webhook_secret(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject4, Error<RotateWebhookSecretError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_webhook_rule_parameters = webhook_rule_parameters;
 
-    let uri_str = format!("{}/webhook/rule/show", configuration.base_path);
+    let uri_str = format!("{}/webhook/rule/rotateSecret", configuration.base_path);
     let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
 
     if let Some(ref user_agent) = configuration.user_agent {
@@ -441,12 +414,92 @@ pub async fn show_webhook_rule(configuration: &configuration::Configuration, web
         }
     } else {
         let content = resp.text().await?;
+        let entity: Option<RotateWebhookSecretError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent { status, content, entity }))
+    }
+}
+
+pub async fn show_webhook_delivery(configuration: &configuration::Configuration, webhook_delivery_parameters: models::WebhookDeliveryParameters) -> Result<models::InlineObject7, Error<ShowWebhookDeliveryError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_body_webhook_delivery_parameters = webhook_delivery_parameters;
+
+    let uri_str = format!("{}/webhook/delivery/show", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_webhook_delivery_parameters);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject7`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject7`")))),
+        }
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<ShowWebhookDeliveryError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent { status, content, entity }))
+    }
+}
+
+pub async fn show_webhook_rule(configuration: &configuration::Configuration, webhook_rule_parameters: models::WebhookRuleParameters) -> Result<models::InlineObject6, Error<ShowWebhookRuleError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_body_webhook_rule_parameters = webhook_rule_parameters;
+
+    let uri_str = format!("{}/webhook/rule/show", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_webhook_rule_parameters);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
+        }
+    } else {
+        let content = resp.text().await?;
         let entity: Option<ShowWebhookRuleError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent { status, content, entity }))
     }
 }
 
-pub async fn test_webhook_rule(configuration: &configuration::Configuration, test_webhook_rule_parameters: models::TestWebhookRuleParameters) -> Result<models::InlineObject6, Error<TestWebhookRuleError>> {
+pub async fn test_webhook_rule(configuration: &configuration::Configuration, test_webhook_rule_parameters: models::TestWebhookRuleParameters) -> Result<models::InlineObject7, Error<TestWebhookRuleError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_test_webhook_rule_parameters = test_webhook_rule_parameters;
 
@@ -476,8 +529,8 @@ pub async fn test_webhook_rule(configuration: &configuration::Configuration, tes
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject7`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject7`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -486,7 +539,7 @@ pub async fn test_webhook_rule(configuration: &configuration::Configuration, tes
     }
 }
 
-pub async fn update_webhook_rule(configuration: &configuration::Configuration, create_webhook_rule_parameters: models::CreateWebhookRuleParameters) -> Result<models::InlineObject4, Error<UpdateWebhookRuleError>> {
+pub async fn update_webhook_rule(configuration: &configuration::Configuration, create_webhook_rule_parameters: models::CreateWebhookRuleParameters) -> Result<models::InlineObject6, Error<UpdateWebhookRuleError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_create_webhook_rule_parameters = create_webhook_rule_parameters;
 
@@ -516,8 +569,8 @@ pub async fn update_webhook_rule(configuration: &configuration::Configuration, c
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject4`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject4`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject6`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject6`")))),
         }
     } else {
         let content = resp.text().await?;

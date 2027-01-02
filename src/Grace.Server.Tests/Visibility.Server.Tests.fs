@@ -1173,13 +1173,12 @@ module private VisibilityDelivery =
                     Url = url,
                     UrlSafety = OutboundUrlSafety.LocalUnsafeDevOnly,
                     AcknowledgeUnsafeLocalDevelopment = true,
-                    SigningSecretVersion = "test-secret-v1",
                     CorrelationId = generateCorrelationId ()
                 )
 
             let! result = admin.PostAsync("/webhook/rule/create", createJsonContent create)
-            let! rule = VisibilityBaseline.readAsync<WebhookRule> "Create receiver rule" result
-            return string rule.WebhookRuleId
+            let! rule = VisibilityBaseline.readAsync<WebhookRuleSecret> "Create receiver rule" result
+            return string rule.Rule.WebhookRuleId
         }
 
     /// Apply the set and read its terminal Reference through the authorized event route.

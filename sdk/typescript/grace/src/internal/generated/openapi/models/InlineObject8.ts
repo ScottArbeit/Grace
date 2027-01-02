@@ -13,13 +13,13 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { ArtifactDeletionResult } from './ArtifactDeletionResult.js';
+import type { WebhookDelivery } from './WebhookDelivery.js';
 import {
-    ArtifactDeletionResultFromJSON,
-    ArtifactDeletionResultFromJSONTyped,
-    ArtifactDeletionResultToJSON,
-    ArtifactDeletionResultToJSONTyped,
-} from './ArtifactDeletionResult.js';
+    WebhookDeliveryFromJSON,
+    WebhookDeliveryFromJSONTyped,
+    WebhookDeliveryToJSON,
+    WebhookDeliveryToJSONTyped,
+} from './WebhookDelivery.js';
 
 /**
  *
@@ -29,10 +29,10 @@ import {
 export interface InlineObject8 {
     /**
      *
-     * @type {ArtifactDeletionResult}
+     * @type {Array<WebhookDelivery>}
      * @memberof InlineObject8
      */
-    ReturnValue?: ArtifactDeletionResult;
+    ReturnValue?: Array<WebhookDelivery>;
     /**
      *
      * @type {Date}
@@ -70,7 +70,7 @@ export function InlineObject8FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : ArtifactDeletionResultFromJSON(json['ReturnValue']),
+        'ReturnValue': json['ReturnValue'] == null ? undefined : ((json['ReturnValue'] as Array<any>).map(WebhookDeliveryFromJSON)),
         'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
         'Properties': json['Properties'] == null ? undefined : json['Properties'],
@@ -88,7 +88,7 @@ export function InlineObject8ToJSONTyped(value?: InlineObject8 | null, ignoreDis
 
     return {
 
-        'ReturnValue': ArtifactDeletionResultToJSON(value['ReturnValue']),
+        'ReturnValue': value['ReturnValue'] == null ? undefined : ((value['ReturnValue'] as Array<any>).map(WebhookDeliveryToJSON)),
         'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],

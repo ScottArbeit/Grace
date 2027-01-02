@@ -33,6 +33,7 @@ module OutboundUrlSafety =
         | HostRequired
         | LocalTargetRequiresDevelopmentAcknowledgement
         | UnsafeHostRejected of string
+        | HostLookupFailed
 
     /// Represents validation request used by Grace Server APIs and background services.
     type ValidationRequest =
@@ -176,11 +177,7 @@ module OutboundUrlSafety =
         let normalizedAddress = normalizeAddress address
 
         match normalizedAddress.AddressFamily with
-        | Net.Sockets.AddressFamily.InterNetwork when
-            address.IsIPv4MappedToIPv6
-            && isUnsafeIPv6Address address
-            ->
-            true
+        | Net.Sockets.AddressFamily.InterNetwork when address.IsIPv4MappedToIPv6 && isUnsafeIPv6Address address -> true
         | Net.Sockets.AddressFamily.InterNetwork -> isUnsafeIPv4Address normalizedAddress
         | Net.Sockets.AddressFamily.InterNetworkV6 -> isUnsafeIPv6Address normalizedAddress
         | _ -> true
@@ -196,21 +193,21 @@ module OutboundUrlSafety =
         |> Array.map normalizeAddress
         |> Array.distinctBy (fun address -> address.ToString())
 
-    /// Validates validate resolved addresses inputs before server processing continues.
-    let private validateResolvedAddresses host (addresses: IPAddress array) =
+    /// Reject an empty answer or any answer containing a blocked address.
+    let private validateResolvedAddresses (addresses: IPAddress array) =
         if isNull addresses || addresses.Length = 0 then
-            Error(UnsafeHostRejected host)
+            Error HostLookupFailed
         else
             match addresses |> Array.tryFind isUnsafeAddress with
             | Some address -> Error(UnsafeHostRejected(addressForFailure address))
             | None -> Ok(normalizeAddresses addresses)
 
-    /// Validates validate resolved host inputs before server processing continues.
+    /// Distinguish an unavailable lookup from an invalid host without accepting either.
     let private validateResolvedHost (resolver: HostAddressResolver) host =
         try
-            resolver host |> validateResolvedAddresses host
+            resolver host |> validateResolvedAddresses
         with
-        | :? Net.Sockets.SocketException -> Error(UnsafeHostRejected host)
+        | :? Net.Sockets.SocketException -> Error HostLookupFailed
         | :? ArgumentException -> Error(UnsafeHostRejected host)
 
     /// Determines whether exact permitted loopback address.
@@ -241,23 +238,19 @@ module OutboundUrlSafety =
     /// Validates validate local development target inputs before server processing continues.
     let private validateLocalDevelopmentTarget (isDevelopmentHostEnvironment: bool) (configuration: IConfiguration) (request: ValidationRequest) (uri: Uri) =
         if
-            not
-                (
-                    isDevelopmentHostEnvironment
-                    && isUnsafeLocalDevelopmentEnabled configuration
-                    && request.AcknowledgeUnsafeLocalDevelopment
-                )
+            not (
+                isDevelopmentHostEnvironment
+                && isUnsafeLocalDevelopmentEnabled configuration
+                && request.AcknowledgeUnsafeLocalDevelopment
+            )
         then
             Error LocalTargetRequiresDevelopmentAcknowledgement
-        elif uri.Scheme <> Uri.UriSchemeHttp
-             && uri.Scheme <> Uri.UriSchemeHttps then
+        elif uri.Scheme <> Uri.UriSchemeHttp && uri.Scheme <> Uri.UriSchemeHttps then
             Error(UnsupportedScheme uri.Scheme)
         elif isPermittedUnsafeLocalHost uri then
             match tryParseIPAddress uri.Host with
             | Some address -> Ok [| normalizeAddress address |]
-            | None ->
-                Ok [| IPAddress.Parse("127.0.0.1")
-                      IPAddress.IPv6Loopback |]
+            | None -> Ok [| IPAddress.Parse("127.0.0.1"); IPAddress.IPv6Loopback |]
         else
             Error(UnsafeHostRejected uri.Host)
 
@@ -271,8 +264,7 @@ module OutboundUrlSafety =
 
             if not (Uri.TryCreate(trimmedUrl, UriKind.Absolute, &uri)) then
                 Error InvalidUri
-            elif uri.Scheme <> Uri.UriSchemeHttp
-                 && uri.Scheme <> Uri.UriSchemeHttps then
+            elif uri.Scheme <> Uri.UriSchemeHttp && uri.Scheme <> Uri.UriSchemeHttps then
                 Error(UnsupportedScheme uri.Scheme)
             elif not (String.IsNullOrEmpty uri.UserInfo) then
                 Error EmbeddedCredentialsRejected
@@ -301,8 +293,7 @@ module OutboundUrlSafety =
 
     /// Validates validate redirect inputs before server processing continues.
     let validateRedirect (hostEnvironment: IHostEnvironment) (configuration: IConfiguration) (original: ValidatedOutboundUrl) (redirectUri: Uri) =
-        if isNull redirectUri
-           || not redirectUri.IsAbsoluteUri then
+        if isNull redirectUri || not redirectUri.IsAbsoluteUri then
             Error InvalidUri
         else
             validate
@@ -383,9 +374,7 @@ module OutboundUrlSafety =
             if String.IsNullOrEmpty query then
                 String.Empty
             else
-                query
-                    .TrimStart('?')
-                    .Split([| '&'; ';' |], StringSplitOptions.None)
+                query.TrimStart('?').Split([| '&'; ';' |], StringSplitOptions.None)
                 |> Array.map (fun part ->
                     let separator = part.IndexOf('=')
                     let name = if separator < 0 then part else part.Substring(0, separator)
@@ -439,7 +428,8 @@ module OutboundUrlSafety =
             if String.IsNullOrWhiteSpace keyId then
                 invalidArg (nameof keyId) "A key id or secret version is required for outbound signing."
 
-            if isNull payload then nullArg (nameof payload)
+            if isNull payload then
+                nullArg (nameof payload)
 
             let payloadHash = sha256Hex payload
             let material = $"{requestId.Trim()}.{timestamp.Trim()}.{keyId.Trim()}.{payloadHash}"

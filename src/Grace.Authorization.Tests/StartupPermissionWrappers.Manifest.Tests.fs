@@ -134,6 +134,7 @@ type StartupPermissionWrapperManifestTests() =
                 "requireWebhookRuleManage", one Operation.WebhookManage ResourceKind.Repository
                 "requireWebhookRuleShow", one Operation.WebhookManage ResourceKind.Repository
                 "requireWebhookRuleUpdate", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleRotateSecret", one Operation.WebhookManage ResourceKind.Repository
                 "requireWebhookRuleEnable", one Operation.WebhookManage ResourceKind.Repository
                 "requireWebhookRuleDisable", one Operation.WebhookManage ResourceKind.Repository
                 "requireWebhookRuleDelete", one Operation.WebhookManage ResourceKind.Repository

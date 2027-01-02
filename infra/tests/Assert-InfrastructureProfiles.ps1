@@ -91,6 +91,10 @@ foreach ($template in @($productionTemplate, $containerAppModule)) {
     Assert-Pattern $template '(?m)^@secure\(\)\s+@minLength\(44\)\s+param libraryTokenSecret string\s*$' 'Require a secure Library token secret without a default.'
     Assert-PatternAbsent $template '(?im)^output.*libraryTokenSecret' 'Never output the Library token secret.'
 }
+Assert-Pattern $productionTemplate 'webhookEncryptionKeySecretUrl:\s*webhookEncryptionKeySecretUrl' 'Forward the existing Key Vault secret URL to the app module.'
+Assert-Pattern $containerAppModule "name:\s*'webhook-encryption-key'\s*keyVaultUrl:\s*webhookEncryptionKeySecretUrl\s*identity:\s*identityId\s*\}" 'Resolve the webhook encryption key with the Grace Server identity.'
+Assert-Pattern $containerAppModule "name:\s*'Grace__Webhooks__EncryptionKey',\s*secretRef:\s*'webhook-encryption-key'\s*\}" 'Inject the key by secret reference.'
+Assert-PatternAbsent $containerAppModule "name:\s*'Grace__Webhooks__EncryptionKey',\s*value:" 'Never inline the webhook encryption key.'
 Assert-Pattern $productionTemplate 'libraryTokenSecret:\s*libraryTokenSecret' 'Pass the Library secret to the app module.'
 Assert-Pattern $containerAppModule "secrets:\s*\[\s*\{\s*name:\s*'library-token-secret'\s*value:\s*libraryTokenSecret\s*\}" 'Store the Library secret in Container Apps.'
 Assert-Pattern $containerAppModule "name:\s*'grace__libraries__token_secret',\s*secretRef:\s*'library-token-secret'\s*\}" 'Reference the Library secret in the environment.'

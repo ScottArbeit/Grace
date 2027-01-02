@@ -141,9 +141,9 @@ module WebhookApprovalCommandTests =
 
         output |> should contain $"grace approval request approve --request {requestId}"
 
-    /// Verifies that json output redacts webhook destination and signing secret version.
+    /// Verifies that json output redacts webhook destination and shows the public signing version.
     [<Test>]
-    let ``json output redacts webhook destination and signing secret version`` () =
+    let ``json output redacts webhook destination and shows the public signing version`` () =
         let secretUrl = "https://example.test/webhook?sig=secret-token"
         let secretVersion = "kv-secret-version"
 
@@ -176,7 +176,7 @@ module WebhookApprovalCommandTests =
 
         output |> should not' (contain secretUrl)
         output |> should not' (contain "secret-token")
-        output |> should not' (contain secretVersion)
+        output |> should contain secretVersion
         output |> should contain "Safety"
 
         let listOutput =
@@ -185,7 +185,18 @@ module WebhookApprovalCommandTests =
                 |> ignore)
 
         listOutput |> should not' (contain secretUrl)
-        listOutput |> should not' (contain secretVersion)
+        listOutput |> should contain secretVersion
+        let once = { Rule = rule; SigningSecret = "inert-once" }
+
+        let issued =
+            captureOutput (fun () ->
+                Common.renderOutput parseResult (Ok(GraceReturnValue.Create once "corr"))
+                |> ignore)
+
+        issued |> should contain "inert-once"
+        issued |> should not' (contain "secret-token")
+        output |> should not' (contain "inert-once")
+        listOutput |> should not' (contain "inert-once")
 
     /// Verifies that json output redacts approval policy notification url.
     [<Test>]

@@ -21,6 +21,7 @@ import json
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
+from grace_sdk._generated.openapi.models.artifact_deletion_result import ArtifactDeletionResult
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -29,7 +30,7 @@ class InlineObject9(BaseModel):
     """
     InlineObject9
     """ # noqa: E501
-    return_value: Optional[StrictStr] = Field(default=None, alias="ReturnValue")
+    return_value: Optional[ArtifactDeletionResult] = Field(default=None, alias="ReturnValue")
     event_time: Optional[datetime] = Field(default=None, alias="EventTime")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     properties: Optional[Dict[str, StrictStr]] = Field(default=None, alias="Properties")
@@ -74,6 +75,9 @@ class InlineObject9(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # override the default output from pydantic by calling `to_dict()` of return_value
+        if self.return_value:
+            _dict['ReturnValue'] = self.return_value.to_dict()
         return _dict
 
     @classmethod
@@ -86,7 +90,7 @@ class InlineObject9(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReturnValue": obj.get("ReturnValue"),
+            "ReturnValue": ArtifactDeletionResult.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
             "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),
             "Properties": obj.get("Properties")
