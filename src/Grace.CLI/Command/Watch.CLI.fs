@@ -7132,6 +7132,13 @@ module Watch =
             let! decision = currentBranchMaterializationDecision clients current payload
 
             match decision.Reason with
+            // Switch can publish a Save before applying its selected Reference. Even a same-root
+            // Watch completion advances the SQLite revision Switch just sealed. Leave the cursor
+            // unacknowledged so the next replay revalidates the event against the selected root.
+            | LatestCurrentBranchReferenceDecisionReason.SameRoot when
+                File.Exists(Grace.CLI.Command.Branch.branchSwitchWorkflowLeaseFileName (updateInProgressFileName ()))
+                ->
+                return waitForBlockedState decision "Branch switch is in progress" false
             | reason when shouldApplyDecision reason ->
                 let! inspection = clients.InspectLocalStatus()
 
