@@ -4383,7 +4383,9 @@ type ReferenceRevealSiloTests() =
             Task.FromResult(Resource.Branch(ownerId, organizationId, repositoryId, branchId)))
         >=> Grace.Server.Branch.RevealReference
 
-    /// The author reveals their accepted terminal while another contributor's newer accepted terminal stays private.
+    /// The author reveals their accepted terminal while another contributor's newer accepted terminal stays private. That
+    /// contributor's Reveal is then stale, so their set recomputes in place against the revealed terminal; applied and
+    /// revealed again, its new terminal becomes current (Decision 25A).
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AuthorRevealsAcceptedTerminalWithoutDisclosingOtherPrivateWork() =
         task {
@@ -4461,11 +4463,35 @@ type ReferenceRevealSiloTests() =
                 let promotionSetId = Guid.NewGuid()
                 let root = Guid.NewGuid()
 
+                // The input Promotion a recompute reads, on the contributor's own Branch.
+                let input =
+                    (RecordedReferenceStorage.storedRow
+                        { ReferenceDto.Default with
+                            ReferenceId = Guid.NewGuid()
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = repositoryId
+                            BranchId = Guid.NewGuid()
+                            DirectoryId = root
+                            Sha256Hash = Sha256Hash $"input-sha256-{creator}"
+                            Blake3Hash = Blake3Hash $"input-blake3-{creator}"
+                            ReferenceType = ReferenceType.Promotion
+                            ReferenceText = ReferenceText $"input {creator}"
+                            CreatedAt = getCurrentInstant().Minus(Duration.FromMinutes 30L)
+                        })
+                        .State
+
+                let inputReference =
+                    input
+                    |> Array.fold (fun dto event -> ReferenceDto.UpdateDto event dto) ReferenceDto.Default
+
+                silo.Storage.Seed(referenceGrainId inputReference.ReferenceId, List<ReferenceEvent>(input))
+
                 let step =
                     {
                         StepId = Guid.NewGuid()
                         Order = 0
-                        OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = root }
+                        OriginalPromotion = { BranchId = inputReference.BranchId; ReferenceId = inputReference.ReferenceId; DirectoryVersionId = root }
                         OriginalBasePromotionReferenceId = earlier.ReferenceId
                         OriginalBaseDirectoryVersionId = earlier.DirectoryId
                         ComputedAgainstBaseDirectoryVersionId = earlier.DirectoryId
@@ -4575,6 +4601,8 @@ type ReferenceRevealSiloTests() =
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult root)
                     | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| root |]))
+                    // A recompute saves the merged root it computed.
+                    | "Handle" -> box (Task.FromResult(Ok(GraceReturnValue.Create "created" "directory-created"): GraceResult<string>))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let repositoryGrain =
@@ -4829,6 +4857,57 @@ type ReferenceRevealSiloTests() =
                             let! readerStale = observe "reader"
                             Assert.That(readerStale.Branch.LatestPromotion.ReferenceId, Is.EqualTo(named.TerminalId))
 
+                            // Decision 25A: "Stale Reveal recomputes in the same PromotionSet against current public Promotion,
+                            // no new Set." The refusal carries the recompute's answer. The same set's history keeps its first
+                            // Apply, then recomputes against the revealed terminal, the Branch's current public Promotion.
+                            let staleError = deserialize<GraceError> staleBody
+                            Assert.That(staleError.Properties.ContainsKey "Recompute", Is.True, staleBody)
+
+                            let setEvents (id: PromotionSetId) =
+                                silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(promotionSetGrainId id)
+                                |> Option.map (fun events -> events |> Seq.map (fun item -> item.Event) |> Seq.toList)
+                                |> Option.defaultValue []
+
+                            let reopenedEvents = setEvents unrelated.PromotionSetId
+
+                            let firstApply =
+                                reopenedEvents
+                                |> List.findIndex (function
+                                    | PromotionSetEventType.Applied id -> id = unrelated.TerminalId
+                                    | _ -> false)
+
+                            let sinceFirstApply = reopenedEvents |> List.skip (firstApply + 1)
+
+                            Assert.That(
+                                sinceFirstApply
+                                |> List.exists (function
+                                    | PromotionSetEventType.RecomputeStarted id -> id = named.TerminalId
+                                    | _ -> false),
+                                Is.True,
+                                $"%A{sinceFirstApply}"
+                            )
+
+                            Assert.That(
+                                sinceFirstApply
+                                |> List.exists (function
+                                    | PromotionSetEventType.StepsUpdated(_, id) -> id = named.TerminalId
+                                    | _ -> false),
+                                Is.True,
+                                $"%A{sinceFirstApply}"
+                            )
+
+                            let! (reopened: PromotionSetDto) =
+                                read
+                                    services
+                                    "other"
+                                    Grace.Server.PromotionSet.Get
+                                    (PromotionSet.GetPromotionSetParameters(PromotionSetId = string unrelated.PromotionSetId))
+
+                            Assert.That(reopened.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                            Assert.That(reopened.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some named.TerminalId))
+                            // Validations and approvals are kept per computation, so the recomputed steps need their own.
+                            Assert.That(reopened.StepsComputationAttempt, Is.GreaterThan(accepted.UnrelatedSet.StepsComputationAttempt))
+
                             // An interrupted private Apply saved its terminal Reference but never stored Applied. Its author's
                             // Reveal is refused until that Apply finishes, so the terminal can't become Public without also
                             // becoming the Branch's current Promotion.
@@ -4887,6 +4966,50 @@ type ReferenceRevealSiloTests() =
                             Assert.That((deserialize<GraceError> pendingBody).Error, Is.EqualTo(Grace.Actors.Branch.UnappliedTerminalReveal))
                             Assert.That(storedEvents pending.TerminalId, Is.EqualTo(pendingEvents))
                             Assert.That(publicationWrites.Value, Is.EqualTo(1))
+
+                            // The reopened set is applied again, privately and with no publication write, to a new terminal
+                            // computed against the revealed one. Its author reveals that terminal, which becomes current in one
+                            // write. The first terminal stays private and unchanged.
+                            let! reapplyStatus, reapplyBody =
+                                post
+                                    services
+                                    "reviewer"
+                                    Grace.Server.PromotionSet.Apply
+                                    (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string unrelated.PromotionSetId))
+
+                            Assert.That(reapplyStatus, Is.EqualTo(200), reapplyBody)
+                            Assert.That(publicationWrites.Value, Is.EqualTo(1), "A private Apply writes no publication record.")
+
+                            let recomputedTerminal =
+                                Grace.Actors.PromotionSet.buildPromotionReferenceId unrelated.PromotionSetId named.TerminalId reopened.Steps.Head true
+
+                            Assert.That(recomputedTerminal, Is.Not.EqualTo(unrelated.TerminalId))
+
+                            Assert.That(setEvents unrelated.PromotionSetId |> List.last, Is.EqualTo(PromotionSetEventType.Applied recomputedTerminal))
+
+                            let! (recomputedReveal: ReferenceDto) =
+                                read
+                                    services
+                                    "other"
+                                    revealRoute
+                                    (Branch.RevealReferenceParameters(
+                                        BranchId = string branchId,
+                                        ReferenceId = recomputedTerminal,
+                                        OperationId = "reveal-recomputed",
+                                        Reason = "accepted again"
+                                    ))
+
+                            Assert.That(recomputedReveal.Visibility, Is.EqualTo(ResourceVisibility.Public))
+                            Assert.That(publicationWrites.Value, Is.EqualTo(2))
+
+                            Assert.That(
+                                publication (),
+                                Is.EqualTo(Some({ Current = recomputedTerminal; Base = named.TerminalId }: Grace.Actors.Branch.PromotionPublication))
+                            )
+
+                            Assert.That(storedEvents unrelated.TerminalId, Is.EqualTo(staleBefore), "The first terminal stays private and unchanged.")
+                            let! readerRecomputed = observe "reader"
+                            Assert.That(readerRecomputed.Branch.LatestPromotion.ReferenceId, Is.EqualTo(recomputedTerminal))
 
                             TestContext.Out.WriteLine(
                                 $"earlier={earlier.ReferenceId} revealed={named.TerminalId} events={namedBefore.Length}->{namedAfter.Length}; reader listed {readerBefore.Listed.Length}->{readerAfter.Listed.Length}, latest {readerBefore.Branch.LatestPromotion.ReferenceId}->{readerAfter.Branch.LatestPromotion.ReferenceId}; unrelated={unrelated.TerminalId} still private"

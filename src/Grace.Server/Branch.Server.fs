@@ -4691,16 +4691,48 @@ module Branch =
 
                                 /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
                                 /// A PromotionSet terminal's Reveal can publish it, so the Branch runs it in its own turn (Decision 34R2A).
+                                /// The Branch refuses a stale terminal without storing anything. The same PromotionSet then recomputes
+                                /// against the current Promotion (Decision 25A), outside the Branch turn that its recompute reads, and
+                                /// the refusal carries the recompute's answer.
                                 let executeReveal () =
                                     task {
-                                        match!
-                                            if (tryGetTerminalPromotionSetForReveal referenceDto).IsSome then
-                                                branchActorProxy.RevealPromotion(parameters.ReferenceId, parameters.OperationId, parameters.Reason, metadata)
-                                            else
+                                        let promotionSetId = tryGetTerminalPromotionSetForReveal referenceDto
+
+                                        let! revealed =
+                                            match promotionSetId with
+                                            | Some setId ->
+                                                task {
+                                                    match!
+                                                        branchActorProxy.RevealPromotion(
+                                                            parameters.ReferenceId,
+                                                            parameters.OperationId,
+                                                            parameters.Reason,
+                                                            metadata
+                                                        )
+                                                    with
+                                                    | Error error when error.Error = Grace.Actors.Branch.StaleTerminalReveal ->
+                                                        let promotionSetActorProxy =
+                                                            Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy setId repositoryId correlationId
+
+                                                        let recomputeMetadata = EventMetadata.New correlationId revealPrincipal
+
+                                                        let! recomputed =
+                                                            promotionSetActorProxy.Recompute (Some "The revealed terminal is stale.") recomputeMetadata
+
+                                                        let answer =
+                                                            match recomputed with
+                                                            | Ok returnValue -> returnValue.ReturnValue
+                                                            | Error recomputeError -> recomputeError.Error
+
+                                                        return Error(error.enhance ("Recompute", answer))
+                                                    | result -> return result
+                                                }
+                                            | None ->
                                                 referenceActorProxy.Handle
                                                     (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
                                                     metadata
-                                        with
+
+                                        match revealed with
                                         | Ok revealReturnValue ->
                                             let graceReturnValue =
                                                 (GraceReturnValue.Create revealReturnValue.ReturnValue correlationId)

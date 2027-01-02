@@ -538,10 +538,11 @@ module Branch =
     let PublicationPending = "Another publication to this Branch hasn't finished. Retry that publication, or try again later."
 
     /// The refusal for revealing a private PromotionSet's terminal that wasn't computed against the Branch's current
-    /// Promotion. Publishing it would replace that Promotion with work that never saw it.
+    /// Promotion. Publishing it would replace that Promotion with work that never saw it. The Reveal route then recomputes
+    /// the same set against the current Promotion (Decision 25A).
     [<Literal>]
     let StaleTerminalReveal =
-        "The receiving Branch's current Promotion changed after this PromotionSet was applied, so its terminal can't be revealed as the Branch's Promotion."
+        "The receiving Branch's current Promotion changed after this PromotionSet was applied, so its terminal can't be revealed. The PromotionSet is recomputed against the current Promotion: apply it again, then reveal its new terminal."
 
     /// The refusal for revealing a private PromotionSet's terminal before the set's Applied event names it. Revealed
     /// early, it would be Public without ever becoming the Branch's current Promotion.
