@@ -571,6 +571,41 @@ module HelpDoesNotReadConfigTests =
             graceIds.HasRepository |> should equal false
             graceIds.HasBranch |> should equal false)
 
+    /// Checks that the assignment table prints the principal, role and source text literally.
+    [<TestCase("Normal", "", "Club[Oak]")>]
+    [<TestCase("Verbose", "Team[Blue]%20East", "Club[Oak] (Team[Blue]%20East)")>]
+    let ``authorize show preserves brackets in role assignments`` (mode: string, detail: string, expectedSource: string) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    mode
+                    "authorize"
+                    "show"
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let assignment: Grace.Types.Authorization.RoleAssignment =
+            {
+                Principal = { PrincipalType = Grace.Types.Authorization.PrincipalType.User; PrincipalId = "Mira[West]" }
+                Scope = Grace.Types.Authorization.Scope.System
+                RoleId = "Reader[Maple]"
+                Source = "Club[Oak]"
+                SourceDetail = if detail = "" then None else Some detail
+                CreatedAt = NodaTime.Instant.FromUnixTimeSeconds 0L
+            }
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+                Access.renderAssignments parseResult [ assignment ])
+
+        output |> should contain "User:Mira[West]"
+        output |> should contain "Reader[Maple]"
+        output |> should contain expectedSource
+
     /// Verifies that a system permission preflight does not require repository-local Grace configuration.
     [<Test>]
     let ``authz check system scope does not require graceconfig`` () =
