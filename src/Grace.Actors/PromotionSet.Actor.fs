@@ -993,6 +993,21 @@ module PromotionSet =
                         return Ok(outcome, file)
         }
 
+    /// Decision 34R1A: a stored ApplyStarted at the tail of a Running set with computed steps is an Apply that stopped
+    /// before it recorded Applied or ApplyFailed. Returns that Apply's correlation. An interrupted Recompute leaves its
+    /// steps Computing, so it never matches. A live Apply holds the grain's turn, so it is never seen here, and a write
+    /// with an unknown outcome retires the activation, so the events here are the stored ones.
+    let internal interruptedApply (events: seq<StoredPromotionSetEvent>) (dto: PromotionSetDto) =
+        if
+            dto.Status = PromotionSetStatus.Running
+            && dto.StepsComputationStatus = StepsComputationStatus.Computed
+        then
+            match Seq.tryLast events with
+            | Some { Event = PromotionSetEventType.ApplyStarted; Metadata = started } -> Some started.CorrelationId
+            | _ -> Option.None
+        else
+            Option.None
+
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
@@ -1000,11 +1015,18 @@ module PromotionSet =
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
         =
+        let resumable =
+            match promotionSetCommand with
+            | PromotionSetCommand.Apply _ -> interruptedApply existingEvents currentPromotionSetDto
+            | _ -> Option.None
+
         if alreadyApplied currentPromotionSetDto existingEvents promotionSetCommand then
             Ok promotionSetCommand
         elif
-            existingEvents
-            |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId)
+            // Only the unfinished Apply itself may repeat its correlation.
+            resumable <> Some eventMetadata.CorrelationId
+            && existingEvents
+               |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId)
         then
             Error(GraceError.Create "Duplicate correlation ID for PromotionSet command." eventMetadata.CorrelationId)
         else
@@ -1014,7 +1036,7 @@ module PromotionSet =
             | PromotionSetCommand.CreatePromotionSet _ -> Ok promotionSetCommand
             | _ when currentPromotionSetDto.PromotionSetId = PromotionSetId.Empty ->
                 Error(GraceError.Create "PromotionSet does not exist." eventMetadata.CorrelationId)
-            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running ->
+            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running && resumable.IsNone ->
                 Error(GraceError.Create "PromotionSet is already running." eventMetadata.CorrelationId)
             | PromotionSetCommand.RecomputeStepsIfStale _ when
                 currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
@@ -3601,9 +3623,20 @@ module PromotionSet =
                         if preconditionError.IsSome then
                             return Error preconditionError.Value
                         else
-                            match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                            // Decision 34R1A: a resumed Apply keeps its stored start. A Recompute above replaced it.
+                            let! started =
+                                if (interruptedApply state.State promotionSetDto).IsSome then
+                                    Task.FromResult(Ok())
+                                else
+                                    task {
+                                        match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                                        | Ok _ -> return Ok()
+                                        | Error graceError -> return Error graceError
+                                    }
+
+                            match started with
                             | Error graceError -> return Error graceError
-                            | Ok _ ->
+                            | Ok() ->
                                 let createdReferences = List<ReferenceDto>()
 
                                 let orderedSteps = promotionSetDto.Steps |> List.sortBy (fun step -> step.Order)

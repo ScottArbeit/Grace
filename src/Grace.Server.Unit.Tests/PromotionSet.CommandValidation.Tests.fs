@@ -349,6 +349,39 @@ type PromotionSetCommandValidationTests() =
         | Ok _ -> Assert.Fail("Expected duplicate correlation ID validation to fail.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
 
+    /// Decision 34R1A: an Apply that stopped after ApplyStarted with computed steps can be applied again, even under its
+    /// own correlation. No other command may reuse that correlation, and an interrupted Recompute is still refused.
+    [<Test>]
+    member _.OnlyAnInterruptedApplyWithComputedStepsCanBeAppliedAgain() =
+        let started: PromotionSet.StoredPromotionSetEvent list =
+            [
+                {
+                    Event = PromotionSetEventType.ApplyStarted
+                    Metadata = createMetadata "corr-stopped-apply"
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
+                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                }
+            ]
+
+        let validate status computation command correlationId =
+            PromotionSet.validateCommandForState started (existingPromotionSet status computation) command (createMetadata correlationId)
+
+        let apply = PromotionSetCommand.Apply([], Option.None)
+
+        for correlationId in [ "corr-resume"; "corr-stopped-apply" ] do
+            let result = validate PromotionSetStatus.Running StepsComputationStatus.Computed apply correlationId
+            Assert.That(Result.isOk result, Is.True, $"{correlationId}: {result}")
+
+        match
+            validate PromotionSetStatus.Running StepsComputationStatus.Computed (PromotionSetCommand.RecomputeStepsIfStale Option.None) "corr-stopped-apply"
+        with
+        | Ok _ -> Assert.Fail("Only the stopped Apply may repeat its correlation.")
+        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
+
+        match validate PromotionSetStatus.Running StepsComputationStatus.Computing apply "corr-resume" with
+        | Ok _ -> Assert.Fail("A Running set without computed steps must not be applied again.")
+        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
+
     /// Verifies that approval Policy Selection Uses Deterministic Matching Order.
     [<Test>]
     member _.ApprovalPolicySelectionUsesDeterministicMatchingOrder() =

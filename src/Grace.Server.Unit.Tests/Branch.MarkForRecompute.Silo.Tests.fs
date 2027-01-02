@@ -2995,9 +2995,15 @@ type BranchMarkForRecomputeSiloTests() =
 
     /// A three-step Apply stops after its first step Reference, or after its terminal Reference but before Applied is
     /// stored. From that point the set's grain stores nothing more, as when its process stops. After both actors
-    /// reactivate, readers still see the earlier Promotion, and a manual Apply finishes with one terminal Reference.
-    [<TestCase("first Reference"); TestCase("terminal Reference"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ApplyStoppedAfterAReferenceFinishesOnRetryOnceActorsReactivate(stop: string) =
+    /// reactivate, readers still see the earlier Promotion. A manual Apply, with a new correlation or the stopped Apply's
+    /// own, resumes it (Decision 34R1A): it reuses every saved Reference ID and stores only Applied.
+    [<TestCase("first Reference", "new");
+      TestCase("terminal Reference", "new");
+      TestCase("first Reference", "original");
+      TestCase("terminal Reference", "original");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyStoppedAfterAReferenceFinishesOnRetryOnceActorsReactivate(stop: string, correlation: string) =
         let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
 
         fixture.Run(
@@ -3055,6 +3061,8 @@ type BranchMarkForRecomputeSiloTests() =
 
                     Assert.That(firstAttempt.Length, Is.EqualTo(if stop = "first Reference" then 1 else 3))
                     Assert.That(fixture.AppliedEvents(), Is.Empty)
+                    let stoppedEvents = fixture.StoredEvents
+                    Assert.That(Array.last stoppedEvents, Is.EqualTo(ApplyStarted))
 
                     // Collect every idle activation so the next calls load the PromotionSet and Branch from storage.
                     let loaded = ConcurrentQueue<GrainId>()
@@ -3071,9 +3079,12 @@ type BranchMarkForRecomputeSiloTests() =
                     Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
                     Assert.That(latest.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
                     Assert.That(fixture.Queued(), Is.EqualTo([ fixture.AppliedSetId; fixture.OtherSetId ]))
+                    Assert.That(reloaded.Status, Is.EqualTo(PromotionSetStatus.Running))
                     TestContext.Out.WriteLine($"stop={stop} reactivated status={reloaded.Status} references={firstAttempt.Length}")
 
-                    let! retry = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "retry" "apply-reviewer")
+                    let retryCorrelation = if correlation = "original" then applyCorrelation else "retry"
+
+                    let! retry = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New retryCorrelation "apply-reviewer")
                     TestContext.Out.WriteLine($"stop={stop} retry={serialize retry}")
 
                     match retry with
@@ -3089,7 +3100,7 @@ type BranchMarkForRecomputeSiloTests() =
                         |> Array.distinct
 
                     Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
-                    Assert.That((fixture.AppliedEvents() |> Seq.exactlyOne).Event, Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId))
+                    Assert.That(fixture.StoredEvents, Is.EqualTo(Array.append stoppedEvents [| Applied terminal.ReferenceId |]))
                     Assert.That(retried.Length, Is.EqualTo(3), "A retry reuses each step's Reference ID.")
                     Assert.That(retried[.. firstAttempt.Length - 1], Is.EqualTo(firstAttempt))
                     let! after = fixture.Branch("after").Get "after"
@@ -3097,7 +3108,79 @@ type BranchMarkForRecomputeSiloTests() =
                     Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
                     Assert.That(afterLatest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
                     Assert.That(fixture.Queued(), Is.EqualTo([ fixture.OtherSetId ]))
-                    TestContext.Out.WriteLine($"stop={stop} set={fixture.AppliedSetId} terminal={terminal.ReferenceId} reloaded={loaded.Count}")
+
+                    TestContext.Out.WriteLine(
+                        $"stop={stop} correlation={correlation} set={fixture.AppliedSetId} terminal={terminal.ReferenceId} reloaded={loaded.Count}"
+                    )
+                }
+        )
+
+    /// An Apply stops after its terminal Reference, and the receiving Branch advances before the retry. The resumed Apply
+    /// rechecks the receiving Promotion and recomputes against the newer one (Decision 34D), so nothing is published
+    /// against the old base and the set no longer stays Running. This fixture cannot compute the new steps.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StoppedApplyRecomputesAgainstANewerReceivingPromotion() =
+        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
+
+        fixture.Run(
+            TimeSpan.FromSeconds 30.,
+            gateLimit,
+            applyCorrelation,
+            fun fixture ->
+                task {
+                    let mutable stopped = false
+
+                    fixture.Storage.BeforeWrite <-
+                        fun id ->
+                            if stopped && id = fixture.AppliedGrainId then
+                                invalidOp "The applying process stopped."
+
+                    fixture.OnTerminalStored <-
+                        fun () ->
+                            stopped <- true
+                            Task.CompletedTask
+
+                    let! _ =
+                        task {
+                            try
+                                let! result = fixture.Apply()
+                                return Choice1Of2 result
+                            with ex ->
+                                return Choice2Of2 ex
+                        }
+
+                    fixture.Storage.BeforeWrite <- ignore
+                    fixture.OnTerminalStored <- fun () -> Task.CompletedTask
+                    do! fixture.CollectIdleActivations()
+                    let terminal = fixture.AppliedTerminal()
+                    let later = fixture.AdvanceBranch()
+                    do! fixture.Branch("advance").MarkForRecompute "advance"
+                    let! current = fixture.Branch("advance").Get "advance"
+                    Assert.That(current.LatestPromotion.ReferenceId, Is.EqualTo(later.ReferenceId))
+                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "r"
+                    let! reloaded = set.Get "reloaded"
+                    Assert.That(reloaded.Status, Is.EqualTo(PromotionSetStatus.Running))
+
+                    let! retry =
+                        set.Handle
+                            (PromotionSetCommand.Apply([], Option.None))
+                            { EventMetadata.New "retry" "apply-reviewer" with Timestamp = later.CreatedAt.Plus(Duration.FromSeconds 1L) }
+
+                    Assert.That(Result.isError retry, Is.True, string retry)
+                    let! final = set.Get "final"
+                    let! branch = fixture.Branch("final").Get "final"
+                    let! latest = fixture.Branch("final-latest").GetLatestPromotion "final-latest"
+                    Assert.That(final.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
+                    Assert.That(final.Status, Is.Not.EqualTo(PromotionSetStatus.Running))
+                    Assert.That(fixture.AppliedEvents(), Is.Empty)
+                    Assert.That(fixture.TerminalCount, Is.EqualTo(1), "Nothing new is published against the old base.")
+                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(later.ReferenceId))
+                    Assert.That(latest.ReferenceId, Is.EqualTo(later.ReferenceId))
+                    Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
+
+                    TestContext.Out.WriteLine(
+                        $"set={fixture.AppliedSetId} stale terminal={terminal.ReferenceId} later={later.ReferenceId} status={final.Status}"
+                    )
                 }
         )
 
