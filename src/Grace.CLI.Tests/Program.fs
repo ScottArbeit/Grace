@@ -6,6 +6,9 @@ module Program =
     [<EntryPoint>]
     let main argv =
         match argv with
+        | [| "interrupt-manifest" |] ->
+            ManifestDownloadSdkTests.CheckManifestRetry true true
+            1
         | [| "interrupt-switch"; repository; branch; previous; reference; before |] ->
             LocalStateDbTests.interruptSwitch
                 (System.Guid.Parse repository)

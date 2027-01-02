@@ -1012,7 +1012,9 @@ module BranchCommandTests =
                                 404, "text/plain", Encoding.UTF8.GetBytes(line)
 
                         let status, contentType, payload = response
-                        writeResponse stream status contentType payload
+                        // The interrupted reader has already closed the connection.
+                        if status <> 0 then
+                            writeResponse stream status contentType payload
                 with :? SocketException ->
                     ())
 
@@ -4661,7 +4663,7 @@ module BranchCommandTests =
     let private referenceDto referenceId = { ReferenceDto.Default with ReferenceId = referenceId }
 
     /// Run the built Switch in the disposable profile. Each attempt starts with the same configuration and cache.
-    let private runDownloadSwitch (configuration: GraceConfiguration) uri (destination: LocalDirectoryVersion) =
+    let private runDownloadSwitch (configuration: GraceConfiguration) uri (destination: LocalDirectoryVersion) started =
         let start =
             Diagnostics.ProcessStartInfo(
                 "dotnet",
@@ -4691,11 +4693,17 @@ module BranchCommandTests =
         use child = Diagnostics.Process.Start start
         let stdout = child.StandardOutput.ReadToEndAsync()
         let stderr = child.StandardError.ReadToEndAsync()
-        child.WaitForExit()
+        started child
+
+        if not (child.WaitForExit(60000)) then
+            child.Kill()
+            child.WaitForExit()
+            Assert.Fail "Download Switch timed out."
+
         child.ExitCode, stdout.Result + stderr.Result
 
     /// A block client can supply a manifest before Switch reads the completed file. Hash Switch itself requests whole files.
-    let internal checkDownloadRetry (name: string) (payload: byte array) (manifestFetch: (LocalFileVersion -> Result<unit, string>) option) =
+    let internal checkDownloadRetry interrupt (name: string) (payload: byte array) (manifestFetch: (LocalFileVersion -> Result<unit, string>) option) =
         withTempBranchSwitchRepo (fun () ->
             let configuration = Current()
             configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
@@ -4732,11 +4740,12 @@ module BranchCommandTests =
                 Assert.That(wire.Length, Is.GreaterThan firstLength)
 
             let mutable retry = false
+            let writer = TaskCompletionSource<Diagnostics.Process>()
             let mutable rangeRequests = 0
             let mutable nextRange = false
             let mutable unpublished = false
 
-            /// Serve a complete first range, then an ordinary canned HTTP error for the remaining bytes.
+            /// Stop only this test's Switch while it waits for range two, or return the canned error.
             let response (header: string) =
                 if retry then
                     200, wire
@@ -4747,8 +4756,20 @@ module BranchCommandTests =
                         206, wire[.. firstLength - 1]
                     else
                         nextRange <- header.Contains($"bytes={firstLength}-", StringComparison.OrdinalIgnoreCase)
-                        unpublished <- not (File.Exists file.FullObjectPath) && File.ReadAllBytes path = original
-                        404, Array.empty
+                        unpublished <- File.ReadAllBytes path = original
+
+                        if interrupt then
+                            // The SDK may request range two before its parallel writer has persisted range one.
+                            let hasStagedBytes () =
+                                Directory.GetFiles(Path.GetDirectoryName file.FullObjectPath)
+                                |> Array.exists (fun p -> p <> file.FullObjectPath && FileInfo(p).Length >= int64 firstLength)
+
+                            SpinWait.SpinUntil(Func<bool>(hasStagedBytes), 5000) |> ignore
+                            writer.Task.Result.Kill()
+                            0, Array.empty
+                        else
+                            unpublished <- unpublished && not (File.Exists file.FullObjectPath)
+                            404, Array.empty
 
             withSwitchResponses
                 Array.empty
@@ -4768,21 +4789,43 @@ module BranchCommandTests =
                     saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
                     let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
                     let before = revision ()
-                    Assert.That(File.Exists file.FullObjectPath, Is.False)
+                    let damaged = Array.copy payload
+                    damaged[0] <- damaged[0] ^^^ 1uy
+
+                    if interrupt then
+                        Directory.CreateDirectory(Path.GetDirectoryName file.FullObjectPath) |> ignore
+                        File.WriteAllBytes(file.FullObjectPath, damaged)
+                    else
+                        Assert.That(File.Exists file.FullObjectPath, Is.False)
 
                     match manifestFetch with
                     | Some fetch ->
                         match fetch file with
-                        | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
+                        | Error error -> Assert.That(error, Does.Contain(if interrupt then "manifest writer exited" else "sample block unavailable"))
                         | Ok() -> Assert.Fail "Expected the second block to be unavailable."
                     | None ->
-                        let code, output = runDownloadSwitch configuration uri destination
+                        let code, output = runDownloadSwitch configuration uri destination writer.SetResult
                         Assert.That(code, Is.Not.Zero, output)
                         Assert.That(rangeRequests, Is.EqualTo 2, output)
                         Assert.That(nextRange && unpublished, Is.True, output)
 
                     Assert.That(File.ReadAllBytes path, Is.EqualTo original)
-                    Assert.That(File.Exists file.FullObjectPath, Is.False)
+
+                    if interrupt then
+                        Assert.That(File.ReadAllBytes file.FullObjectPath = damaged, Is.True)
+
+                        let staged =
+                            Directory.GetFiles(Path.GetDirectoryName file.FullObjectPath)
+                            |> Array.except [ file.FullObjectPath ]
+                            |> Array.exactlyOne
+
+                        let partial = File.ReadAllBytes staged
+                        Assert.That(partial.Length, Is.GreaterThan 0)
+                        Assert.That(partial.Length, Is.LessThan wire.Length)
+                        Assert.That((partial = wire[.. partial.Length - 1]), Is.True)
+                    else
+                        Assert.That(File.Exists file.FullObjectPath, Is.False)
+
                     Assert.That(revision (), Is.EqualTo before)
                     retry <- true
                     requests.Clear()
@@ -4794,7 +4837,7 @@ module BranchCommandTests =
                         | Error error -> Assert.Fail error
                     | None -> ()
 
-                    let code, output = runDownloadSwitch configuration uri destination
+                    let code, output = runDownloadSwitch configuration uri destination ignore
                     Assert.That(code, Is.Zero, output)
 
                     let transfers =
@@ -4806,12 +4849,24 @@ module BranchCommandTests =
                     Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
                     Assert.That(File.ReadAllBytes path = payload, Is.True)
                     let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
-                    Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
+                    Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)
+
+                    if interrupt then
+                        // Re-read the repaired object without altering Switch's saved completion record.
+                        let reused =
+                            downloadFilesFromObjectStorageWithClients
+                                (fun _ -> failwith "Unexpected manifest transfer.")
+                                (fun _ _ _ -> failwith "Unexpected whole-file transfer.")
+                                (Grace.Shared.Parameters.Storage.GetDownloadUriParameters())
+                                [| objectStorageDownloadFileFromLocal file |]
+                                "reuse-after-exit"
+
+                        match reused.GetAwaiter().GetResult() with
+                        | Error error -> Assert.Fail error
+                        | Ok() -> Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)))
 
     /// Both the compressed text and the binary sample span two download ranges.
-    [<TestCase("sample.txt")>]
-    [<TestCase("sample.bin")>]
-    let SwitchRetriesAfterRangeError (name: string) =
+    let private checkRangeRetry interrupt (name: string) =
         let bytes = Array.zeroCreate<byte>(5 * 1024 * 1024)
         Random(1681).NextBytes bytes
 
@@ -4821,7 +4876,17 @@ module BranchCommandTests =
             else
                 bytes
 
-        checkDownloadRetry name payload None
+        checkDownloadRetry interrupt name payload None
+
+    /// A canned second-range error leaves the missing object unpublished.
+    [<TestCase("sample.txt")>]
+    [<TestCase("sample.bin")>]
+    let SwitchRetriesAfterRangeError name = checkRangeRetry false name
+
+    /// A stopped download leaves wrong-hash bytes untouched until a fresh Switch repairs them.
+    [<TestCase("sample.txt")>]
+    [<TestCase("sample.bin")>]
+    let SwitchRepairsAfterWriterExit name = checkRangeRetry true name
 
     /// The server already selected the visible Reference. A child or echoed selector cannot replace it.
     [<Test>]
