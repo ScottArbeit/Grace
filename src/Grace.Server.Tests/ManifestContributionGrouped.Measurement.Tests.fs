@@ -25,7 +25,8 @@ module private GroupedRuntime =
             startInfo.CreateNoWindow <- true
             use proc = new Process(StartInfo = startInfo)
 
-            if not (proc.Start()) then invalidOp $"Failed to start {fileName}."
+            if not (proc.Start()) then
+                invalidOp $"Failed to start {fileName}."
 
             let outputTask = proc.StandardOutput.ReadToEndAsync()
             let errorTask = proc.StandardError.ReadToEndAsync()
@@ -53,11 +54,7 @@ module private GroupedRuntime =
             |> Seq.iter (fun line ->
                 use document = JsonDocument.Parse line
 
-                let recordType =
-                    document
-                        .RootElement
-                        .GetProperty("RecordType")
-                        .GetString()
+                let recordType = document.RootElement.GetProperty("RecordType").GetString()
 
                 match recordType with
                 | "MeasurementSample" ->
@@ -88,15 +85,13 @@ module private GroupedRuntime =
         |> Array.iter (fun record ->
             let line = JsonSerializer.Serialize record
 
-            bounded <-
-                bounded
-                && Encoding.UTF8.GetByteCount line <= maximumBytes
+            bounded <- bounded && Encoding.UTF8.GetByteCount line <= maximumBytes
 
             try
                 use _ = JsonDocument.Parse line
                 ()
-            with
-            | :? JsonException -> parseable <- false)
+            with :? JsonException ->
+                parseable <- false)
 
         bounded, parseable
 
@@ -110,22 +105,17 @@ type ManifestContributionGroupedMeasurementTests() =
         task {
             let groupRunId = Guid.NewGuid().ToString("N")
 
-            let worktree =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE"
-                |> Path.GetFullPath
+            let worktree = BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE" |> Path.GetFullPath
 
             let command = BaselineRuntime.requireEnvironment "GRACE_MCA_HOSTED_COMMAND"
 
-            let evidenceRoot =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT"
-                |> Path.GetFullPath
+            let evidenceRoot = BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT" |> Path.GetFullPath
 
             let expectedSha = BaselineRuntime.requireEnvironment "GRACE_MCA_EXPECTED_SHA"
             let outputDirectory = Path.Combine(evidenceRoot, groupRunId)
             let stagingDirectory = Path.Combine(outputDirectory, "leaf-staging")
 
-            Directory.CreateDirectory stagingDirectory
-            |> ignore
+            Directory.CreateDirectory stagingDirectory |> ignore
 
             let failures = ResizeArray<string>()
             let attemptedScenarioIds = HashSet<string>(StringComparer.Ordinal)
@@ -142,22 +132,15 @@ type ManifestContributionGroupedMeasurementTests() =
                 let! observedBranch = BaselineRuntime.runGitAsync worktree [| "branch"; "--show-current" |]
                 branch <- observedBranch
 
-                let! observedStatus =
-                    BaselineRuntime.runGitAsync
-                        worktree
-                        [|
-                            "status"
-                            "--porcelain=v1"
-                            "--untracked-files=all"
-                        |]
+                let! observedStatus = BaselineRuntime.runGitAsync worktree [| "status"; "--porcelain=v1"; "--untracked-files=all" |]
 
                 status <- observedStatus
                 let! observedDotnetVersion = GroupedRuntime.runCommandAsync "dotnet" "--version"
                 dotnetVersion <- observedDotnetVersion
                 let! observedDockerVersion = GroupedRuntime.runCommandAsync "docker" "version --format {{.Server.Version}}"
                 dockerVersion <- observedDockerVersion
-            with
-            | ex -> failures.Add($"grouped-preflight: {ex}")
+            with ex ->
+                failures.Add($"grouped-preflight: {ex}")
 
             let metadata =
                 {
@@ -182,13 +165,11 @@ type ManifestContributionGroupedMeasurementTests() =
             let invoke (scenarioIds: string array) (run: unit -> Task) =
                 task {
                     if continueRun then
-                        scenarioIds
-                        |> Array.iter (attemptedScenarioIds.Add >> ignore)
+                        scenarioIds |> Array.iter (attemptedScenarioIds.Add >> ignore)
 
                         try
                             do! run ()
-                        with
-                        | ex ->
+                        with ex ->
                             let combinedScenarioId = String.Join("+", scenarioIds)
                             let detail = $"scenario={combinedScenarioId}; {ex}"
                             failures.Add detail
@@ -206,59 +187,54 @@ type ManifestContributionGroupedMeasurementTests() =
 
                     do!
                         invoke [| "baseline" |] (fun () ->
-                            ManifestContributionBaselineMeasurementTests()
-                                .``isolated Baseline emits truthful completed evidence`` ())
+                            ManifestContributionBaselineMeasurementTests().``isolated Baseline emits truthful completed evidence``())
 
                     do!
                         invoke [| "hot-manifest"; "highly-shared" |] (fun () ->
-                            ManifestContributionTopologyCardinalityMeasurementTests()
-                                .``isolated topology pair emits truthful completed evidence`` ())
+                            ManifestContributionTopologyCardinalityMeasurementTests().``isolated topology pair emits truthful completed evidence``())
 
                     do!
                         invoke [| "duplicate-backlog" |] (fun () ->
                             ManifestContributionDuplicateBacklogMeasurementTests()
-                                .``isolated duplicate backlog completes exactly and preserves durable state`` ())
+                                .``isolated duplicate backlog completes exactly and preserves durable state``())
 
                     do!
                         invoke [| "redis-restart" |] (fun () ->
-                            ManifestContributionRedisRestartMeasurementTests()
-                                .``hot manifest converges one Reference after Redis restart`` ())
+                            ManifestContributionRedisRestartMeasurementTests().``hot manifest converges one Reference after Redis restart``())
 
                     do!
                         invoke [| "server-restart" |] (fun () ->
-                            Grace.Server.Measurements.ManifestContributionServerRestartMeasurementTests()
-                                .``isolated persisted envelope completes after Grace Server restart`` ())
+                            Grace.Server.Measurements
+                                .ManifestContributionServerRestartMeasurementTests()
+                                .``isolated persisted envelope completes after Grace Server restart``())
 
                     do!
                         invoke [| "repair" |] (fun () ->
-                            ManifestContributionRepairMeasurementTests()
-                                .``repair republication restores only the missing Reference root`` ())
+                            ManifestContributionRepairMeasurementTests().``repair republication restores only the missing Reference root``())
 
                     do!
                         invoke [| "dead-letter" |] (fun () ->
-                            Grace.Server.Measurements.ManifestContributionDeadLetterMeasurementTests()
-                                .``isolated broker witness reaches dead-letter delivery eleven`` ())
-                with
-                | ex -> failures.Add($"grouped-session: {ex}")
+                            Grace.Server.Measurements
+                                .ManifestContributionDeadLetterMeasurementTests()
+                                .``isolated broker witness reaches dead-letter delivery eleven``())
+                with ex ->
+                    failures.Add($"grouped-session: {ex}")
 
                 try
                     do! ManifestContributionGroupedRuntime.endSessionAsync ()
-                with
-                | ex -> failures.Add($"grouped-cleanup: {ex}")
+                with ex ->
+                    failures.Add($"grouped-cleanup: {ex}")
             finally
                 Environment.SetEnvironmentVariable("GRACE_MCA_EVIDENCE_ROOT", originalEvidenceRoot)
 
             let evidencePaths, samples, leafAssertions, leafSummaries =
                 try
                     GroupedRuntime.collectLeafRecords groupRunId stagingDirectory
-                with
-                | ex ->
+                with ex ->
                     failures.Add($"grouped-evidence-collection: {ex}")
                     Array.empty, Array.empty, Array.empty, Array.empty
 
-            let repositories =
-                ManifestContributionGroupedRuntime.registeredRepositories ()
-                |> dict
+            let repositories = ManifestContributionGroupedRuntime.registeredRepositories () |> dict
 
             let observedResults = GroupedMeasurement.observeResults attemptedScenarioIds scenarioFailures repositories leafSummaries
             let scenarioResults = GroupedMeasurement.materializeResults observedResults
@@ -281,27 +257,20 @@ type ManifestContributionGroupedMeasurementTests() =
 
             let assertionAudit =
                 GroupedMeasurement.auditAssertionIds (
-                    Array.append
-                        (leafAssertions
-                         |> Array.map (fun item -> item.AssertionId))
-                        GroupedMeasurement.groupedAssertionIds
+                    Array.append (leafAssertions |> Array.map (fun item -> item.AssertionId)) GroupedMeasurement.groupedAssertionIds
                 )
 
             let groupedAssertions = ResizeArray<MeasurementAssertion>()
 
             let addAudit assertionId errors successDetail = groupedAssertions.Add(GroupedMeasurement.auditAssertion groupRunId assertionId errors successDetail)
 
-            let unknownAssertionErrors =
-                assertionAudit
-                |> Array.filter (fun value -> value.StartsWith("unknown="))
+            let unknownAssertionErrors = assertionAudit |> Array.filter (fun value -> value.StartsWith("unknown="))
 
             let repositoryCountErrors =
                 if repositories.Count = 8 then
                     Array.empty
                 else
-                    [|
-                        $"repository-count={repositories.Count}; expected=8"
-                    |]
+                    [| $"repository-count={repositories.Count}; expected=8" |]
 
             addAudit "grouped.exact-epic-head-sha" metadataErrors $"head={commitSha}; expected={expectedSha}"
             addAudit "grouped.required-scenario-outcomes" outcomeErrors "all canonical scenarios passed with cleanup"
@@ -316,10 +285,13 @@ type ManifestContributionGroupedMeasurementTests() =
             addAudit "grouped.lifecycle-dependency-propagation" lifecycleErrors "failed prerequisites propagate side-effect-free skips"
 
             let baseRecords =
-                Array.concat [| [| box metadata |]
-                                samples |> Array.map box
-                                leafAssertions |> Array.map box
-                                completedLeafSummaries |> Array.map box |]
+                Array.concat
+                    [|
+                        [| box metadata |]
+                        samples |> Array.map box
+                        leafAssertions |> Array.map box
+                        completedLeafSummaries |> Array.map box
+                    |]
 
             let bounded, parseable = GroupedRuntime.validatePlannedRecords BaselineRuntime.MaximumRecordBytes baseRecords
 
@@ -327,18 +299,17 @@ type ManifestContributionGroupedMeasurementTests() =
                 if bounded then
                     Array.empty
                 else
-                    [|
-                        "one or more exact serialized records exceed the byte bound"
-                    |]
+                    [| "one or more exact serialized records exceed the byte bound" |]
 
             let parseableErrors =
-                Array.concat [| if parseable then
-                                    Array.empty
-                                else
-                                    [|
-                                        "one or more exact serialized records are not parseable JSON"
-                                    |]
-                                rawMetricErrors |]
+                Array.concat
+                    [|
+                        if parseable then
+                            Array.empty
+                        else
+                            [| "one or more exact serialized records are not parseable JSON" |]
+                        rawMetricErrors
+                    |]
 
             addAudit "grouped.records-bounded" boundedErrors "exact serialized records satisfy the byte bound"
             addAudit "grouped.records-parseable" parseableErrors "exact serialized records parse and contain raw metric snapshots"
@@ -357,13 +328,7 @@ type ManifestContributionGroupedMeasurementTests() =
             let assertionsPath = Path.Combine(outputDirectory, "assertions.ndjson")
             let summariesPath = Path.Combine(outputDirectory, "summaries.ndjson")
 
-            let packetPaths =
-                [|
-                    runPath
-                    samplesPath
-                    assertionsPath
-                    summariesPath
-                |]
+            let packetPaths = [| runPath; samplesPath; assertionsPath; summariesPath |]
 
             let writePacket (assertions: MeasurementAssertion array) (summaries: ScenarioSummary array) =
                 GroupedRuntime.writeNdjson runPath [| box metadata |]
@@ -395,9 +360,12 @@ type ManifestContributionGroupedMeasurementTests() =
                 |> Array.filter (fun error -> error.StartsWith("oversized-line="))
 
             let actualParseableErrors =
-                Array.concat [| firstNdjsonErrors
-                                |> Array.filter (fun error -> not (error.StartsWith("oversized-line=")))
-                                rawMetricErrors |]
+                Array.concat
+                    [|
+                        firstNdjsonErrors
+                        |> Array.filter (fun error -> not (error.StartsWith("oversized-line=")))
+                        rawMetricErrors
+                    |]
 
             let finalGroupedAssertions =
                 groupedAssertions.ToArray()
@@ -414,13 +382,13 @@ type ManifestContributionGroupedMeasurementTests() =
             let finalNdjsonErrors, finalHashErrors = writePacket finalAllAssertions finalAllSummaries
 
             let packetErrors =
-                Array.concat [| finalNdjsonErrors
-                                finalHashErrors
-                                GroupedMeasurement.auditAssertionIds (
-                                    finalAllAssertions
-                                    |> Array.map (fun assertion -> assertion.AssertionId)
-                                )
-                                rawMetricErrors |]
+                Array.concat
+                    [|
+                        finalNdjsonErrors
+                        finalHashErrors
+                        GroupedMeasurement.auditAssertionIds (finalAllAssertions |> Array.map (fun assertion -> assertion.AssertionId))
+                        rawMetricErrors
+                    |]
 
             TestContext.Progress.WriteLine($"MCA grouped evidence directory: {outputDirectory}")
             TestContext.Progress.Flush()
