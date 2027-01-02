@@ -101,53 +101,16 @@ type ApprovalRequestActorDecisionTests() =
             decideCommand ApprovalRequest.Default (ApprovalRequestCommand.Create request) (metadata ())
             |> Result.defaultWith (fun error -> failwith error.Error)
 
-        let expired =
-            decideCommand created.Request ApprovalRequestCommand.Expire (metadata ())
+        let rejected =
+            decideCommand created.Request (ApprovalRequestCommand.RecordDecision(decision "first" ApprovalDecision.Reject)) (metadata ())
             |> Result.defaultWith (fun error -> failwith error.Error)
 
-        match decideCommand expired.Request (ApprovalRequestCommand.RecordDecision(decision "late" ApprovalDecision.Approve)) (metadata ()) with
+        Assert.That(rejected.Request.Status, Is.EqualTo(ApprovalRequestStatus.Rejected))
+        Assert.That(rejected.Events |> List.length, Is.EqualTo(1))
+
+        match decideCommand rejected.Request (ApprovalRequestCommand.RecordDecision(decision "late" ApprovalDecision.Approve)) (metadata ()) with
         | Ok _ -> Assert.Fail "Terminal request should reject later decisions."
-        | Error error -> Assert.That(error.Error, Does.Contain("already Expired"))
-
-    /// Verifies that expired Cancelled And Superseded States Are Represented And Auditable.
-    [<Test>]
-    member _.ExpiredCancelledAndSupersededStatesAreRepresentedAndAuditable() =
-        let expireRequest = requestFor None
-        let cancelRequest = requestFor None
-        let supersedeRequest = requestFor None
-        let replacementRequestId = Guid.NewGuid()
-
-        let createdExpired =
-            decideCommand ApprovalRequest.Default (ApprovalRequestCommand.Create expireRequest) (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        let expired =
-            decideCommand createdExpired.Request ApprovalRequestCommand.Expire (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        let createdCancelled =
-            decideCommand ApprovalRequest.Default (ApprovalRequestCommand.Create cancelRequest) (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        let cancelled =
-            decideCommand createdCancelled.Request ApprovalRequestCommand.Cancel (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        let createdSuperseded =
-            decideCommand ApprovalRequest.Default (ApprovalRequestCommand.Create supersedeRequest) (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        let superseded =
-            decideCommand createdSuperseded.Request (ApprovalRequestCommand.Supersede replacementRequestId) (metadata ())
-            |> Result.defaultWith (fun error -> failwith error.Error)
-
-        Assert.That(expired.Request.Status, Is.EqualTo(ApprovalRequestStatus.Expired))
-        Assert.That(cancelled.Request.Status, Is.EqualTo(ApprovalRequestStatus.Cancelled))
-        Assert.That(superseded.Request.Status, Is.EqualTo(ApprovalRequestStatus.Superseded))
-        Assert.That(superseded.Request.SupersededByApprovalRequestId, Is.EqualTo(Some replacementRequestId))
-        Assert.That(expired.Events |> List.length, Is.EqualTo(1))
-        Assert.That(cancelled.Events |> List.length, Is.EqualTo(1))
-        Assert.That(superseded.Events |> List.length, Is.EqualTo(1))
+        | Error error -> Assert.That(error.Error, Does.Contain("already Rejected"))
 
     /// Verifies that stale Attempt Does Not Match Current Attempt Create Key.
     [<Test>]

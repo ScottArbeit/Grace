@@ -27,12 +27,8 @@ pub struct ApprovalPolicy {
     pub scope: Option<Box<models::ApprovalScope>>,
     #[serde(rename = "RequiredResponder", skip_serializing_if = "Option::is_none")]
     pub required_responder: Option<String>,
-    #[serde(rename = "NotificationUrl", skip_serializing_if = "Option::is_none")]
-    pub notification_url: Option<Box<models::ScopedOutboundUrl>>,
     #[serde(rename = "TimeoutSeconds", skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<i32>,
-    #[serde(rename = "OnTimeout", skip_serializing_if = "Option::is_none")]
-    pub on_timeout: Option<models::ApprovalTimeoutAction>,
     #[serde(rename = "Status", skip_serializing_if = "Option::is_none")]
     pub status: Option<models::ApprovalPolicyStatus>,
     #[serde(rename = "CreatedBy", skip_serializing_if = "Option::is_none")]
@@ -53,9 +49,7 @@ impl ApprovalPolicy {
             subject: None,
             scope: None,
             required_responder: None,
-            notification_url: None,
             timeout_seconds: None,
-            on_timeout: None,
             status: None,
             created_by: None,
             created_at: None,
