@@ -268,7 +268,7 @@ type Setup() =
 
                                 response.EnsureSuccessStatusCode() |> ignore
 
-                                let! returnValue = deserializeContent<GraceReturnValue<string>> response
+                                let! returnValue = deserializeContent<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> response
                                 let branchId = Common.requireGuidProperty (nameof BranchId) returnValue.Properties[nameof BranchId]
                                 repositoryDefaultBranchIds[repositoryIndex] <- $"{branchId}"
                             }
