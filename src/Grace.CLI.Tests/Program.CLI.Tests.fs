@@ -1668,6 +1668,99 @@ module HelpDoesNotReadConfigTests =
         document.RootElement.GetProperty("Error").GetString()
         |> should equal "Limit must be positive."
 
+    /// Run the CLI with malformed JSON or a read lock and check that neither failure replaces the settings.
+    [<TestCase("on", "Normal", "malformed")>]
+    [<TestCase("off", "Normal", "malformed")>]
+    [<TestCase("on", "Normal", "locked")>]
+    [<TestCase("off", "Normal", "locked")>]
+    [<TestCase("on", "Json", "locked")>]
+    [<TestCase("off", "Json", "locked")>]
+    let ``history reports unreadable user settings without replacing the file`` (command: string, outputMode: string, problem: string) =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let path = Path.Combine(root, "userconfig.json")
+
+                let contents =
+                    match problem with
+                    | "malformed" -> """{"History":{"MaxEntries":37,"Enabled":flase}}"""
+                    | "locked" -> """{"History":{"MaxEntries":37,"Enabled":true}}"""
+                    | _ -> invalidArg (nameof problem) problem
+
+                let original = System.Text.Encoding.UTF8.GetBytes(contents)
+                File.WriteAllBytes(path, original)
+
+                let startInfo =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = root,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                startInfo.Environment.Clear()
+
+                for name in
+                    [
+                        "SystemRoot"
+                        "PATH"
+                        "TEMP"
+                        "TMP"
+                        "TMPDIR"
+                        "DOTNET_ROOT"
+                        "HOME"
+                        "USERPROFILE"
+                    ] do
+                    match Environment.GetEnvironmentVariable(name) with
+                    | null -> ()
+                    | value -> startInfo.Environment[name] <- value
+
+                for argument in
+                    [
+                        Path.Combine(AppContext.BaseDirectory, "grace.dll")
+                        "--output"
+                        outputMode
+                        "history"
+                        command
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+
+                let exitCode, stdout, stderr =
+                    // Windows can deny reads while still allowing a mistaken overwrite.
+                    use held =
+                        if problem = "locked" then
+                            let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
+                            new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                        else
+                            null
+
+                    use cli = Diagnostics.Process.Start(startInfo)
+                    let output = cli.StandardOutput.ReadToEndAsync()
+                    let error = cli.StandardError.ReadToEndAsync()
+
+                    if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
+                        cli.Kill(true)
+                        cli.WaitForExit()
+                        Assert.Fail($"history {command} did not exit within 60 seconds.")
+
+                    cli.ExitCode, output.Result, error.Result
+
+                File.ReadAllBytes(path) |> should equal original
+                exitCode |> should not' (equal 0)
+
+                if outputMode = "Json" then
+                    let message = assertGraceErrorEnvelopeOnCleanStreams stdout stderr
+                    message |> should contain path
+                    message |> should contain "Failed to read user configuration"
+                else
+                    // The console can wrap a long path across lines.
+                    let compact text = Regex.Replace(text, @"\x1b\[[0-9;]*m|\s", String.Empty)
+                    let message = compact (stdout + stderr)
+                    message |> should contain (compact path)
+                    message |> should contain (compact "Failed to read user configuration")))
+
     /// A typo must leave the original bytes intact and produce one JSON error naming the file.
     [<TestCase("on")>]
     [<TestCase("off")>]
@@ -3279,30 +3372,53 @@ module HelpDoesNotReadConfigTests =
 
                 error |> should contain "'Json'")
 
-    /// Verifies that catch all exception in json mode emits one error document on stdout.
-    [<Test>]
-    let ``catch all exception in json mode emits one error document on stdout`` () =
+    /// Malformed syntax exercises startup error reporting. A null document records the existing configuration reader's behavior.
+    [<TestCase("Normal", "not json")>]
+    [<TestCase("Verbose", "not json")>]
+    [<TestCase("Json", "not json")>]
+    [<TestCase("Json", "null", TestName = "JSON null configuration retains the existing error response")>]
+    let ``malformed repository configuration stops the command with one error`` (output: string, contents: string) =
         withTempDir (fun root ->
-            writeInvalidConfig root
+            let directory = Path.Combine(root, Constants.GraceConfigDirectory)
+            Directory.CreateDirectory(directory) |> ignore
+            let path = Path.Combine(directory, Constants.GraceConfigFileName)
+            File.WriteAllText(path, contents)
+            let original = File.ReadAllBytes(path)
+            let profile = Path.Combine(root, "home", Constants.GraceConfigDirectory)
+            Directory.CreateDirectory(profile) |> ignore
 
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "authorize"; "list-roles" |]
+            TestUserDirectory.using profile (fun () ->
+                let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; output; "authorize"; "list-roles" |]
 
-            exitCode |> should equal -1
-            standardError |> should equal String.Empty
+                exitCode |> should equal -1
+                File.ReadAllBytes(path) |> should equal original
 
-            use document = parseJsonOutput standardOut
-            let rootElement = document.RootElement
+                if output = "Json" then
+                    standardError |> should equal String.Empty
+                    use document = parseJsonOutput standardOut
+                    let error = document.RootElement
+                    let message = error.GetProperty("Error").GetString()
 
-            rootElement.GetProperty("Error").GetString() |> should not' (equal String.Empty)
+                    message |> should contain Constants.GraceConfigFileName
 
-            rootElement.GetProperty("Exception").ValueKind
-            |> should equal JsonValueKind.Object
+                    if contents = "null" then
+                        message |> should contain "invalid JSON"
 
-            rootElement.GetProperty("CorrelationId").GetString()
-            |> should not' (equal String.Empty)
+                    error.GetProperty("Exception").ValueKind |> should equal JsonValueKind.Object
 
-            standardOut |> should not' (contain "Exception:"))
+                    error.GetProperty("CorrelationId").GetString()
+                    |> should not' (equal String.Empty)
+
+                    standardOut |> should not' (contain "Exception:")
+                else
+                    standardOut |> should not' (contain Constants.GraceConfigFileName)
+                    standardOut |> should not' (contain "Exception")
+
+                    standardError.TrimEnd().Split('\n').Length |> should equal 1
+
+                    standardError |> should contain Constants.GraceConfigFileName
+                    standardError |> should contain "JSON"
+                    standardError |> should not' (contain "Exception")))
 
     /// Verifies that a failed configuration write throws without emitting helper diagnostics to stdout.
     [<Test>]

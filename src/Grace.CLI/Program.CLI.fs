@@ -609,8 +609,8 @@ module GraceCommand =
 
         loop (DirectoryInfo(Environment.CurrentDirectory))
 
-    /// Tries to map get json configuration error and returns a GraceError instead of throwing on unsupported input.
-    let private tryGetJsonConfigurationError (parseResult: ParseResult) =
+    /// Keep the original exception in JSON output. Text commands use the same cached configuration as Current().
+    let private tryGetConfigurationError (parseResult: ParseResult) =
         if parseResult |> json then
             match tryFindGraceConfigurationFileForJsonMode () with
             | Some graceConfigurationFilePath ->
@@ -622,8 +622,15 @@ module GraceCommand =
 
                     None
                 with ex ->
-                    Some(GraceError.CreateWithException ex ex.Message (getCorrelationId parseResult))
+                    let message = $"Could not read the Grace configuration file '{graceConfigurationFilePath}'. {ex.Message}"
+                    Some(GraceError.CreateWithException ex message (getCorrelationId parseResult))
             | None -> None
+        elif parseResult |> hasOutput then
+            match tryCurrent () with
+            | Error(ConfigurationFileMalformed(path, reason)) ->
+                Some(GraceError.Create $"Could not read the Grace configuration file '{path}'. {reason}" (getCorrelationId parseResult))
+            | Error(ConfigurationFileNotFound _)
+            | Ok _ -> None
         else
             None
 
@@ -1820,9 +1827,13 @@ module GraceCommand =
                         configurationFileExists ()
                         && not (parseResult |> isConfigOverwriteOfUnreadableConfiguration)
                     then
-                        match tryGetJsonConfigurationError parseResult with
+                        match tryGetConfigurationError parseResult with
                         | Some error ->
-                            Common.writeJsonErrorStdout error
+                            if parseResult |> json then
+                                Common.writeJsonErrorStdout error
+                            else
+                                Console.Error.WriteLine(error.Error)
+
                             returnValue <- -1
                         | None when
                             changesWorkingDirectory parseResult
