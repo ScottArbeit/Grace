@@ -1588,7 +1588,6 @@ module internal WorkingDirectoryUpdate =
 
                                         let! _ =
                                             LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
-                                                None
                                                 dbPath
                                                 (LocalApplication.VerifiedLocalRoot.targetStatus localRoot)
                                                 (LocalApplication.VerifiedLocalRoot.objectMetadata localRoot)
@@ -2285,7 +2284,6 @@ module internal WorkingDirectoryUpdate =
                                         | WorkingDirectoryUpdateContracts.BranchSelection.Reference selectedReferenceId ->
                                             let! _ =
                                                 LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
-                                                    None
                                                     (Current().GraceStatusFile)
                                                     (LocalApplication.VerifiedLocalRoot.targetStatus localRoot)
                                                     (LocalApplication.VerifiedLocalRoot.objectMetadata localRoot)
@@ -3051,7 +3049,7 @@ module internal WorkingDirectoryUpdate =
                                                                 None
 
                                                         let! _ =
-                                                            LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit
+                                                            LocalStateDb.commitWorkingDirectoryUpdateWithStatusRevision
                                                                 unchangedRevision
                                                                 current.GraceStatusFile
                                                                 (LocalApplication.VerifiedLocalRoot.targetStatus localRoot)

@@ -4044,7 +4044,7 @@ module LocalStateDb =
             ignore
 
     /// Commits exact caller-specific completion through an injected pre-commit seam used by deterministic rollback proof.
-    let internal commitWorkingDirectoryUpdateCompletionWithBeforeCommit
+    let internal commitWorkingDirectoryUpdateWithStatusRevision
         (unchangedWatchRevision: int64 option)
         (dbPath: string)
         (graceStatus: GraceStatus)
@@ -4071,6 +4071,9 @@ module LocalStateDb =
             None
             ignore
             beforeCommit
+
+    /// A normal update always writes its verified status and advances the revision.
+    let internal commitWorkingDirectoryUpdateCompletionWithBeforeCommit = commitWorkingDirectoryUpdateWithStatusRevision None
 
     /// Reads and validates the one pending Branch or Watch finalizer that survives process restart.
     let internal readPendingWorkingDirectoryUpdateFinalization (dbPath: string) =
