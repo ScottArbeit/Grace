@@ -1515,9 +1515,24 @@ module internal LibrarySynchronization =
                                 id = item.ItemId
                                 || (Some id = (retainedParent pending |> Option.bind (fun p -> p.ItemId))
                                     && acceptedParent = Some item.ItemId))
-                            |> Option.bind (fun (_, _, source) ->
+                            |> Option.bind (fun (ancestorId, _, source) ->
                                 if pathsEqual source destination then
                                     None
+                                elif
+                                    items
+                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
+                                then
+                                    // A replacement carried our child along when it was renamed. Leave its
+                                    // other contents there. Each restored parent takes only its direct children
+                                    // once normal publication has created the destination directory.
+                                    if
+                                        incoming.Prepared
+                                        && (retainedParent pending |> Option.bind (fun p -> p.ItemId)) = Some ancestorId
+                                        && priorStillThere destination
+                                    then
+                                        Some(pending.SourcePath, destination + "/" + Path.GetFileName pending.SourcePath, None)
+                                    else
+                                        None
                                 else
                                     let cleanup =
                                         ancestors
@@ -2207,11 +2222,13 @@ module internal LibrarySynchronization =
                            && not pending.Terminal
                            && (match creationParent pending with
                                | Some parent ->
-                                   parent.ItemId
-                                   |> Option.exists (fun id ->
-                                       id = change.Item.ItemId
-                                       || items
-                                          |> Array.exists (fun item -> item.ItemId = id && diskPath items item |> Option.exists inside))
+                                   // A replacement can occupy the retained path without owning the creation.
+                                   inside pending.SourcePath
+                                   || parent.ItemId
+                                      |> Option.exists (fun id ->
+                                          id = change.Item.ItemId
+                                          || items
+                                             |> Array.exists (fun item -> item.ItemId = id && diskPath items item |> Option.exists inside))
                                | None ->
                                    pending.SourceObject.IsSome
                                    && (inside pending.SourcePath
@@ -2464,6 +2481,11 @@ module internal LibrarySynchronization =
                             Directory.Move(priorTarget, target)
                         else
                             Directory.CreateDirectory(target) |> ignore
+
+                    // A live replacement can still own the source directory. Finish the child moves
+                    // before completing the restore, while its incoming row still supports replay.
+                    if previous |> Option.exists (fun old -> old.Tombstone.IsSome) then
+                        finishConflictCopyMoves configuration
 
                     // Watch must compare a retained child at its new path before the next capture.
                     if differentPath then
