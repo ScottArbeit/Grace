@@ -1675,6 +1675,10 @@ module Services =
     type internal QueryUnavailableException(cause: exn) =
         inherit Exception(QueryUnavailableMessage, cause)
 
+    /// The HTTP handler logs a failed hash scan once, with the matched route and correlation ID.
+    type internal HashScanUnavailableException(cause: exn) =
+        inherit Exception(QueryUnavailableMessage, cause)
+
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
         task {
@@ -4167,7 +4171,7 @@ module Services =
         (hashPrefix: string)
         (visit: DirectoryVersion array -> Task<bool>)
         (work: DirectoryVersionReachabilityWork)
-        (correlationId: CorrelationId)
+        (_correlationId: CorrelationId)
         (cancellationToken: CancellationToken)
         =
         task {
@@ -4196,8 +4200,7 @@ module Services =
                             requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
                         )
                     with ex when not cancellationToken.IsCancellationRequested ->
-                        log.LogError(ex, "Could not open the DirectoryVersion hash query. CorrelationId: {CorrelationId}.", correlationId)
-                        raise (QueryUnavailableException ex)
+                        raise (HashScanUnavailableException ex)
 
                 let visitPage (page: FeedResponse<DirectoryVersionEventValue>) =
                     work.HashPages <- work.HashPages + 1
@@ -4220,8 +4223,7 @@ module Services =
                             let! page = readCosmosPageAsync iterator token
                             return page
                         with ex when not cancellationToken.IsCancellationRequested ->
-                            log.LogError(ex, "Could not read a DirectoryVersion hash query page. CorrelationId: {CorrelationId}.", correlationId)
-                            return raise (QueryUnavailableException ex)
+                            return raise (HashScanUnavailableException ex)
                     }
 
                 let! _ = readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visitPage cancellationToken
