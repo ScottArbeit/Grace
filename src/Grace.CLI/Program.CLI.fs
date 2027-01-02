@@ -323,9 +323,7 @@ module GraceCommand =
             | "diff.directoryid", OptionName.DirectoryVersionId1
             | "diff.sha", OptionName.Sha256Hash1
             | "diff.tag", OptionName.Tag
-            | "repository.set-anonymous-access", OptionName.AnonymousAccess
-            | "repository.set-allows-large-files", OptionName.AllowsLargeFiles
-            | "repository.set-record-saves", OptionName.RecordSaves -> true
+            | "repository.set-allows-large-files", OptionName.AllowsLargeFiles -> true
             | _ -> false
         | _ -> false
 
@@ -745,11 +743,7 @@ module GraceCommand =
                 CommandNames =
                     [
                         "set-visibility"
-                        "set-status"
-                        "set-anonymous-access"
                         "set-allows-large-files"
-                        "set-record-saves"
-                        "set-default-server-api-version"
                         "set-save-days"
                         "set-checkpoint-days"
                         "set-diff-cache-days"
@@ -1694,7 +1688,7 @@ module GraceCommand =
                         | :? FeedbackSection as feedback -> Some feedback.HelpAction
                         | _ -> None
 
-                    // A parse error can hide a request for help, as in `--record-saves --help`, so look for the text then. Without
+                    // A parse error can hide a request for help, as in `--allows-large-files --help`, so look for the text then. Without
                     // an error the parser has already found any request, and text such as the `-h` in `-m -h` is an option's value.
                     let hasHelpToken =
                         parseResult.Errors.Count > 0

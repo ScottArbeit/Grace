@@ -338,7 +338,7 @@ type DirectoryVersionCacheCleanupActorTests() =
 
             let created: RepositoryEvent =
                 {
-                    Event = RepositoryEventType.Created("cache-cleanup", recordedId, Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+                    Event = RepositoryEventType.Initialized("cache-cleanup", recordedId, Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
                     Metadata = EventMetadata.New "create" "tester"
                 }
 

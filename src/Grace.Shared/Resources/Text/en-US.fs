@@ -68,7 +68,7 @@ module en_US =
         | InvalidBlake3Hash -> "The provided BLAKE3 hash is not a valid lowercase 64-character BLAKE3 hash value."
         | InvalidCheckpointDaysValue -> "The provided value for CheckpointDays is invalid."
         | InvalidConflictResolutionPolicy ->
-            $"The Conflict Resolution Policy provided is not a valid value. Valid values: {listCasesAsString<Common.ConflictResolutionPolicy> ()}."
+            $"The Conflict Resolution Policy provided is not a valid value. Valid values: {listCasesAsString<Common.ConflictResolutionPolicy>()}."
         | InvalidDiffCacheDaysValue -> "The provided value for DiffCacheDays is invalid."
         | InvalidDirectoryVersionCacheDaysValue -> "The provided value for DirectoryVersionCacheDays is invalid."
         | InvalidDirectoryPath -> "The provided directory is not a valid directory path."
@@ -90,10 +90,8 @@ module en_US =
         | InvalidRepositoryId -> "The provided RepositoryId is not a valid Guid."
         | InvalidRepositoryName ->
             "The RepositoryName is not a valid Grace name. A valid object name in Grace has between 2 and 64 characters, has a letter for the first character ([A-Za-z]), and letters, numbers, or - for the rest ([A-Za-z0-9\-]{1,63})."
-        | InvalidRepositoryStatus -> "The repository status provided is not valid."
         | InvalidSaveDaysValue -> "The provided value for SaveDays is invalid."
         | InvalidSearchVisibility -> "The SearchVisibility provided is not a valid SearchVisibility value."
-        | InvalidServerApiVersion -> "The provided ServerApiVersion is not recognized. Please use a published Grace API version identifier."
         | InvalidSha256Hash -> "The provided SHA-256 hash is not a valid SHA-256 hash value."
         | InvalidSha256VersionHash -> "The provided SHA-256 version hash is not a valid lowercase 64-character SHA-256 hash value."
         | InvalidVisibilityValue -> "The provided visibility value is not valid."

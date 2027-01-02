@@ -57,10 +57,7 @@
     "StorageAccountName": "",
     "StorageContainerName": "grace-objects",
     "RepositoryType": "private",
-    "RepositoryStatus": "active",
-    "AnonymousAccess": false,
     "AllowsLargeFiles": false,
-    "DefaultServerApiVersion": "latest",
     "DefaultBranchName": "main",
     "LogicalDeleteDays": 30,
     "SaveDays": 7,
@@ -68,7 +65,6 @@
     "DirectoryVersionCacheDays": 1,
     "DiffCacheDays": 1,
     "Description": "",
-    "RecordSaves": true,
     "ConflictResolutionPolicy": {
       "conflictsAllowed": 0.8
     },
@@ -94,10 +90,7 @@
     "StorageAccountName": "",
     "StorageContainerName": "grace-objects",
     "RepositoryType": "private",
-    "RepositoryStatus": "active",
-    "AnonymousAccess": false,
     "AllowsLargeFiles": false,
-    "DefaultServerApiVersion": "latest",
     "DefaultBranchName": "main",
     "LogicalDeleteDays": 30,
     "SaveDays": 7,
@@ -105,7 +98,6 @@
     "DirectoryVersionCacheDays": 1,
     "DiffCacheDays": 1,
     "Description": "",
-    "RecordSaves": true,
     "ConflictResolutionPolicy": {
       "conflictsAllowed": 0.8
     },
