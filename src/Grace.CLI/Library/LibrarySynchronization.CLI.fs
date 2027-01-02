@@ -1581,12 +1581,21 @@ module internal LibrarySynchronization =
                 |> Option.defaultValue Grace.Types.Common.ItemKind.Directory
 
             // The replacement may own a same-named child as well as its parent. Its bytes
-            // stay there. Only the pending path changes; the accepted create publishes later.
+            // stay there. Only the retained paths change; the accepted create or edit publishes later.
             let ownedChild =
-                rows
-                |> Array.exists (fun (op, _) -> pathsEqual op.SourcePath source && (creationParent op).IsSome)
+                rows |> Array.exists (fun (op, _) -> pathsEqual op.SourcePath source)
                 && items
                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
+
+            // No physical rename means children captured under the live replacement keep their paths.
+            let rows =
+                if ownedChild then
+                    let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+                    rows
+                    |> Array.filter (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+                else
+                    rows
 
             match (if ownedChild then None else kind source), kind destination with
             | None, Some _ when ownedChild -> invalidOp "The restored Library child destination is occupied."

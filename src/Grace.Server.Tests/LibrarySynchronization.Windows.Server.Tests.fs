@@ -6231,7 +6231,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Issue #1687. Submit deletes with A's namespace versions, then leave B at the original placement.
-    let private deleteLocationAsync copyA copyB repositoryId (proxy: AuthenticatedProxy) nested =
+    let private deleteLocationWithFileAsync copyA copyB repositoryId (proxy: AuthenticatedProxy) nested (seedFile: string option) =
         task {
             let folders = if nested then [| "Outer"; "Inner" |] else [| "Outer" |]
             let mutable path = Path.Combine(copyA, "Library")
@@ -6242,8 +6242,16 @@ module LibrarySynchronizationWindowsServerTests =
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
                 ()
 
+            for file in Option.toArray seedFile do
+                File.WriteAllText(Path.Combine(path, file), "before the edit")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                ()
+
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let originals = folders |> Array.map (liveItemNamed copyA repositoryId)
+
+            for file in Option.toArray seedFile do
+                do! deleteOverHttpAsync repositoryId (liveItemNamed copyA repositoryId file)
 
             for folder in Array.rev originals do
                 do! deleteOverHttpAsync repositoryId folder
@@ -6259,6 +6267,9 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(Directory.Exists(Path.Combine(copyB, "Library", relative)), Is.True)
             return originals, relative
         }
+
+    /// Leave B with the original empty directory before it sees the deletes.
+    let private deleteLocationAsync copyA copyB repositoryId proxy nested = deleteLocationWithFileAsync copyA copyB repositoryId proxy nested None
 
     /// B starts blocked without a receipt. Lose the first successful reply, then retry from a new CLI process.
     let private recoverBlockedCreateAsync copy repositoryId (proxy: AuthenticatedProxy) =
@@ -6431,14 +6442,19 @@ module LibrarySynchronizationWindowsServerTests =
 
     /// A replacement uses the old path, then leaves it before B submits against the original parent.
     /// Restoring that parent must neither move the replacement's files nor block on B's retained child.
-    let private replacementLeavesAsync renamed emptyDirectory sameName interrupt =
+    let private replacementLeavesAsync renamed emptyDirectory scenario =
         task {
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
 
             let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "replacement-leaves"
             use proxy = createdProxy
-            let! originals, name = deleteLocationAsync copyA copyB repositoryId proxy false
+            let edit = scenario = "edit"
+            let populated = scenario = "populated"
+            let sameName = scenario <> "sibling" && scenario <> "restart"
+            let seed = if edit then Some "new.txt" else None
+            let! originals, name = deleteLocationWithFileAsync copyA copyB repositoryId proxy false seed
+            let edited = seed |> Option.map (liveItemNamed copyB repositoryId)
             let original = Array.exactlyOne originals
             let! replacement = occupyDirectoryAsync repositoryId { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } name
             Assert.That(replacement.ItemId, Is.Not.EqualTo original.ItemId)
@@ -6472,7 +6488,10 @@ module LibrarySynchronizationWindowsServerTests =
             else
                 File.WriteAllText(path, "belongs to Outer")
 
-            if interrupt then
+            if populated then
+                File.WriteAllText(Path.Combine(path, "b.txt"), "captured under the live child")
+
+            if scenario = "restart" then
                 // Stop only on the return from Drafts, after the restored parent has been prepared.
                 localSql
                     copyB
@@ -6499,6 +6518,12 @@ module LibrarySynchronizationWindowsServerTests =
                 else
                     files
 
+            let files =
+                if populated then
+                    Array.append files [| "Drafts/Empty/b.txt", "captured under the live child" |]
+                else
+                    files
+
             let folders =
                 if sameName && emptyDirectory then
                     [| name; relative; "Drafts"; "Drafts/Empty" |]
@@ -6511,13 +6536,21 @@ module LibrarySynchronizationWindowsServerTests =
 
             do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] files folders
 
-            let creation =
+            let local =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                 |> Array.filter (fun op -> op.Direction = "local")
+
+            Assert.That(local.Length, Is.EqualTo(if populated then 2 else 1))
+
+            let pending =
+                local
+                |> Array.filter (fun op -> op.SourcePath = $"Library/{relative}")
                 |> Array.exactlyOne
 
-            Assert.That(creation.Terminal, Is.True)
-            Assert.That((frozenRequest creation).DestinationParent.Value.ItemId, Is.EqualTo(Some original.ItemId))
+            Assert.That(pending.Terminal, Is.True)
+
+            if not edit then
+                Assert.That((frozenRequest pending).DestinationParent.Value.ItemId, Is.EqualTo(Some original.ItemId))
 
             for copy in [| copyA; copyB |] do
                 let childOf parent =
@@ -6528,8 +6561,20 @@ module LibrarySynchronizationWindowsServerTests =
                     |> Array.exactlyOne
 
                 let saved = childOf original.ItemId
-                Assert.That(saved.ItemId, Is.EqualTo creation.Receipt.Value.Change.Value.Item.ItemId)
+                Assert.That(saved.ItemId, Is.EqualTo pending.Receipt.Value.Change.Value.Item.ItemId)
                 Assert.That(saved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some original.ItemId))
+
+                if edit then
+                    Assert.That(saved.ItemId, Is.EqualTo edited.Value.ItemId)
+
+                if populated then
+                    let nested =
+                        local
+                        |> Array.filter (fun op -> op.SourcePath = "Library/Drafts/Empty/b.txt")
+                        |> Array.exactlyOne
+
+                    Assert.That(nested.Terminal, Is.True)
+                    Assert.That((frozenRequest nested).DestinationParent.Value.ItemId, Is.EqualTo(Some (childOf replacement.ItemId).ItemId))
 
                 if renamed then
                     Assert.That((liveItemNamed copy repositoryId "Drafts").ItemId, Is.EqualTo replacement.ItemId)
@@ -6542,12 +6587,15 @@ module LibrarySynchronizationWindowsServerTests =
 
     /// A replacement can be renamed away with its own file or deleted before the original parent returns.
     [<TestCase(true, false); TestCase(false, false); TestCase(false, true)>]
-    let DeletedLocationReplacementLeaves (renamed: bool) (emptyDirectory: bool) = replacementLeavesAsync renamed emptyDirectory false false
+    let DeletedLocationReplacementLeaves (renamed: bool) (emptyDirectory: bool) = replacementLeavesAsync renamed emptyDirectory "sibling"
 
     /// Both parents can own distinct children with the same name. Replay also runs capture after a failed path update.
     [<TestCase("file"); TestCase("directory"); TestCase("restart")>]
-    let DeletedLocationReplacementRecovery (scenario: string) =
-        replacementLeavesAsync true (scenario = "directory") (scenario <> "restart") (scenario = "restart")
+    let DeletedLocationReplacementRecovery (scenario: string) = replacementLeavesAsync true (scenario = "directory") scenario
+
+    /// Edits follow the original item. Pending children of the live replacement stay under that replacement.
+    [<TestCase("edit"); TestCase("populated")>]
+    let DeletedLocationReplacementOwnership (scenario: string) = replacementLeavesAsync true (scenario = "populated") scenario
 
     /// A file took the deleted directory's name. Stop B after the rename on disk but before SQLite records it.
     /// A fresh CLI must find the retained child without creating it again or overwriting A's file.
