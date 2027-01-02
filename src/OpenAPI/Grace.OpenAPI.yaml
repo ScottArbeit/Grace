@@ -67,11 +67,7 @@ paths:
                   Name: Main branch release approval
                   Subject: promotion-set.apply
                   RequiredResponder: user:bob
-                  NotificationUrl: https://approvals.example.net/grace
-                  NotificationUrlSafety: publicHttps
-                  AcknowledgeUnsafeLocalDevelopment: false
                   TimeoutSeconds: 3600
-                  OnTimeout: Reject
       responses:
         '200':
           $ref: '#/components/responses/ApprovalPolicyResponse'
@@ -4488,19 +4484,9 @@ components:
               example: promotion-set.apply
             RequiredResponder:
               type: string
-            NotificationUrl:
-              type: string
-              format: uri
-            NotificationUrlSafety:
-              $ref: '#/components/schemas/OutboundUrlSafety'
-            AcknowledgeUnsafeLocalDevelopment:
-              type: boolean
-              default: false
             TimeoutSeconds:
               type: integer
               nullable: true
-            OnTimeout:
-              $ref: '#/components/schemas/ApprovalTimeoutAction'
     UpdateApprovalPolicyParameters:
       $ref: '#/components/schemas/CreateApprovalPolicyParameters'
     ListApprovalPoliciesParameters:
@@ -4593,14 +4579,9 @@ components:
           $ref: '#/components/schemas/ApprovalScope'
         RequiredResponder:
           type: string
-        NotificationUrl:
-          $ref: '#/components/schemas/ScopedOutboundUrl'
-          nullable: true
         TimeoutSeconds:
           type: integer
           nullable: true
-        OnTimeout:
-          $ref: '#/components/schemas/ApprovalTimeoutAction'
         Status:
           $ref: '#/components/schemas/ApprovalPolicyStatus'
         CreatedBy:
@@ -4644,10 +4625,6 @@ components:
         UpdatedAt:
           $ref: '#/components/schemas/Instant'
           nullable: true
-        SupersededByApprovalRequestId:
-          type: string
-          format: uuid
-          nullable: true
     PromotionSetApprovalState:
       type: string
       enum:
@@ -4655,7 +4632,6 @@ components:
         - pending
         - approved
         - rejected
-        - expired
         - stale
     WebhookRuleParameters:
       allOf:
@@ -7209,16 +7185,6 @@ components:
         - suspended
         - closed
         - deleted
-    OutboundUrlSafety:
-      type: string
-      enum:
-        - publicHttps
-        - localUnsafeDevOnly
-    ApprovalTimeoutAction:
-      type: string
-      enum:
-        - reject
-        - expire
     ApprovalScope:
       type: object
       properties:
@@ -7248,14 +7214,6 @@ components:
         ApprovalPolicyVersion:
           type: integer
           nullable: true
-    ScopedOutboundUrl:
-      type: object
-      properties:
-        Url:
-          type: string
-          format: uri
-        Safety:
-          $ref: '#/components/schemas/OutboundUrlSafety'
     ApprovalPolicyStatus:
       type: string
       enum:
@@ -7268,9 +7226,6 @@ components:
         - pending
         - approved
         - rejected
-        - expired
-        - cancelled
-        - superseded
     ApprovalDecision:
       type: string
       enum:
@@ -7290,6 +7245,11 @@ components:
           nullable: true
         ClientDecisionId:
           type: string
+    OutboundUrlSafety:
+      type: string
+      enum:
+        - publicHttps
+        - localUnsafeDevOnly
     WebhookScope:
       type: object
       properties:
@@ -7306,6 +7266,14 @@ components:
           type: string
           format: uuid
           nullable: true
+    ScopedOutboundUrl:
+      type: object
+      properties:
+        Url:
+          type: string
+          format: uri
+        Safety:
+          $ref: '#/components/schemas/OutboundUrlSafety'
     WebhookRetryPolicy:
       type: object
       properties:

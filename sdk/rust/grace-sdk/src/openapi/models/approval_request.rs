@@ -39,8 +39,6 @@ pub struct ApprovalRequest {
     pub expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
     #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "SupersededByApprovalRequestId", skip_serializing_if = "Option::is_none")]
-    pub superseded_by_approval_request_id: Option<uuid::Uuid>,
 }
 
 impl ApprovalRequest {
@@ -59,7 +57,6 @@ impl ApprovalRequest {
             created_at: None,
             expires_at: None,
             updated_at: None,
-            superseded_by_approval_request_id: None,
         }
     }
 }

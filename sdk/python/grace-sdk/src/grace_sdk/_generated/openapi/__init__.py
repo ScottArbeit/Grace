@@ -58,7 +58,6 @@ __all__ = [
     "ApprovalRequestParameters",
     "ApprovalRequestStatus",
     "ApprovalScope",
-    "ApprovalTimeoutAction",
     "ApproveApprovalRequestParameters",
     "ArtifactDeletionResult",
     "AssignParameters",
@@ -408,7 +407,6 @@ from grace_sdk._generated.openapi.models.approval_request_decision import Approv
 from grace_sdk._generated.openapi.models.approval_request_parameters import ApprovalRequestParameters as ApprovalRequestParameters
 from grace_sdk._generated.openapi.models.approval_request_status import ApprovalRequestStatus as ApprovalRequestStatus
 from grace_sdk._generated.openapi.models.approval_scope import ApprovalScope as ApprovalScope
-from grace_sdk._generated.openapi.models.approval_timeout_action import ApprovalTimeoutAction as ApprovalTimeoutAction
 from grace_sdk._generated.openapi.models.approve_approval_request_parameters import ApproveApprovalRequestParameters as ApproveApprovalRequestParameters
 from grace_sdk._generated.openapi.models.artifact_deletion_result import ArtifactDeletionResult as ArtifactDeletionResult
 from grace_sdk._generated.openapi.models.assign_parameters import AssignParameters as AssignParameters

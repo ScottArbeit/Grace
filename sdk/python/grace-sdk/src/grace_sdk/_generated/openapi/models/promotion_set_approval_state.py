@@ -31,7 +31,6 @@ class PromotionSetApprovalState(str, Enum):
     PENDING = 'pending'
     APPROVED = 'approved'
     REJECTED = 'rejected'
-    EXPIRED = 'expired'
     STALE = 'stale'
 
     @classmethod
