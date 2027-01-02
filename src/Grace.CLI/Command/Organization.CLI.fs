@@ -224,8 +224,13 @@ module Organization =
 
     // Get subcommand
     /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-    type Get() =
+    type Get
+        internal (send: Parameters.Organization.GetOrganizationParameters -> System.Threading.Tasks.Task<GraceResult<Grace.Types.Organization.OrganizationDto>>)
+        =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = Get(fun parameters -> Grace.SDK.Organization.Get(parameters))
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -256,7 +261,7 @@ module Organization =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! result = Organization.Get(parameters)
+                                            let! result = send parameters
                                             t0.Increment(100.0)
                                             return result
                                         })
@@ -269,7 +274,7 @@ module Organization =
                                 return Ok graceReturnValue |> renderOutput parseResult
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                         else
-                            let! result = Organization.Get(parameters)
+                            let! result = send parameters
 
                             match result with
                             | Ok graceReturnValue ->

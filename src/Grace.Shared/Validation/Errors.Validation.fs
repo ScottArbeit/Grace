@@ -389,9 +389,7 @@ module Errors =
         | InvalidOwnerId
         | InvalidRepositoryId
         | InvalidRepositoryName
-        | InvalidRepositoryStatus
         | InvalidSaveDaysValue
-        | InvalidServerApiVersion
         | InvalidVisibilityValue
         | ReferenceIdsAreRequired
         | RepositoryContainsBranches
@@ -431,9 +429,7 @@ module Errors =
             | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
             | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
-            | InvalidRepositoryStatus -> getLocalizedString StringResourceName.InvalidRepositoryStatus
             | InvalidSaveDaysValue -> getLocalizedString StringResourceName.InvalidSaveDaysValue
-            | InvalidServerApiVersion -> getLocalizedString StringResourceName.InvalidServerApiVersion
             | InvalidVisibilityValue -> getLocalizedString StringResourceName.InvalidVisibilityValue
             | ReferenceIdsAreRequired -> getLocalizedString StringResourceName.ReferenceIdsAreRequired
             | RepositoryContainsBranches -> getLocalizedString StringResourceName.RepositoryContainsBranches

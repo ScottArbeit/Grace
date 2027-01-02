@@ -940,7 +940,7 @@ module WorkItemCreateOutputTests =
     open Spectre.Console
 
     /// Runs create against a stand-in server answer. Returns the WorkItemId in the request and everything the command printed.
-    let private create (outputFormat: string) (extraArgs: string array) (answer: string -> GraceResult<string>) =
+    let private create (outputFormat: string) (extraArgs: string array) (answer: string -> GraceResult<Grace.Types.WorkItem.CreateWorkItemResult>) =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
                 [|
@@ -999,7 +999,9 @@ module WorkItemCreateOutputTests =
 
     /// Mirrors the server's successful create response, including the ID from the request.
     let private created (workItemId: string) =
-        Ok((GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id").enhance("WorkItemId", Guid.Parse(workItemId)))
+        let id = Guid.Parse(workItemId)
+        let reply = (GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id").enhance("WorkItemId", id)
+        Ok(Grace.Types.WorkItem.CreateWorkItemResult.FromSuccess id reply)
 
     /// Counts the lines that tell the user which WorkItemId was generated.
     let private countIdLines (workItemId: string) (output: string) =
@@ -1024,8 +1026,15 @@ module WorkItemCreateOutputTests =
         let requestedId, output = create "Json" [||] created
         use document = JsonDocument.Parse(output)
 
-        document.RootElement.GetProperty("ReturnValue").GetString()
-        |> should equal "Synthetic success"
+        let value = document.RootElement.GetProperty("ReturnValue")
+
+        value.GetProperty("WorkItemId").GetGuid()
+        |> should equal (Guid.Parse(requestedId))
+
+        document.RootElement.GetProperty("CorrelationId").GetString()
+        |> should equal "synthetic-correlation-id"
+
+        value.GetProperty("Message").GetString() |> should equal "Synthetic success"
 
         let displayedId =
             document.RootElement.GetProperty("Properties").EnumerateArray()
@@ -1035,10 +1044,20 @@ module WorkItemCreateOutputTests =
         displayedId |> should not' (equal Guid.Empty)
         displayedId |> should equal (Guid.Parse(requestedId))
 
-    /// Create returns a string, so selecting a property must print only the JSON projection error.
-    [<TestCase("Normal")>]
-    [<TestCase("Verbose")>]
-    let ``create with select prints only the JSON projection error`` (outputFormat: string) =
+    /// Verify the pre-dispatch contract and the rendered value for both Create fields.
+    [<TestCase("Normal", "WorkItemId")>]
+    [<TestCase("Verbose", "WorkItemId")>]
+    [<TestCase("Json", "WorkItemId")>]
+    [<TestCase("Normal", "Message")>]
+    [<TestCase("Verbose", "Message")>]
+    [<TestCase("Json", "Message")>]
+    let ``create with select prints only the selected JSON value`` (outputFormat: string) (field: string) =
+        let entry =
+            CommandOutputContract.entries
+            |> List.find (fun item -> item.Identity.CommandId = "workitem.create")
+
+        entry.SupportsSelect |> should equal true
+        CommandOutputContract.returnValueAllowsPath entry [ field ] |> should equal true
         // The shared progress display uses the original console. Make progress visible even under a test runner.
         use progressOutput = new StringWriter()
         let profile = AnsiConsole.Console.Profile
@@ -1049,7 +1068,7 @@ module WorkItemCreateOutputTests =
             try
                 profile.Out <- AnsiConsoleOutput(progressOutput)
                 profile.Capabilities.Interactive <- true
-                create outputFormat [| "--select"; "WorkItemId" |] created
+                create outputFormat [| "--select"; field |] created
             finally
                 profile.Out <- originalOut
                 profile.Capabilities.Interactive <- wasInteractive
@@ -1058,8 +1077,8 @@ module WorkItemCreateOutputTests =
 
         use document = JsonDocument.Parse(output)
 
-        document.RootElement.GetProperty("Error").GetString()
-        |> should haveSubstring "--select path 'WorkItemId'"
+        document.RootElement.GetString()
+        |> should equal (if field = "WorkItemId" then requestedId else "Synthetic success")
 
         progressOutput.ToString() |> should equal String.Empty
 

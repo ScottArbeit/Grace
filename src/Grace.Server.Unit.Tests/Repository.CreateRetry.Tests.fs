@@ -1,6 +1,9 @@
 namespace Grace.Server.Tests
 
 open Grace.Actors.Interfaces
+open Grace.Server.Security
+open Grace.Server.Unit.Tests
+open Grace.Types.Authorization
 open Grace.Shared.Validation.Errors
 open Grace.Types.Branch
 open Grace.Types.Common
@@ -59,7 +62,9 @@ type RepositoryCreateRetryTests() =
                 member _.BeginScope _ = null
                 member _.IsEnabled _ = true
 
-                member _.Log(level, _, state, ex, format) = if level = LogLevel.Error then errors.Enqueue(format.Invoke(state, ex))
+                member _.Log(level, _, state, ex, format) =
+                    if level = LogLevel.Error then
+                        errors.Enqueue(format.Invoke(state, ex))
             }
 
         { new ILoggerFactory with
@@ -79,6 +84,10 @@ type RepositoryCreateRetryTests() =
     [<TestCase("Promotion", false, "create-again")>]
     [<TestCase("Promotion", true, "create")>]
     [<TestCase("Promotion", true, "create-again")>]
+    [<TestCase("DirectoryVersion", false, "http")>]
+    [<TestCase("DirectoryVersion", true, "http")>]
+    [<TestCase("Promotion", false, "http")>]
+    [<TestCase("Promotion", true, "http")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.FailedFirstSaveIsReportedAndTheSameCreateCompletes(failingSave: string, replyLost: bool, retryCorrelationId: string) =
         task {
@@ -94,13 +103,14 @@ type RepositoryCreateRetryTests() =
                 failFirstWrite replyLost reference
 
             // Every Branch and DirectoryVersion command that Repository creation sent, and each one's answer.
+            let throughHttp = retryCorrelationId = "http"
             let commands = ConcurrentQueue<string * GraceResult<string>>()
             let clearedNames = ConcurrentQueue<string>()
             let loggedErrors = ConcurrentQueue<string>()
             let grainId name (key: Guid) = GrainId.Create(GrainType.Create name, GrainIdKeyExtensions.CreateGuidKey key)
 
             let exactRelationships =
-                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                     failwith $"Unexpected exact relationship call {methodInfo.Name}.")
 
             /// Starts a new activation of every grain over what is saved now, and sends it one create.
@@ -112,9 +122,7 @@ type RepositoryCreateRetryTests() =
                     let activate name key (grain: Grain) =
                         ActorTestHarness.attachGrain grain (grainId name key) factory.Value ignore
 
-                        (grain.OnActivateAsync CancellationToken.None)
-                            .GetAwaiter()
-                            .GetResult()
+                        (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                         box grain
 
@@ -135,7 +143,8 @@ type RepositoryCreateRetryTests() =
 
                                     commands.Enqueue(command, result)
                                     return result
-                                }: Task<GraceResult<string>>
+                                }
+                                : Task<GraceResult<string>>
                             )
                         else
                             answer
@@ -153,7 +162,7 @@ type RepositoryCreateRetryTests() =
                             branchFor key
                         elif kind = typeof<IBranchActor> then
                             let grain = branchFor key
-                            box (ActorTestHarness.dispatchProxy<IBranchActor> (recording grain))
+                            box (ActorTestHarness.dispatchProxy<IBranchActor>(recording grain))
                         elif kind = typeof<IDirectoryVersionActor> then
                             let grain =
                                 activate
@@ -161,11 +170,11 @@ type RepositoryCreateRetryTests() =
                                     key
                                     (Grace.Actors.DirectoryVersion.DirectoryVersionActor(directoryVersion.Activate(), exactRelationships))
 
-                            box (ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (recording grain))
+                            box (ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(recording grain))
                         elif kind = typeof<IReferenceActor> then
                             activate "reference" key (Grace.Actors.Reference.ReferenceActor(reference.Activate(), exactRelationships))
                         elif kind = typeof<IRepositoryLibraryActor> then
-                            ActorTestHarness.dispatchProxy<IRepositoryLibraryActor> (fun methodInfo _ ->
+                            ActorTestHarness.dispatchProxy<IRepositoryLibraryActor>(fun methodInfo _ ->
                                 match methodInfo.Name with
                                 | "InitializeCatalog" -> box Task.CompletedTask
                                 | name -> failwith $"Unexpected Library call {name}.")
@@ -178,12 +187,7 @@ type RepositoryCreateRetryTests() =
                             if kind = typeof<IRepositoryNameActor> then
                                 ActorTestHarness.clearingNameGrain<IRepositoryNameActor> key "ClearRepositoryId" clearedNames.Enqueue
                             else
-                                grains
-                                    .GetOrAdd(
-                                        (kind, unbox<Guid> key),
-                                        (fun (requested, id) -> lazy (resolve requested id))
-                                    )
-                                    .Value)
+                                grains.GetOrAdd((kind, unbox<Guid> key), (fun (requested, id) -> lazy (resolve requested id))).Value)
 
                     let answer = ref (Error GraceError.Default: GraceResult<string>)
 
@@ -197,21 +201,155 @@ type RepositoryCreateRetryTests() =
                                     // With no storage provider, a DirectoryVersion's save looks up no earlier version to compare with.
                                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
 
+                                    // Exercise admission and the serialized response without starting a host.
+                                    let postCreate () =
+                                        task {
+                                            let scope = Scope.Repository(ownerId, organizationId, repositoryId)
+                                            let context = EntityNotFoundAnswers.createContext [ EntityNotFoundAnswers.assignment scope "RepositoryAdmin" ]
+                                            use services = context.RequestServices :?> IDisposable
+                                            use activity = (new System.Diagnostics.Activity("repository-create")).Start()
+
+                                            let ids =
+                                                { GraceIds.Default with
+                                                    OwnerId = ownerId
+                                                    OwnerIdString = string ownerId
+                                                    OrganizationId = organizationId
+                                                    OrganizationIdString = string organizationId
+                                                    RepositoryId = repositoryId
+                                                    RepositoryIdString = string repositoryId
+                                                    HasOwner = true
+                                                    HasOrganization = true
+                                                    HasRepository = true
+                                                }
+
+                                            context.Items[nameof GraceIds] <- ids
+                                            context.Items[Grace.Shared.Constants.CorrelationId] <- correlationId
+
+                                            let parameters =
+                                                Grace.Shared.Parameters.Repository.CreateRepositoryParameters(
+                                                    RepositoryName = "create-retry",
+                                                    RepositoryId = string repositoryId,
+                                                    OwnerId = string ownerId,
+                                                    OrganizationId = string organizationId,
+                                                    ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage,
+                                                    CorrelationId = correlationId
+                                                )
+
+                                            let bytes = System.Text.Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters)
+                                            use body = new System.IO.MemoryStream(bytes)
+                                            context.Request.Method <- "POST"
+                                            context.Request.Path <- Microsoft.AspNetCore.Http.PathString("/repository/create")
+                                            context.Request.ContentType <- "application/json"
+                                            context.Request.ContentLength <- Nullable(int64 bytes.Length)
+                                            context.Request.Body <- body
+                                            let saved = eventsOf repository
+                                            let priorContainer = Grace.Actors.Context.cosmosContainer
+                                            let priorLogger = Grace.Server.ApplicationContext.loggerFactory
+
+                                            let container =
+                                                RecordingCosmosContainer(fun _ ->
+                                                    // Only name validation needs a query. Child actors use the in-memory documents.
+                                                    Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
+
+                                                    let rows =
+                                                        if saved.IsEmpty then
+                                                            [||]
+                                                        else
+                                                            [|
+                                                                box (Grace.Actors.Services.RepositoryEventValue(State = Array.ofList saved))
+                                                            |]
+
+                                                    [ Ok rows ])
+
+                                            try
+                                                Grace.Server.ApplicationContext.loggerFactory <-
+                                                    Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                                                Grace.Actors.Context.setCosmosContainer container
+                                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                                let! _ = Grace.Server.Repository.Create (fun _ -> Task.FromResult None) context
+                                                context.Response.Body.Position <- 0L
+                                                use reader = new System.IO.StreamReader(context.Response.Body)
+                                                let! json = reader.ReadToEndAsync()
+                                                Assert.That(json, Does.Not.Contain privateDetail)
+                                                Assert.That(context.Response.StatusCode, Is.EqualTo(if saved.IsEmpty then 400 else 200), json)
+
+                                                if saved.IsEmpty then
+                                                    return Error(Grace.Shared.Utilities.deserialize<GraceError> json)
+                                                else
+                                                    return Ok(Grace.Shared.Utilities.deserialize<GraceReturnValue<string>> json)
+                                            finally
+                                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
+                                                Grace.Actors.Context.setCosmosContainer priorContainer
+                                                Grace.Server.ApplicationContext.loggerFactory <- priorLogger
+                                        }
+
                                     let! created =
-                                        factory
-                                            .Value
-                                            .GetGrain<IRepositoryActor>(
-                                                repositoryId
-                                            )
-                                            .Handle
-                                            (RepositoryCommand.Create(
+                                        if throughHttp then
+                                            postCreate ()
+                                        else
+                                            factory.Value.GetGrain<IRepositoryActor>(repositoryId).Handle
+                                                (RepositoryCommand.Create(
+                                                    "create-retry",
+                                                    repositoryId,
+                                                    ownerId,
+                                                    organizationId,
+                                                    ObjectStorageProvider.AzureBlobStorage
+                                                ))
+                                                (EventMetadata.New correlationId "owner")
+
+                                    match created with
+                                    | Error _ -> ()
+                                    | Ok _ when throughHttp -> ()
+                                    | Ok prepared ->
+                                        Assert.That(string prepared.Properties["FirstAccessAttempt"], Is.EqualTo "True")
+                                        let actor = factory.Value.GetGrain<IRepositoryActor>(repositoryId)
+
+                                        let request =
+                                            RepositoryCommand.Create(
                                                 "create-retry",
                                                 repositoryId,
                                                 ownerId,
                                                 organizationId,
                                                 ObjectStorageProvider.AzureBlobStorage
-                                            ))
-                                            (EventMetadata.New correlationId "owner")
+                                            )
+
+                                        let metadata = EventMetadata.New "resume" "owner"
+                                        let! conflicting = actor.Handle request (EventMetadata.New "other" "different")
+                                        Assert.That(Result.isError conflicting, Is.True)
+                                        let! edited = actor.Handle (RepositoryCommand.SetDescription "kept") (EventMetadata.New "edit" "owner")
+                                        Assert.That(Result.isOk edited, Is.True)
+                                        let! interrupted = actor.Handle request metadata
+
+                                        match interrupted with
+                                        | Error error -> Assert.Fail error.Error
+                                        | Ok resumed ->
+                                            // Model a lost reply, removal, and unavailable evaluation without granting a role.
+                                            let unexpected () = failwith "Retry attempted to assign access."
+                                            let finish () = actor.CompleteCreation request metadata
+
+                                            let retry decision =
+                                                CreatorScopeAdminGrant.finishRepositoryCreation resumed unexpected (fun () -> Task.FromResult decision) finish
+
+                                            let! denied = retry (Decided(Denied "removed"))
+
+                                            match denied with
+                                            | Error(CreatorScopeAdminGrant.GrantFailed _) -> ()
+                                            | _ -> Assert.Fail "Expected explicit recovery."
+
+                                            let! unavailable = retry (CouldNotEvaluate(TimeoutException()))
+
+                                            match unavailable with
+                                            | Error(CreatorScopeAdminGrant.ConfirmationUnavailable _) -> ()
+                                            | _ -> Assert.Fail "Expected an unavailable confirmation."
+
+                                            let! finished = retry (Decided(Allowed "existing"))
+                                            Assert.That(Result.isOk finished, Is.True)
+                                            let! dto = actor.Get "read"
+                                            Assert.That(dto.Description, Is.EqualTo "kept")
+
+                                        let! duplicate = actor.Handle request metadata
+                                        Assert.That(Result.isError duplicate, Is.True)
 
                                     answer.Value <- created
                                 finally
@@ -249,9 +387,7 @@ type RepositoryCreateRetryTests() =
 
                 let diagnosis =
                     loggedErrors
-                    |> Seq.filter (fun logged ->
-                        logged.Contains(string repositoryId)
-                        && logged.Contains(string failedStep))
+                    |> Seq.filter (fun logged -> logged.Contains(string repositoryId) && logged.Contains(string failedStep))
                     |> Seq.toList
 
                 Assert.That(diagnosis.Length, Is.EqualTo 1, "The server logs the failed creation step once.")
@@ -260,7 +396,7 @@ type RepositoryCreateRetryTests() =
                 Assert.That(reported.CorrelationId, Is.EqualTo "create")
             | reported, cause -> Assert.Fail $"Expected the failed save's error, got %A{reported} from %A{cause}."
 
-            let! second = create retryCorrelationId
+            let! second = create (if throughHttp then "create" else retryCorrelationId)
 
             match second with
             | Ok completed ->
@@ -270,9 +406,14 @@ type RepositoryCreateRetryTests() =
                 )
             | Error error -> Assert.Fail $"The same create did not complete the Repository: {error.Error}"
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(clearedNames.Count, Is.EqualTo 1, "Replaying a saved creation leaves the name mapping alone.")
-                Assert.That((eventsOf repository).Length, Is.EqualTo 1, "Repository events")
+
+                match eventsOf repository |> Seq.map (fun e -> e.Event) |> Seq.toList with
+                | [ Initialized _; AccessStarted; Created _ ] when throughHttp -> ()
+                | [ Initialized _; AccessStarted; DescriptionSet "kept"; Created _ ] when not throughHttp -> ()
+                | other -> Assert.Fail $"Unexpected Repository history %A{other}"
+
                 Assert.That((eventsOf branch).Length, Is.EqualTo 1, "Branch events")
                 Assert.That((eventsOf directoryVersion).Length, Is.EqualTo 1, "DirectoryVersion events")
                 Assert.That((eventsOf reference).Length, Is.EqualTo 1, "Reference events"))

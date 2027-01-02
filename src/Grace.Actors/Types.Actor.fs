@@ -15,6 +15,16 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for types keys, proxies, state, or workflow transitions.
 module Types =
 
+    /// Preserve the event error's outer details and append the cause only when one exists.
+    let internal withExceptionDetails (response: ExceptionResponse) (error: GraceError) =
+        let details =
+            match response.innerException with
+            | null
+            | "null" -> response.``exception``
+            | inner -> response.``exception`` + inner
+
+        error.enhance ("Exception details", details)
+
     /// Writes an event-sourced actor's state after it appended an event (#1162). If the write fails, the activation
     /// retires before the failure propagates, so the next message reloads durable history instead of deciding from an
     /// event that may never have been stored. Same approach as RepositoryStorageMeter's RetireActivation.
@@ -25,8 +35,8 @@ module Types =
                     try
                         do! state.WriteStateAsync()
                         return None
-                    with
-                    | ex -> return Some ex
+                    with ex ->
+                        return Some ex
                 }
 
             match writeError with
@@ -51,7 +61,7 @@ module Types =
         /// True when the most recent delete-related event is a logical deletion with `reminderCorrelationId`.
         let isCurrentDeletion (classify: 'TEvent -> DeletionEvent option) (events: seq<'TEvent>) (reminderCorrelationId: CorrelationId) =
             match events |> Seq.choose classify |> Seq.tryLast with
-            | Some (LogicalDeletion correlationId) -> correlationId = reminderCorrelationId
+            | Some(LogicalDeletion correlationId) -> correlationId = reminderCorrelationId
             | Some DeletionEnded
             | None -> false
 
@@ -109,7 +119,7 @@ module Types =
         /// A Reference that is already Public or is logically deleted needs no Reveal.
         let tryGetEligibleReferenceId (revealedAt: NodaTime.Instant) (referenceEvents: global.Grace.Types.Reference.ReferenceEvent array) =
             match Array.tryHead referenceEvents with
-            | Some { Event = global.Grace.Types.Reference.ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, links, _); Metadata = metadata } when
+            | Some { Event = global.Grace.Types.Reference.ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, _, _, links, _); Metadata = metadata } when
                 metadata.Timestamp < revealedAt
                 && not
                    <| Seq.exists
@@ -121,13 +131,13 @@ module Types =
                 let referenceDto =
                     referenceEvents
                     |> Array.fold
-                        (fun current referenceEvent ->
-                            current
-                            |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
+                        (fun current referenceEvent -> current |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
                         global.Grace.Types.Reference.ReferenceDto.Default
 
-                if referenceDto.Visibility = global.Grace.Types.Visibility.ResourceVisibility.Private
-                   && referenceDto.DeletedAt.IsNone then
+                if
+                    referenceDto.Visibility = global.Grace.Types.Visibility.ResourceVisibility.Private
+                    && referenceDto.DeletedAt.IsNone
+                then
                     Some referenceId
                 else
                     None
@@ -204,17 +214,16 @@ module Types =
                 let referenceDto =
                     referenceEvents
                     |> Array.fold
-                        (fun current referenceEvent ->
-                            current
-                            |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
+                        (fun current referenceEvent -> current |> global.Grace.Types.Reference.ReferenceDto.UpdateDto referenceEvent)
                         global.Grace.Types.Reference.ReferenceDto.Default
 
                 let deletedBy =
-                    match referenceEvents
-                          |> Seq.choose PhysicalDeletionGuard.referenceDeletionEvent
-                          |> Seq.tryLast
-                        with
-                    | Some (LogicalDeletion deletedBy) -> Some deletedBy
+                    match
+                        referenceEvents
+                        |> Seq.choose PhysicalDeletionGuard.referenceDeletionEvent
+                        |> Seq.tryLast
+                    with
+                    | Some(LogicalDeletion deletedBy) -> Some deletedBy
                     | _ -> None
 
                 /// Reports whether the Reference already stored an event with the CorrelationId.
@@ -225,13 +234,9 @@ module Types =
                 let step =
                     match deletion, deletedBy with
                     | Some deletion, None when not (stored deletion.Metadata.CorrelationId) -> Some(DeleteWith deletion)
-                    | Some deletion, Some deletedBy when
-                        undoneBy.ContainsKey deletedBy
-                        && not (stored deletion.Metadata.CorrelationId)
-                        ->
+                    | Some deletion, Some deletedBy when undoneBy.ContainsKey deletedBy && not (stored deletion.Metadata.CorrelationId) ->
                         Some(RedeleteWith(undoneBy[deletedBy], deletion))
                     | None, Some deletedBy when undoneBy.ContainsKey deletedBy -> Some(RestoreWith undoneBy[deletedBy])
                     | _ -> None
 
-                step
-                |> Option.map (fun step -> referenceDto.ReferenceId, step))
+                step |> Option.map (fun step -> referenceDto.ReferenceId, step))

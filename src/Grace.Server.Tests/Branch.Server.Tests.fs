@@ -1206,6 +1206,44 @@ module BranchServerTestHelpers =
                 }
         }
 
+    /// Add conflict.txt independently on both Branches so NoConflicts blocks this Promotion.
+    let conflictingPromotionAsync (repository: string) (ct: Threading.CancellationToken) =
+        task {
+            let policy =
+                Parameters.Repository.SetConflictResolutionPolicyParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repository,
+                    ConflictResolutionPolicy = nameof ConflictResolutionPolicy.NoConflicts,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/repository/setConflictResolutionPolicy", createJsonContent policy, ct)
+            let! body = response.Content.ReadAsStringAsync ct
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+            let upload path content = uploadTextFileAsync repository path content
+            let! theirs = upload "conflict.txt" $"theirs {repository}\n"
+            let! receivingFile = upload "receiving.txt" $"receiving {repository}\n"
+            let! promotion = createBasedPromotionAsync repository "Peer" [ receivingFile ] [ theirs ]
+            let! mainId = stagingBranchId repository
+            let! main = getBranchAsync repository mainId
+            let! target = createBranchAsync repository main $"PeerTarget{Guid.NewGuid():N}"
+            do! enablePromotionAsync repository target
+            do! enableAssignAsync repository target
+            let! ours = upload "conflict.txt" $"ours {repository}\n"
+            let! targetRoot = saveRootWithFilesAsync repository [ ours ]
+            let! assignedId = createRootReferenceAsync repository "/branch/assign" target targetRoot
+
+            let pointer: PromotionSet.PromotionPointer =
+                {
+                    BranchId = promotion.Receiving.BranchId
+                    ReferenceId = promotion.PromotionReferenceId
+                    DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                }
+
+            return target, pointer, assignedId, targetRoot.DirectoryVersionId
+        }
+
     /// Saves branch reference through the branch test routes.
     let private saveBranchReferenceAsync repositoryId (branch: Branch.BranchDto) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         task {
@@ -4036,13 +4074,13 @@ type BranchServer() =
                     $"{exportName} BranchHashQueryParameters must declare Blake3Hash."
                 )
 
-                let queryAllOf = blockAt schemas [ "    BranchQueryParameters:"; "      allOf:" ]
+                let hashProperties = blockUnder hashAllOf "          properties:"
+                Assert.That(hasLine hashProperties "            Sha256Hash:", Is.True, $"{exportName} must support SHA-256 lookup.")
 
-                Assert.That(
-                    hasLine (blockUnder queryAllOf "          properties:") "            Sha256Hash:",
-                    Is.True,
-                    $"{exportName} BranchQueryParameters must declare Sha256Hash."
-                )
+                let queryAllOf = blockAt schemas [ "    BranchQueryParameters:"; "      allOf:" ]
+                let queryProperties = blockUnder queryAllOf "          properties:"
+                Assert.That(hasLine queryProperties "            ReferenceId:", Is.True, $"{exportName} must keep ReferenceId.")
+                Assert.That(hasLine queryProperties "            Sha256Hash:", Is.False, $"{exportName} must omit SHA-256 on ID-only requests.")
 
             use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
 
@@ -4550,6 +4588,66 @@ type BranchServer() =
                     Assert.That(Current().BranchId, Is.EqualTo topic.BranchId)
             })
 
+    /// Only the automatic Rebase is exempt. A Save or explicit Rebase counts even on the same empty root.
+    [<TestCase(false, TestName = "RepositoryIsEmptyUntilChildBranchSave")>]
+    [<TestCase(true, TestName = "ExplicitRebaseBlocksInitEvenAfterLogicalDeletion")>]
+    member _.RepositoryIsEmptyUntilAnotherReference(explicitRebase: bool) =
+        task {
+            let! repo = BranchServerTestHelpers.createRepositoryAsync "Init"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repo testUserId "RepositoryAdmin"
+
+            /// Read through the same route that guards repository init.
+            let assertEmpty (expected: bool) =
+                task {
+                    let request = Parameters.Repository.IsEmptyParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- repo
+                    request.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/repository/isEmpty", createJsonContent request)
+                    do! BranchServerTestHelpers.assertOk response
+                    let! result = deserializeContent<GraceReturnValue<bool>> response
+                    Assert.That(result.ReturnValue, Is.EqualTo(expected))
+                }
+
+            do! assertEmpty true
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync Client repo
+            let parent = Array.exactlyOne branches
+            let! child = BranchServerTestHelpers.createBranchAsync repo parent $"Init{Guid.NewGuid():N}"
+            do! assertEmpty true
+
+            if explicitRebase then
+                let rebase = Parameters.Branch.RebaseParameters()
+                rebase.OwnerId <- ownerId
+                rebase.OrganizationId <- organizationId
+                rebase.RepositoryId <- repo
+                rebase.BranchId <- string child.BranchId
+                rebase.ReferenceId <- Guid.NewGuid()
+                rebase.BasedOn <- parent.LatestPromotion.ReferenceId
+                rebase.CorrelationId <- generateCorrelationId ()
+                use! rebased = Client.PostAsync("/branch/rebase", createJsonContent rebase)
+                do! BranchServerTestHelpers.assertOk rebased
+                do! assertEmpty false
+
+                let delete = Parameters.Branch.DeleteBranchParameters()
+                delete.OwnerId <- ownerId
+                delete.OrganizationId <- organizationId
+                delete.RepositoryId <- repo
+                delete.BranchId <- rebase.BranchId
+                delete.DeleteReason <- "Check init while the Rebase is still stored"
+                delete.CorrelationId <- generateCorrelationId ()
+                use! deleted = Client.PostAsync("/branch/delete", createJsonContent delete)
+                do! BranchServerTestHelpers.assertOk deleted
+                let! stored = BranchServerTestHelpers.waitForReferenceDeletedAsync repo child.BranchId rebase.ReferenceId
+                Assert.That(stored.ReferenceId, Is.EqualTo(rebase.ReferenceId))
+                Assert.That(stored.DeletedAt.IsSome, Is.True)
+            else
+                use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repo child parent.LatestPromotion.DirectoryId parent.LatestPromotion.Sha256Hash
+                do! BranchServerTestHelpers.assertOk saved
+
+            do! assertEmpty false
+        }
+
     /// Init with or without the configured Repository name saves the working file and records status only after publication.
     [<Test; NonParallelizable>]
     member _.ProductionRepositoryInitializationCommitsExactStateOnlyAfterPublication() =
@@ -4625,8 +4723,10 @@ type BranchServer() =
                                 else
                                     [| "repository"; "init"; "--output"; outputMode |]
 
-                            let initExitCode, initOutput = BranchServerTestHelpers.runGraceCommandWithCapturedStdout initArgs
+                            /// Repeat the same command after a failed or successful Save.
+                            let runInit () = BranchServerTestHelpers.runGraceCommandWithCapturedStdout initArgs
 
+                            let initExitCode, initOutput = runInit ()
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
                             if outputMode = "Json" then
@@ -4665,6 +4765,26 @@ type BranchServer() =
                                     BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
 
                                 Assert.That(referencesAfterFailure.Length, Is.EqualTo(referencesBeforeInitialization.Length))
+
+                                let retryExitCode, retryOutput = runInit ()
+                                Assert.That(retryExitCode, Is.EqualTo(0), retryOutput)
+
+                                let! afterRetry =
+                                    BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+
+                                Assert.That(afterRetry.Length, Is.EqualTo(referencesBeforeInitialization.Length + 1))
+
+                                let repeatExitCode, repeatOutput = runInit ()
+                                Assert.That(repeatExitCode, Is.EqualTo(-1), repeatOutput)
+                                use refusal = System.Text.Json.JsonDocument.Parse(repeatOutput)
+                                let expected = RepositoryError.getErrorMessage RepositoryError.RepositoryIsAlreadyInitialized
+
+                                Assert.That(refusal.RootElement.GetProperty("Error").GetString(), Does.Contain(expected))
+
+                                let! afterRefusal =
+                                    BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+
+                                Assert.That(afterRefusal.Length, Is.EqualTo(afterRetry.Length))
                             else
                                 Assert.That(initExitCode, Is.EqualTo(0))
                                 let! initializedStatus = Grace.CLI.Services.readGraceStatusFile ()

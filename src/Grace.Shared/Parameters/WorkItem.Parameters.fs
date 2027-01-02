@@ -118,7 +118,6 @@ module WorkItem =
         member val public SummaryMimeType = String.Empty with get, set
         member val public PromptContent = String.Empty with get, set
         member val public PromptMimeType = String.Empty with get, set
-        member val public PromptOrigin = String.Empty with get, set
         member val public PromotionSetId = String.Empty with get, set
         member val public SummaryArtifactId = String.Empty with get, set
         member val public PromptArtifactId = String.Empty with get, set

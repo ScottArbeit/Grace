@@ -18,7 +18,6 @@ module DoctorCliParsingTests =
                 [|
                     "doctor"
                     "--full"
-                    "--offline"
                     "--list-checks"
                     "--check"
                     "config"
@@ -30,6 +29,12 @@ module DoctorCliParsingTests =
 
         parseResult.Errors.Count |> should equal 0
 
+    /// Reject the removed option before a diagnostic can run.
+    [<Test>]
+    let ``doctor rejects the removed offline option`` () =
+        let parsed = GraceCommand.fullRootCommand.Value.Parse([| "doctor"; "--offline" |])
+        parsed.Errors.Count |> should be (greaterThan 0)
+
     /// Verifies that doctor command accepts global introspection and selection options.
     [<Test>]
     let ``doctor command accepts global introspection and selection options`` () =
@@ -37,13 +42,7 @@ module DoctorCliParsingTests =
             [
                 [| "doctor"; "--schema" |]
                 [| "doctor"; "--examples" |]
-                [|
-                    "--output"
-                    "Json"
-                    "doctor"
-                    "--select"
-                    "Status"
-                |]
+                [| "--output"; "Json"; "doctor"; "--select"; "Status" |]
             ]
 
         for args in cases do
@@ -56,13 +55,11 @@ module DoctorCliParsingTests =
     let ``doctor command rejects repair option in scaffold slice`` () =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "doctor"; "--repair" |])
 
-        parseResult.Errors.Count
-        |> should be (greaterThan 0)
+        parseResult.Errors.Count |> should be (greaterThan 0)
 
     /// Verifies that doctor command rejects check option without value.
     [<TestCaseSource(nameof emptyCheckCases)>]
     let ``doctor command rejects check option without value`` (args: string array) =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(args)
 
-        parseResult.Errors.Count
-        |> should be (greaterThan 0)
+        parseResult.Errors.Count |> should be (greaterThan 0)

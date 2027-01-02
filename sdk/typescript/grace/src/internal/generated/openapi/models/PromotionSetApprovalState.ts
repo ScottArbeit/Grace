@@ -22,7 +22,6 @@ export const PromotionSetApprovalState = {
     Pending: 'pending',
     Approved: 'approved',
     Rejected: 'rejected',
-    Expired: 'expired',
     Stale: 'stale'
 } as const;
 export type PromotionSetApprovalState = typeof PromotionSetApprovalState[keyof typeof PromotionSetApprovalState];

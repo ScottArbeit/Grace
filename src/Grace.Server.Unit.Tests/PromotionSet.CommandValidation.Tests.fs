@@ -479,20 +479,6 @@ type PromotionSetCommandValidationTests() =
             Assert.That(summary.Reason, Is.EqualTo(Some "Multiple enabled approval policies match promotion apply scope; apply requires exactly one."))
         }
 
-    /// Verifies that derived Approval Summary Keeps Explicit Expired Status When Request Expires At Is Past.
-    [<Test>]
-    member _.DerivedApprovalSummaryKeepsExplicitExpiredStatusWhenRequestExpiresAtIsPast() =
-        let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
-        let policy = approvalPolicyFor dto (Guid.NewGuid()) 1
-
-        let request = { approvalRequestFor dto policy with Status = ApprovalRequestStatus.Expired; ExpiresAt = Some(Instant.FromUtc(2026, 1, 1, 0, 0)) }
-
-        let summary = Grace.Server.PromotionSet.approvalSummaryFromRequest dto policy (Some request)
-
-        Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Expired))
-        Assert.That(summary.ApprovalPolicyId, Is.EqualTo(Some policy.ApprovalPolicyId))
-        Assert.That(summary.Reason, Is.EqualTo(Some "Approval request is expired."))
-
     /// Verifies that derived Approval Summary Reports Past Expires At Pending Request As Stale.
     [<Test>]
     member _.DerivedApprovalSummaryReportsPastExpiresAtPendingRequestAsStale() = assertPastExpiresAtSummaryIsStaleFor ApprovalRequestStatus.Pending

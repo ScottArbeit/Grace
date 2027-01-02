@@ -22,20 +22,36 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for reminder keys, proxies, state, or workflow transitions.
 module Reminder =
 
+    /// Exact ActorName values that Remind can dispatch.
+    let internal supportedActorNames =
+        [
+            ActorName.Owner
+            ActorName.Organization
+            ActorName.Repository
+            ActorName.Branch
+            ActorName.DirectoryVersion
+            ActorName.Reference
+            ActorName.UploadSession
+            ActorName.Artifact
+            ActorName.Diff
+        ]
+
     /// Applies Create or GetOrAdd selection and strictly awaits the selected Reminder state write.
     let private persistReminderWith overwrite recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         task {
             let reminder =
-                if overwrite
-                   || (not recordExists
-                       && reminderState.Reminder.ReminderId = ReminderId.Empty) then
+                if
+                    overwrite
+                    || (not recordExists && reminderState.Reminder.ReminderId = ReminderId.Empty)
+                then
                     requestedReminder
                 else
                     reminderState.Reminder
 
             reminderState.Reminder <- reminder
 
-            if overwrite || not recordExists then do! writeState ()
+            if overwrite || not recordExists then
+                do! writeState ()
 
             return reminder
         }
@@ -57,22 +73,14 @@ module Reminder =
     let internal heldExpiryError (heldUntil: Instant) correlationId =
         (GraceError.Create "The Reference is kept because its Repository was deleted; its expiry is due later." correlationId)
             .enhance(HeldUntilProperty, NodaTime.Text.InstantPattern.ExtendedIso.Format heldUntil)
-            .enhance ("IsRetryable", "true")
+            .enhance("IsRetryable", "true")
 
     /// Reads the time a held expiry's answer says its reminder is due again.
     let private heldUntil (result: Result<unit, GraceError>) =
         match result with
         | Error error ->
             match error.Properties.TryGetValue HeldUntilProperty with
-            | true, value ->
-                Some(
-                    NodaTime
-                        .Text
-                        .InstantPattern
-                        .ExtendedIso
-                        .Parse(string value)
-                        .GetValueOrThrow()
-                )
+            | true, value -> Some(NodaTime.Text.InstantPattern.ExtendedIso.Parse(string value).GetValueOrThrow())
             | _ -> None
         | Ok _ -> None
 
@@ -147,8 +155,8 @@ module Reminder =
                             try
                                 do! reminderState.ReadStateAsync()
                                 return None
-                            with
-                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                            with ex ->
+                                return Some(ExceptionDispatchInfo.Capture ex)
                         }
 
                     match reloadFailure with
@@ -187,8 +195,7 @@ module Reminder =
                     )
 
                     return reminder
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Error persisting reminder {ReminderId}. Actor {ActorName}||{ActorId}.",
@@ -225,8 +232,8 @@ module Reminder =
                                         try
                                             do! reminderState.WriteStateAsync()
                                             return None
-                                        with
-                                        | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                                        with ex ->
+                                            return Some(ExceptionDispatchInfo.Capture ex)
                                     }
 
                                 match writeFailure with
@@ -242,8 +249,8 @@ module Reminder =
                                             try
                                                 do! this.EnsurePersistedStateIsCurrentAsync()
                                                 return true
-                                            with
-                                            | _ -> return false
+                                            with _ ->
+                                                return false
                                         }
 
                                     writeFailure.Throw()
@@ -300,9 +307,8 @@ module Reminder =
                     correlationId
                 )
 
-            /// Removes or invalidates delete data from the Reminder actor state. After a deferral whose outcome was lost, it
-            /// first reloads the persisted reminder and its ETag; if that reload fails, the call fails without clearing, so
-            /// the caller never takes the reminder as deleted and it stays stored for a later delivery.
+            /// Reports a failed clear to the caller. A rejected clear leaves the Reminder stored.
+            /// If storage lost the reply, the caller cannot tell whether the clear committed.
             member this.Delete(correlationId: CorrelationId) =
                 task {
                     let reminderDto = reminderState.State.Reminder
@@ -323,19 +329,10 @@ module Reminder =
                                 reminderDto.ActorId
                             )
                         else
-                            log.LogWarning(
-                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; State for Reminder {ReminderId} was not deleted. It may not have been found. Actor {ActorName}||{ActorId}.",
-                                getCurrentInstantExtended (),
-                                getMachineName,
-                                correlationId,
-                                reminderDto.ReminderId,
-                                reminderDto.ActorName,
-                                reminderDto.ActorId
-                            )
+                            invalidOp $"Storage still reports Reminder {reminderDto.ReminderId} after deletion."
 
                         return ()
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             "{CurrentInstant}:  Node: {HostName}; CorrelationId: {CorrelationId}; Error deleting reminder {ReminderId}. Actor {ActorName}||{ActorId}. {ExceptionDetails}",
                             getCurrentInstantExtended (),
@@ -347,7 +344,7 @@ module Reminder =
                             ExceptionResponse.Create ex
                         )
 
-                        return ()
+                        ExceptionDispatchInfo.Capture(ex).Throw()
                 }
                 :> Task
 
@@ -360,15 +357,14 @@ module Reminder =
                     this.correlationId <- correlationId
                     do! this.EnsurePersistedStateIsCurrentAsync()
 
-                    if reminderState.RecordExists
-                       && reminderState.State.Reminder = delivered then
+                    if reminderState.RecordExists && reminderState.State.Reminder = delivered then
                         let! clearFailure =
                             task {
                                 try
                                     do! reminderState.ClearStateAsync()
                                     return None
-                                with
-                                | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                                with ex ->
+                                    return Some(ExceptionDispatchInfo.Capture ex)
                             }
 
                         match clearFailure with
@@ -443,8 +439,11 @@ module Reminder =
 
                         // Parse the Guid from the ActorId. Example: "referenceactor/da3926330c394275813d95e390a5c374"
                         let actorId =
-                            if reminderDto.ActorName = ActorName.Diff then
-                                // Diff actors have a different ActorId format: "directoryVersionId1:NdirectoryVersionId2:N"
+                            if
+                                reminderDto.ActorName = ActorName.Diff
+                                || not (List.contains reminderDto.ActorName supportedActorNames)
+                            then
+                                // Diff has its own key format. An unsupported name has no known ActorId format.
                                 Guid.Empty
                             else
                                 Guid.ParseExact(reminderDto.ActorId.Split("/")[1], "N")
@@ -506,9 +505,15 @@ module Reminder =
                             let diffActorProxy = Diff.CreateActorProxyForPrimaryKey directoryVersionKey correlationId
 
                             return! diffActorProxy.ReceiveReminderAsync reminderDto
-                        | _ -> return Ok()
-                    with
-                    | ex ->
+                        | _ ->
+                            // ReminderService logs the error and keeps the Reminder for a later pass.
+                            return
+                                Error(
+                                    GraceError.Create
+                                        $"Cannot deliver Reminder {reminderDto.ReminderId} to unsupported ActorName '{reminderDto.ActorName}'."
+                                        correlationId
+                                )
+                    with ex ->
                         log.LogError(
                             "{CurrentInstant}:  Node: {HostName}; CorrelationId: {CorrelationId}; Error reminding actor {ActorName}||{ActorId}. {ExceptionDetails}",
                             getCurrentInstantExtended (),
@@ -523,6 +528,6 @@ module Reminder =
                             Error(
                                 (GraceError.Create "Failed to execute reminder." correlationId)
                                     .enhance("reminder", (serialize reminderDto))
-                                    .enhance ("exception", $"{ExceptionResponse.Create ex}")
+                                    .enhance("exception", $"{ExceptionResponse.Create ex}")
                             )
                 }

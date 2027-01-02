@@ -502,6 +502,48 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
             |> should equal false)
 
+    /// A hash switch with no preceding scan must not create or track an entry at a Library root.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``DirectoryVersion switch refuses Library paths and unavailable catalogs before mutation`` unavailable =
+        withRepo (fun root configuration ->
+            let bytes = Encoding.UTF8.GetBytes("selected")
+            let current, _ = status configuration (Guid.NewGuid()) None
+            let selected, selectedRoot = status configuration (Guid.NewGuid()) (Some("library", bytes))
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile current
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let update, manifest, metadata = request configuration selected selectedRoot "library" bytes
+
+            use _catalog =
+                Grace.CLI.Services.beginLibraryCatalog (fun _ ->
+                    if unavailable then
+                        invalidOp "catalog unavailable"
+
+                    System.Threading.Tasks.Task.FromResult [| "library" |])
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                update
+                current
+                selected
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
+                | outcome -> Assert.Fail($"Expected rejection before writing Library content, got {outcome}.")
+
+            File.Exists(Path.Combine(root, "library")) |> should equal false
+
+            let saved = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+
+            saved.RootDirectoryId |> should equal current.RootDirectoryId)
+
     /// Proves success commits exact bytes and replay returns Unchanged without changing Branch identity.
     [<Test>]
     let ``DirectoryVersion Branch update commits Updated then replays Unchanged without changing Branch identity`` () =
@@ -646,6 +688,50 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> should equal false
 
             Current().BranchId |> should equal branchBefore)
+
+    /// Connect --force can reuse an existing parent without adopting or removing its other contents.
+    [<Test>]
+    let ``Connect force replaces a selected file beside a nested Library and an unrelated file`` () =
+        withRepo (fun root configuration ->
+            use _policy = Services.beginLibraryPolicy [| "nested/library" |]
+            let library = Directory.CreateDirectory(Path.Combine(root, "nested", "library"))
+            let local = Path.Combine(library.FullName, "local.txt")
+            let unrelated = Path.Combine(root, "nested", "keep.txt")
+            let selected = Path.Combine(root, "nested", "file.txt")
+            File.WriteAllText(local, "Library bytes")
+            File.WriteAllText(unrelated, "unrelated bytes")
+            File.WriteAllText(selected, "conflicting bytes")
+
+            let current = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+
+            let bytes = Encoding.UTF8.GetBytes("selected bytes")
+            let status, parent, child = nestedDirectoryStatus configuration "nested" "nested/file.txt" bytes
+            let request, _, _ = directoryRequest configuration status [| parent; child |] "nested" "nested/file.txt" bytes
+
+            WorkingDirectoryUpdate.Connect.run
+                (WorkingDirectoryUpdateContracts.Request.target request)
+                current
+                status
+                (WorkingDirectoryUpdateContracts.Request.preparedContent request)
+                "branch-event-v1:1688"
+                true
+                CancellationToken.None
+                WorkingDirectoryUpdate.Connect.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected Connect to replace the selected file, got {outcome}.")
+
+            File.ReadAllBytes(selected) |> should equal bytes
+
+            File.ReadAllText(local) |> should equal "Library bytes"
+
+            File.ReadAllText(unrelated) |> should equal "unrelated bytes"
+
+            let saved = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+
+            WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches status saved
+            |> should equal true)
 
     /// Proves exact-marker adoption resumes a nested target directory created before an interrupted application.
     [<Test>]

@@ -141,7 +141,6 @@ type SignInOnlyRouteListTests() =
         List.concat
             [
                 // #1253's table of routes not yet filed.
-                gaps "/repository" [ "setDefaultServerApiVersion"; "setRecordSaves" ]
                 gaps
                     "/promotion-set"
                     [

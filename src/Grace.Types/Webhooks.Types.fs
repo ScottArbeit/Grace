@@ -83,19 +83,13 @@ module Webhooks =
         | Pending
         | Approved
         | Rejected
-        | Expired
-        | Cancelled
-        | Superseded
 
         /// Indicates whether the approval request state no longer accepts responder decisions.
         member this.IsTerminal =
             match this with
             | Pending -> false
             | Approved
-            | Rejected
-            | Expired
-            | Cancelled
-            | Superseded -> true
+            | Rejected -> true
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ApprovalRequestStatus>()
@@ -109,15 +103,6 @@ module Webhooks =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ApprovalDecision>()
 
-    /// Represents approval timeout action.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ApprovalTimeoutAction =
-        | Reject
-        | Expire
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ApprovalTimeoutAction>()
-
     /// Represents promotion set approval state.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type PromotionSetApprovalState =
@@ -125,7 +110,6 @@ module Webhooks =
         | Pending
         | Approved
         | Rejected
-        | Expired
         | Stale
 
         /// Returns known nested union types for serializers.
@@ -293,9 +277,7 @@ module Webhooks =
             Subject: ApprovalSubject
             Scope: ApprovalScope
             RequiredResponder: ApprovalResponderSelector
-            NotificationUrl: ScopedOutboundUrl option
             TimeoutSeconds: int option
-            OnTimeout: ApprovalTimeoutAction
             Status: ApprovalPolicyStatus
             CreatedBy: UserId
             CreatedAt: Instant
@@ -312,9 +294,7 @@ module Webhooks =
                 Subject = String.Empty
                 Scope = ApprovalScope.Default
                 RequiredResponder = String.Empty
-                NotificationUrl = None
                 TimeoutSeconds = None
-                OnTimeout = ApprovalTimeoutAction.Reject
                 Status = ApprovalPolicyStatus.Disabled
                 CreatedBy = UserId String.Empty
                 CreatedAt = Constants.DefaultTimestamp
@@ -361,7 +341,6 @@ module Webhooks =
             CreatedAt: Instant
             ExpiresAt: Instant option
             UpdatedAt: Instant option
-            SupersededByApprovalRequestId: ApprovalRequestId option
         }
 
         /// Represents the deterministic default instance used when callers need an initialized contract value.
@@ -380,7 +359,6 @@ module Webhooks =
                 CreatedAt = Constants.DefaultTimestamp
                 ExpiresAt = None
                 UpdatedAt = None
-                SupersededByApprovalRequestId = None
             }
 
         /// Creates the DTO shape used to carry partial updates without mutating the persisted aggregate directly.
@@ -394,23 +372,10 @@ module Webhooks =
                     | ApprovalDecision.Reject -> ApprovalRequestStatus.Rejected
 
                 { current with Status = status; Decision = Some decision; UpdatedAt = Some approvalRequestEvent.Metadata.Timestamp }
-            | ApprovalRequestEventType.Expired ->
-                { current with Status = ApprovalRequestStatus.Expired; UpdatedAt = Some approvalRequestEvent.Metadata.Timestamp }
-            | ApprovalRequestEventType.Cancelled ->
-                { current with Status = ApprovalRequestStatus.Cancelled; UpdatedAt = Some approvalRequestEvent.Metadata.Timestamp }
-            | ApprovalRequestEventType.Superseded supersededByApprovalRequestId ->
-                { current with
-                    Status = ApprovalRequestStatus.Superseded
-                    UpdatedAt = Some approvalRequestEvent.Metadata.Timestamp
-                    SupersededByApprovalRequestId = Some supersededByApprovalRequestId
-                }
 
     and [<KnownType("GetKnownTypes")>] ApprovalRequestCommand =
         | Create of request: ApprovalRequest
         | RecordDecision of decision: ApprovalRequestDecision
-        | Expire
-        | Cancel
-        | Supersede of supersededByApprovalRequestId: ApprovalRequestId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ApprovalRequestCommand>()
@@ -418,9 +383,6 @@ module Webhooks =
     and [<KnownType("GetKnownTypes"); GenerateSerializer>] ApprovalRequestEventType =
         | Created of request: ApprovalRequest
         | DecisionRecorded of decision: ApprovalRequestDecision
-        | Expired
-        | Cancelled
-        | Superseded of supersededByApprovalRequestId: ApprovalRequestId
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ApprovalRequestEventType>()

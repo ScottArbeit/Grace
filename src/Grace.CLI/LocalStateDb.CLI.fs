@@ -2924,8 +2924,62 @@ module LocalStateDb =
         else
             Blake3Hash String.Empty
 
+    /// Carry the visible source only through the Switch that commits its filtered target.
+    let private switchSource = AsyncLocal<(DirectoryVersionId * string) option>()
+
+    /// Bind the source to this exact projection. Ordinary switches have no source mapping.
+    let internal beginSwitchSource (referenceId: ReferenceId) (original: GraceStatus) (selected: GraceStatus) =
+        let previous = switchSource.Value
+
+        switchSource.Value <-
+            if original.RootDirectoryId = selected.RootDirectoryId then
+                None
+            else
+                let fields =
+                    [|
+                        string selected.RootDirectoryId
+                        string referenceId
+                        string original.RootDirectoryId
+                        string original.RootDirectorySha256Hash
+                        string original.RootDirectoryBlake3Hash
+                    |]
+
+                Some(selected.RootDirectoryId, System.Text.Json.JsonSerializer.Serialize fields)
+
+        { new IDisposable with
+            member _.Dispose() = switchSource.Value <- previous
+        }
+
+    /// A local mapping supplies comparison operands only. The server still checks both inputs.
+    let internal readSwitchSource dbPath (rootId: DirectoryVersionId) =
+        if not (File.Exists dbPath) then
+            None
+        else
+            use connection = openReadOnlyConnection dbPath false
+
+            match tryGetMetaValue connection "FilteredSwitchSource" with
+            | None -> None
+            | Some value ->
+                match System.Text.Json.JsonSerializer.Deserialize<string array>(value) with
+                | [| local; reference; original; sha; blake |] when local = string rootId ->
+                    Some(Guid.Parse reference, Guid.Parse original, Sha256Hash sha, Blake3Hash blake)
+                | [| _; _; _; _; _ |] -> None
+                | _ -> invalidOp "Invalid filtered Switch source metadata."
+
     /// Coordinates local SQLite state for set status meta, including Grace status, object cache, or watch metadata.
     let private setStatusMeta (connection: SqliteConnection) (graceStatus: GraceStatus) =
+        // This runs inside the status transaction, including incremental root changes.
+        match switchSource.Value with
+        | Some(id, value) when id = graceStatus.RootDirectoryId -> setMetaValue connection "FilteredSwitchSource" value
+        | _ ->
+            match tryGetMetaValue connection "FilteredSwitchSource" with
+            | Some value when
+                (System.Text.Json.JsonSerializer.Deserialize<string array>(value))[0]
+                <> string graceStatus.RootDirectoryId
+                ->
+                executeNonQuery connection "DELETE FROM meta WHERE key = 'FilteredSwitchSource';"
+            | _ -> ()
+
         let incomingRootDirectoryBlake3Hash = getRootDirectoryBlake3Hash graceStatus
 
         let statusHasRootIdentity =
@@ -3830,6 +3884,7 @@ module LocalStateDb =
 
     /// Advances one exact branch cursor and its accepted root only when the previously read boundary is still current.
     let private advanceRemoteReferenceBoundaryCursorCore
+        requireMaterializedRoot
         (dbPath: string)
         (expectedBoundary: ReferenceMaterializationBoundaryDto)
         (acceptedBoundary: ReferenceMaterializationBoundaryDto)
@@ -3870,6 +3925,16 @@ module LocalStateDb =
 
                             command.CommandText <-
                                 "UPDATE remote_reference_boundaries SET root_directory_version_id = $accepted_root_id, root_directory_sha256_hash = $accepted_root_sha256_hash, root_directory_blake3_hash = $accepted_root_blake3_hash, event_cursor = $accepted_event_cursor WHERE repository_id = $repository_id AND branch_id = $branch_id AND root_directory_version_id = $expected_root_id AND root_directory_sha256_hash = $expected_root_sha256_hash AND root_directory_blake3_hash = $expected_root_blake3_hash AND event_cursor = $expected_event_cursor;"
+
+                            if requireMaterializedRoot then
+                                match readStatusMetaInternal connection with
+                                | Some status when
+                                    status.RootDirectoryId = acceptedBoundary.DirectoryId
+                                    && status.RootDirectorySha256Hash = acceptedBoundary.Sha256Hash
+                                    && status.RootDirectoryBlake3Hash = acceptedBoundary.Blake3Hash
+                                    ->
+                                    ()
+                                | _ -> invalidOp "The switched root changed before its Watch cursor could be recorded."
 
                             command.Parameters.AddWithValue("$accepted_root_id", acceptedBoundary.DirectoryId.ToString())
                             |> ignore
@@ -3920,11 +3985,15 @@ module LocalStateDb =
 
     /// Persists a terminally acknowledged opaque cursor without rewriting the already accepted local status snapshot.
     let advanceRemoteReferenceBoundaryCursor dbPath expectedBoundary acceptedBoundary cancellationToken =
-        advanceRemoteReferenceBoundaryCursorCore dbPath expectedBoundary acceptedBoundary cancellationToken ignore
+        advanceRemoteReferenceBoundaryCursorCore false dbPath expectedBoundary acceptedBoundary cancellationToken ignore
+
+    /// Replace a stale Switch cursor only while both the prior boundary and the newly installed root still match.
+    let internal advanceSwitchedBranchBoundary dbPath expectedBoundary acceptedBoundary cancellationToken =
+        advanceRemoteReferenceBoundaryCursorCore true dbPath expectedBoundary acceptedBoundary cancellationToken ignore
 
     /// Exposes the final pre-commit seam so cancellation and persistence failures prove that cursor replay remains safe.
     let internal advanceRemoteReferenceBoundaryCursorWithBeforeCommit dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit =
-        advanceRemoteReferenceBoundaryCursorCore dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit
+        advanceRemoteReferenceBoundaryCursorCore false dbPath expectedBoundary acceptedBoundary cancellationToken beforeCommit
 
     /// Replaces the local status snapshot while preserving the existing unit-returning caller contract.
     let replaceStatusSnapshot (dbPath: string) (graceStatus: GraceStatus) =

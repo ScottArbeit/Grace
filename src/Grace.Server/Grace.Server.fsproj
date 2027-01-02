@@ -51,6 +51,7 @@
 		<Compile Include="Validations.Server.fs" />
 		<Compile Include="RequiredInputs.Server.fs" />
 		<Compile Include="Security\PrincipalMapper.Server.fs" />
+		<Compile Include="Attribution.Server.fs" />
 		<Compile Include="Security\TelemetryEnrichment.Server.fs" />
 		<Compile Include="Security\ExternalAuthConfig.Server.fs" />
                 <Compile Include="Security\ClaimMapping.Server.fs" />
@@ -78,6 +79,7 @@
 		<Compile Include="Middleware\ValidateIds.Middleware.fs" />
 		<Compile Include="Middleware\LogRequestHeaders.Middleware.fs" />
 		<Compile Include="Middleware\LogAuthorizationFailure.Middleware.fs" />
+		<Compile Include="QueryFailure.Server.fs" />
 		<Compile Include="Owner.Server.fs" />
 		<Compile Include="Organization.Server.fs" />
 		<Compile Include="Repository.Server.fs" />

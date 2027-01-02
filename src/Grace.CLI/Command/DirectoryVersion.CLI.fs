@@ -81,16 +81,6 @@ module DirectoryVersion =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let sha256Hash =
-            new Option<String>(
-                OptionName.Sha256Hash,
-                [||],
-                Required = false,
-                Description = "The full or partial SHA-256 hash value of the version.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-            |> HashOptions.addVersionHashValidator HashOptions.Sha256Compatibility OptionName.Sha256Hash
-
         let directoryVersionIdRequired =
             new Option<DirectoryVersionId>(
                 OptionName.DirectoryVersionId,
@@ -111,18 +101,15 @@ module DirectoryVersion =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: Threading.CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> CommonValidations
-                        >>= DirectoryVersionValidations
+                    let validateIncomingParameters = parseResult |> CommonValidations >>= DirectoryVersionValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
                         let graceIds = getNormalizedIdsAndNames parseResult
                         let directoryVersionId = parseResult.GetValue(Options.directoryVersionIdRequired)
-                        let sha256Hash = parseResult.GetValue(Options.sha256Hash)
 
                         let sdkParameters =
                             Parameters.DirectoryVersion.GetZipFileParameters(
@@ -133,7 +120,6 @@ module DirectoryVersion =
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
                                 DirectoryVersionId = $"{directoryVersionId}",
-                                Sha256Hash = sha256Hash,
                                 CorrelationId = graceIds.CorrelationId
                             )
 
@@ -160,8 +146,7 @@ module DirectoryVersion =
                             let! result = DirectoryVersion.GetZipFile(sdkParameters)
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
                         |> renderOutput parseResult
@@ -193,7 +178,6 @@ module DirectoryVersion =
 
         let getZipFileCommand =
             new Command("get-zip-file", Description = "Gets the .zip file for a specific directory version.")
-            |> addOption Options.sha256Hash
             |> addCommonOptions
 
         getZipFileCommand.Action <- GetZipFile()

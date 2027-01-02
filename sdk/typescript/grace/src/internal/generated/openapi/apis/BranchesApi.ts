@@ -1019,7 +1019,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
      * Get a branch.
      */
     async getBranchRaw(requestParameters: GetBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<BranchReturnValue>> {
@@ -1030,7 +1030,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
      * Get a branch.
      */
     async getBranch(requestParameters: GetBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchReturnValue> {
@@ -1133,7 +1133,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
      * Get a branch reference.
      */
     async getBranchReferenceRaw(requestParameters: GetBranchReferenceRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<ReferenceReturnValue>> {
@@ -1144,7 +1144,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
      * Get a branch reference.
      */
     async getBranchReference(requestParameters: GetBranchReferenceRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<ReferenceReturnValue> {
@@ -1304,7 +1304,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+     * Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
      * Get the parent branch.
      */
     async getParentBranchRaw(requestParameters: GetParentBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<BranchReturnValue>> {
@@ -1315,7 +1315,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+     * Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
      * Get the parent branch.
      */
     async getParentBranch(requestParameters: GetParentBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchReturnValue> {
@@ -1361,7 +1361,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+     * Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
      * Resolve a Connect materialization boundary.
      */
     async getReferenceMaterializationBoundaryRaw(requestParameters: GetReferenceMaterializationBoundaryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<ReferenceMaterializationBoundaryReturnValue>> {
@@ -1372,7 +1372,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+     * Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
      * Resolve a Connect materialization boundary.
      */
     async getReferenceMaterializationBoundary(requestParameters: GetReferenceMaterializationBoundaryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<ReferenceMaterializationBoundaryReturnValue> {

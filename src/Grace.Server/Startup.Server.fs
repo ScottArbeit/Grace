@@ -504,19 +504,23 @@ module Application =
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
 
-        /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
-        /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
-        /// organization. That costs one Organization actor read per request. An organization doesn't exist under any other
-        /// owner, so a request that names one gets the not-found answer (#1704).
+        /// Read the recorded Owner once before evaluating inherited permissions.
+        let getRecordedOrganizationOwner context organizationId =
+            Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context)
+
+        /// Organization administration requires the recorded Owner and OrganizationAdmin (#1704).
         let requireOrganizationAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionOnRecordedScope
+            AuthorizationMiddleware.requiresRecordedOrganizationPermission
                 Operation.OrganizationAdmin
                 organizationResourceFromContext
-                EntityVisibility.Hidden
-                (fun context resource ->
-                    AuthorizationMiddleware.organizationRecordedUnderRequestOwner
-                        (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
-                        resource)
+                getRecordedOrganizationOwner
+
+        /// Repository listings require the recorded Owner and OrganizationRead (#1924).
+        let requireRepositoryListing: HttpHandler =
+            AuthorizationMiddleware.requiresRecordedOrganizationPermission
+                Operation.OrganizationRead
+                organizationResourceFromContext
+                getRecordedOrganizationOwner
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -1560,7 +1564,7 @@ module Application =
                                 route "/get" (composeHandlers requireOrganizationRead Organization.Get)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/listRepositories" (composeHandlers requireOrganizationRead Organization.ListRepositories)
+                                route "/listRepositories" (composeHandlers requireRepositoryListing Organization.ListRepositories)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
                                 route "/setDescription" (composeHandlers requireOrganizationAdmin Organization.SetDescription)
@@ -1918,9 +1922,6 @@ module Application =
                                 route "/setAllowsLargeFiles" (composeHandlers requireRepositoryAdmin Repository.SetAllowsLargeFiles)
                                 |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
-                                route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
-                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
-
                                 route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
                                 |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
 
@@ -1929,9 +1930,6 @@ module Application =
 
                                 route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
                                 |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
-
-                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
-                                |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
 
                                 route "/setConflictResolutionPolicy" (composeHandlers requireRepositoryAdmin Repository.SetConflictResolutionPolicy)
                                 |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
@@ -1945,14 +1943,8 @@ module Application =
                                 route "/setName" (composeHandlers requireRepositoryAdmin Repository.SetName)
                                 |> addMetadata typeof<Repository.SetRepositoryNameParameters>
 
-                                route "/setRecordSaves" Repository.SetRecordSaves
-                                |> addMetadata typeof<Repository.RecordSavesParameters>
-
                                 route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                 |> addMetadata typeof<Repository.SetSaveDaysParameters>
-
-                                route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
-                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
                                 route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
                                 |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>

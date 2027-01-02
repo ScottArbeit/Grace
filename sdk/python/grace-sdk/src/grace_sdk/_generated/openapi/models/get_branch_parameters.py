@@ -18,9 +18,8 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
-from typing_extensions import Annotated
 from uuid import UUID
 from typing import Optional, Set
 from typing_extensions import Self
@@ -28,7 +27,7 @@ from pydantic_core import to_jsonable_python
 
 class GetBranchParameters(BaseModel):
     """
-    Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+    Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
     """ # noqa: E501
     correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
@@ -40,23 +39,10 @@ class GetBranchParameters(BaseModel):
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
-    sha256_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.", alias="Sha256Hash")
     reference_id: Optional[UUID] = Field(default=None, alias="ReferenceId")
     include_deleted: Optional[StrictBool] = Field(default=None, description="Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.", alias="IncludeDeleted")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "Sha256Hash", "ReferenceId", "IncludeDeleted"]
-
-    @field_validator('sha256_hash')
-    def sha256_hash_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if value is None:
-            return value
-
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^$|^[A-Fa-f0-9]{2,64}$", value):
-            raise ValueError(r"must validate the regular expression /^$|^[A-Fa-f0-9]{2,64}$/")
-        return value
+    include_switch_save_protection: Optional[StrictBool] = Field(default=False, description="Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.", alias="IncludeSwitchSaveProtection")
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "ReferenceId", "IncludeDeleted", "IncludeSwitchSaveProtection"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -119,8 +105,8 @@ class GetBranchParameters(BaseModel):
             "RepositoryName": obj.get("RepositoryName"),
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
-            "Sha256Hash": obj.get("Sha256Hash"),
             "ReferenceId": obj.get("ReferenceId"),
-            "IncludeDeleted": obj.get("IncludeDeleted")
+            "IncludeDeleted": obj.get("IncludeDeleted"),
+            "IncludeSwitchSaveProtection": obj.get("IncludeSwitchSaveProtection") if obj.get("IncludeSwitchSaveProtection") is not None else False
         })
         return _obj

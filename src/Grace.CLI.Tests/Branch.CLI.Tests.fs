@@ -306,6 +306,76 @@ module BranchCommandTests =
         finally
             exitTempBranchSwitchRepo tempDir originalDir originalParseResult
 
+    /// Runs Branch status against fake server replies. The named Branch ("current", "parent" or "neither") gets a failed
+    /// Reference read, and every other Reference read succeeds with no References.
+    let private runBranchStatus output failingBranch =
+        let result = ref (0, String.Empty)
+
+        withTempBranchSwitchRepo (fun () ->
+            let parentBranchId = Guid.NewGuid()
+
+            let currentBranch =
+                { Grace.Types.Branch.BranchDto.Default with BranchId = branchId; BranchName = BranchName "feature"; ParentBranchId = parentBranchId }
+
+            let parentBranch = { Grace.Types.Branch.BranchDto.Default with BranchId = parentBranchId; BranchName = BranchName "main" }
+
+            /// Replies to one Reference read according to which Branch it asks about.
+            let getReferences (parameters: GetReferencesParameters) =
+                let requestedBranch = if parameters.BranchId = string parentBranchId then "parent" else "current"
+
+                if requestedBranch = failingBranch then
+                    Task.FromResult(Error(GraceError.Create $"Could not read [{requestedBranch}] References." correlationId))
+                else
+                    Task.FromResult(Ok(GraceReturnValue.Create Array.empty<ReferenceDto> correlationId))
+
+            let parseResult = parse [| "branch"; "status"; "--output"; output |]
+
+            parseResult.Errors.Count |> should equal 0
+
+            result.Value <-
+                captureOutput (fun () ->
+                    (Branch.showBranchStatusWith
+                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create currentBranch correlationId)))
+                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create parentBranch correlationId)))
+                        getReferences
+                        parseResult)
+                        .GetAwaiter()
+                        .GetResult()))
+
+        result.Value
+
+    /// Verifies a failed Reference read for either Branch prints the server's error, shows no status, and returns an error code.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    let ``branch status reports a failed Reference read`` failingBranch =
+        let exitCode, output = runBranchStatus "Normal" failingBranch
+
+        Assert.Multiple(fun () ->
+            Assert.That(exitCode, Is.EqualTo(-1))
+            Assert.That(output, Does.Contain($"Could not read [{failingBranch}] References."))
+            Assert.That(output, Does.Not.Contain("Most recent references")))
+
+    /// Verifies JSON output for a failed Reference read is only the GraceError.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    let ``branch status writes a failed Reference read as a JSON error`` failingBranch =
+        let exitCode, output = runBranchStatus "Json" failingBranch
+        Assert.That(exitCode, Is.EqualTo(-1))
+        use document = JsonDocument.Parse(output)
+
+        Assert.That(document.RootElement.GetProperty("Error").GetString(), Is.EqualTo($"Could not read [{failingBranch}] References."))
+
+    /// Verifies Branches that really have no References still show their status and succeed.
+    [<Test>]
+    let ``branch status succeeds when both Branches have no References`` () =
+        let exitCode, output = runBranchStatus "Normal" "neither"
+
+        Assert.Multiple(fun () ->
+            Assert.That(exitCode, Is.EqualTo(0))
+            Assert.That(output, Does.Contain("feature"))
+            Assert.That(output, Does.Contain("main"))
+            Assert.That(output, Does.Contain("Most recent references")))
+
     /// Awaits an asynchronous branch switch test inside the temporary repository and restores process state only after it completes.
     let private withTempBranchSwitchRepoAsync (action: unit -> Task) =
         task {
@@ -629,10 +699,44 @@ module BranchCommandTests =
 
         Assert.That(complete.Index.Keys, Is.EquivalentTo([| root.DirectoryVersionId; kept.DirectoryVersionId; child.DirectoryVersionId |]))
 
+    /// Filter locally without publishing a new root or disturbing ordinary siblings.
+    [<Test>]
+    let ``Switch projects the visible tree locally and keeps the original identity for Diff`` () =
+        let configuration = GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+        let directory path children file = switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file [| 1uy |]
+        let library = directory "src/lib" Array.empty "src/lib/private"
+        let sibling = directory "src/other" Array.empty "src/other/file"
+        let parent = directory "src" [| library; sibling |] "src/file"
+        let root = directory "." [| parent |] "file"
+
+        let incoming =
+            Branch.selectedReferenceTargetStatus GraceStatus.Default [| root; parent; library; sibling |]
+            |> Result.defaultWith invalidOp
+
+        use _empty = Services.beginLibraryPolicy Array.empty
+        Assert.That((Services.excludeSwitchLibraries incoming).RootDirectoryId, Is.EqualTo root.DirectoryVersionId)
+        use _policy = Services.beginLibraryPolicy [| "src/lib" |]
+        let selected = Services.excludeSwitchLibraries incoming
+        Assert.That(selected.Index.ContainsKey library.DirectoryVersionId, Is.False)
+        Assert.That(selected.Index.ContainsKey sibling.DirectoryVersionId, Is.True)
+        Assert.That(selected.RootDirectoryId, Is.Not.EqualTo root.DirectoryVersionId)
+        Assert.That(incoming.Index.Count, Is.EqualTo 4)
+        // A later root edit reuses the local src directory. Its ordinary sibling is already on the server.
+        let batch = List<LocalDirectoryVersion>([ selected.Index[selected.RootDirectoryId] ])
+        Services.includeFilteredAncestors [| "src/lib" |] selected batch
+        Assert.That(batch |> Seq.map _.RelativePath, Is.EquivalentTo [| "."; "src" |])
+
+        Grace.CLI.LocalStateDb.validateCompleteStatusTree selected
+        |> Result.defaultWith invalidOp
+
     /// Serves the switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
     let private withSwitchResponses
+        libraries
+        (protectionScenario: string)
+        (saveCursor: string option)
+        (resolvedBoundary: ReferenceMaterializationBoundaryDto option)
         (downloadResponse: string -> int * byte array)
         (branchAtRead: int -> BranchDto)
         (selectedReference: ReferenceDto)
@@ -800,11 +904,37 @@ module BranchCommandTests =
                                 beforeTargetBlobRead ()
                                 let status, bytes = downloadResponse header
                                 status, "application/octet-stream", bytes
+                            elif line.StartsWith("GET /healthz ", StringComparison.Ordinal) then
+                                200, "text/plain", Encoding.UTF8.GetBytes("Healthy")
                             elif line.Contains("/branch/Get ") then
                                 branchGetCount <- branchGetCount + 1
-                                200, "application/json", envelope (branchAtRead branchGetCount)
+                                let branch = branchAtRead branchGetCount
+                                let result = GraceReturnValue.Create branch correlationId
+                                let request = deserialize<GetBranchParameters>(Encoding.UTF8.GetString body)
+                                let latest = branch.LatestReference
+
+                                let observed =
+                                    match protectionScenario with
+                                    | "day old" -> latest.CreatedAt + Duration.FromDays(1)
+                                    | "future" -> latest.CreatedAt - Duration.FromSeconds(1L)
+                                    | _ -> latest.CreatedAt + Duration.FromHours(2)
+
+                                if
+                                    request.IncludeSwitchSaveProtection
+                                    && not (List.contains protectionScenario [ ""; "Save"; "Checkpoint"; "unconfirmed Commit" ])
+                                then
+                                    let id =
+                                        if protectionScenario = "wrong evidence" then
+                                            Guid.NewGuid()
+                                        else
+                                            latest.ReferenceId
+
+                                    result.Properties.Add("SwitchSaveProtectedReferenceId", string id)
+
+                                200, "application/json", serialize { result with EventTime = observed } |> Encoding.UTF8.GetBytes
                             elif line.Contains("/libraries/catalog/get ") then
-                                200, "application/json", envelope (LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal"))
+                                let catalog = LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal")
+                                200, "application/json", envelope { catalog with Libraries = libraries }
                             elif line.Contains("/directory/GetDirectoryVersionsRecursive ") then
                                 let namesSelectedRoot =
                                     Encoding.UTF8.GetString(body).Contains($"{selectedDirectories[0].DirectoryVersionId}", StringComparison.OrdinalIgnoreCase)
@@ -836,7 +966,17 @@ module BranchCommandTests =
                             elif line.Contains("/directory/SaveDirectoryVersions ") then
                                 200, "application/json", envelope "saved"
                             elif line.Contains("/branch/Save ") then
-                                200, "application/json", envelope "saved-reference"
+                                let saved = GraceReturnValue.Create "saved-reference" correlationId
+
+                                saveCursor
+                                |> Option.iter (fun cursor -> saved.Properties.Add("ReferenceEventCursor", cursor))
+
+                                200, "application/json", serialize saved |> Encoding.UTF8.GetBytes
+                            elif
+                                line.Contains("/branch/ResolveReferenceEventBoundary ")
+                                && resolvedBoundary.IsSome
+                            then
+                                200, "application/json", envelope resolvedBoundary.Value
                             elif line.Contains("/branch/GetReference ") then
                                 200, "application/json", envelope selectedReference
                             elif line.Contains("/branch/GetVersion ") then
@@ -854,6 +994,18 @@ module BranchCommandTests =
                                  version |> serialize |> Encoding.UTF8.GetBytes)
                             elif line.Contains("/branch/GetReferences ") then
                                 200, "application/json", envelope Array.empty<ReferenceDto>
+                            elif line.Contains("/branch/GetSaves ", StringComparison.OrdinalIgnoreCase) then
+                                200, "application/json", envelope [| selectedReference |]
+                            elif line.Contains("/diff/GetDiff ", StringComparison.OrdinalIgnoreCase) then
+                                let comparison = deserialize<Grace.Shared.Parameters.Diff.GetDiffParameters>(Encoding.UTF8.GetString body)
+
+                                if
+                                    comparison.DirectoryVersionId1 = selectedReference.DirectoryId
+                                    && comparison.DirectoryVersionId2 = selectedReference.DirectoryId
+                                then
+                                    200, "application/json", envelope Grace.Types.Diff.DiffDto.Default
+                                else
+                                    400, "application/json", Encoding.UTF8.GetBytes(serialize (GraceError.Create "Expected the selected root." correlationId))
                             elif line.Contains("/storage/getDownloadUri ") then
                                 200, "text/plain", Encoding.UTF8.GetBytes($"{baseUri}/fixture-container/target-object?sig=fake")
                             else
@@ -872,11 +1024,306 @@ module BranchCommandTests =
             server.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
 
     /// Serve the complete file in one response for ordinary Switch tests.
-    let private withSwitchLoopback branchAtRead selectedReference directories unreadable edited (targetBytes: byte array) =
-        withSwitchResponses (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
+    let private withSwitchLoopback libraries branchAtRead selectedReference directories unreadable edited (targetBytes: byte array) =
+        withSwitchResponses libraries "" None None (fun _ -> 200, targetBytes) branchAtRead selectedReference directories unreadable edited targetBytes.Length
+
+    /// Run a separate CLI process for each command, with only a disposable profile and a fabricated loopback credential.
+    let private runSwitchProcess (configuration: GraceConfiguration) (uri: string) (arguments: string array) =
+        let start =
+            Diagnostics.ProcessStartInfo(
+                "dotnet",
+                WorkingDirectory = configuration.RootDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            )
+
+        TestUserDirectory.addTo start
+        start.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
+
+        start.Environment[Constants.EnvironmentVariables.GraceToken] <-
+            Grace.Types.PersonalAccessToken.formatToken "switch" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+        start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+        for arg in arguments do
+            start.ArgumentList.Add arg
+
+        use child = Diagnostics.Process.Start start
+        let output = child.StandardOutput.ReadToEndAsync()
+        let error = child.StandardError.ReadToEndAsync()
+
+        if not (child.WaitForExit(60000)) then
+            child.Kill(true)
+            Assert.Fail($"CLI timed out: {String.Join(' ', arguments)}")
+
+        Assert.That(child.ExitCode, Is.Zero, output.Result + error.Result)
+        output.Result
+
+    /// Run the three read-only scans against the same tracked edit, changing only the Repository's Library catalog.
+    let private checkCliScans hasLibrary =
+        let root = Directory.CreateTempSubdirectory("grace-scans-").FullName
+        let originalDir = Environment.CurrentDirectory
+        let originalParseResult = Services.parseResult
+
+        try
+            enterTempBranchSwitchRepo root
+            let config = Current()
+            config.OwnerId <- ownerId
+            config.OrganizationId <- organizationId
+            let child = switchFixtureDirectoryVersion config (Guid.NewGuid()) "vendor" [||] "vendor/private.bin" [| 1uy |]
+            let parent = switchFixtureDirectoryVersion config (Guid.NewGuid()) "." [| child |] "tracked.bin" [| 2uy |]
+
+            let status =
+                Branch.selectedReferenceTargetStatus GraceStatus.Default [| parent; child |]
+                |> Result.defaultWith invalidOp
+
+            (LocalStateDb.replaceStatusSnapshot config.GraceStatusFile status).GetAwaiter().GetResult()
+            |> ignore
+
+            let ordinary = Path.Combine(root, "tracked.bin")
+            File.WriteAllBytes(ordinary, [| 2uy |])
+            File.SetLastWriteTimeUtc(ordinary, parent.Files[0].LastWriteTimeUtc)
+            let vendor = Directory.CreateDirectory(Path.Combine(root, "vendor"))
+            let file = Path.Combine(vendor.FullName, "private.bin")
+            let edit = [| 3uy; 4uy; 5uy |]
+            File.WriteAllBytes(file, edit)
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1.0))
+            let timestamp = File.GetLastWriteTimeUtc file
+            let libraries = if hasLibrary then [| "vendor" |] else [||]
+
+            withSwitchLoopback libraries (fun _ -> BranchDto.Default) ReferenceDto.Default [||] [||] [||] [||] ignore (fun uri requests _ _ ->
+                config.ServerUri <- uri
+                let path = Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)
+                saveConfigFile path config
+
+                /// Require each fresh CLI process to load its own catalog and leave the file intact.
+                let read arguments =
+                    let first = requests.Count
+                    let output = runSwitchProcess config uri (Array.append arguments [| "--output"; "Json" |])
+
+                    let routes =
+                        requests
+                        |> Seq.skip first
+                        |> Seq.map (fun line -> line.Split(' ')[1])
+                        |> Seq.toArray
+
+                    TestContext.Out.WriteLine($"{String.Join(' ', arguments)} {String.Join(' ', routes)}")
+                    Assert.That(routes |> Array.filter ((=) "/libraries/catalog/get"), Has.Length.EqualTo 1)
+                    Assert.That(routes, Is.SubsetOf [| "/healthz"; "/libraries/catalog/get"; "/authenticate/oidc/config" |])
+                    Assert.That(File.ReadAllBytes file, Is.EqualTo edit)
+                    Assert.That(File.GetLastWriteTimeUtc file, Is.EqualTo timestamp)
+                    use document = JsonDocument.Parse output
+                    document.RootElement.GetProperty("ReturnValue").Clone()
+
+                let scan = read [| "maintenance"; "scan" |]
+
+                let paths =
+                    scan.GetProperty("Differences").EnumerateArray()
+                    |> Seq.map (fun item -> item.GetProperty("RelativePath").GetString())
+                    |> Seq.toArray
+
+                Assert.That(paths, Is.EqualTo(if hasLibrary then [||] else [| "vendor/private.bin" |]))
+
+                let report = read [| "doctor"; "--check"; "working-tree.scan" |]
+                let check = report.GetProperty("Checks").EnumerateArray() |> Seq.exactlyOne
+                Assert.That(check.GetProperty("Id").GetString(), Is.EqualTo "working-tree.scan")
+                let summary = check.GetProperty("Summary").GetString()
+
+                Assert.That(
+                    summary,
+                    Does.Contain(
+                        if hasLibrary then
+                            "Working tree matches"
+                        else
+                            "1 total, 0 added, 1 changed, 0 deleted"
+                    )
+                )
+
+                // Branch status scans locally for a filtered working copy.
+                config.FilteredReferenceId <- Guid.NewGuid()
+                saveConfigFile path config
+                let branch = read [| "branch"; "status" |]
+                Assert.That(branch.GetString(), Is.EqualTo(if hasLibrary then "No differences" else "vendor/private.bin")))
+        finally
+            resetConfiguration ()
+            Services.parseResult <- originalParseResult
+            Environment.CurrentDirectory <- originalDir
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
+
+    /// The catalog excludes an edited file even though the previous local snapshot tracks it.
+    [<Test>]
+    let ``CLI scans omit a tracked Library edit`` () = checkCliScans true
+
+    /// A Repository with no Libraries still reports the same edit through all three commands.
+    [<Test>]
+    let ``CLI scans report a tracked edit without Libraries`` () = checkCliScans false
+
+    /// A tracked Library file has local edits and different incoming bytes. Only the ordinary file may change.
+    [<TestCase("--sha256-hash")>]
+    [<TestCase("--blake3-hash")>]
+    [<TestCase("--reference-id")>]
+    [<TestCase("--to-branch-name")>]
+    [<TestCase("--to-branch-id")>]
+    let ``CLI switches a visible tree and compares the original root after a Library edit`` (selector: string) =
+        withTempBranchSwitchRepo (fun () ->
+            let config = Current()
+            config.OwnerId <- ownerId
+            config.OrganizationId <- organizationId
+            config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let ordinary = Path.Combine(config.RootDirectory, "tracked.bin")
+            let library = Path.Combine(config.RootDirectory, "vendor", "private.bin")
+            Directory.CreateDirectory(Path.GetDirectoryName library) |> ignore
+            let old, incoming, local = [| 1uy |], [| 2uy; 3uy |], [| 4uy; 5uy; 6uy |]
+
+            let tree bytes libraryBytes =
+                let child = switchFixtureDirectoryVersion config (Guid.NewGuid()) "vendor" [||] "vendor/private.bin" libraryBytes
+                let root = switchFixtureDirectoryVersion config (Guid.NewGuid()) "." [| child |] "tracked.bin" bytes
+                [| root; child |]
+
+            let previous =
+                Branch.selectedReferenceTargetStatus GraceStatus.Default (tree old [| 7uy |])
+                |> Result.defaultWith invalidOp
+
+            let selected = tree incoming [| 8uy; 8uy |]
+            File.WriteAllBytes(ordinary, old)
+            File.WriteAllBytes(library, local)
+            let timestamp = File.GetLastWriteTimeUtc library
+
+            (LocalStateDb.replaceStatusSnapshot config.GraceStatusFile previous).GetAwaiter().GetResult()
+            |> ignore
+
+            let cache = Services.getLocalObjectCachePathForFileVersion selected[0].Files[0].ToFileVersion
+            Directory.CreateDirectory(Path.GetDirectoryName cache) |> ignore
+            File.WriteAllBytes(cache, incoming)
+            let byBranch = selector = "--to-branch-name" || selector = "--to-branch-id"
+            let destination = if byBranch then Guid.NewGuid() else branchId
+
+            let reference =
+                { ReferenceDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = destination
+                    ReferenceId = Guid.NewGuid()
+                    DirectoryId = selected[0].DirectoryVersionId
+                    Sha256Hash = selected[0].Sha256Hash
+                    Blake3Hash = selected[0].Blake3Hash
+                }
+
+            let branch =
+                { BranchDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = destination
+                    BranchName = (if byBranch then "destination" else config.BranchName)
+                    LatestReference = reference
+                    SaveEnabled = false
+                }
+
+            let branchAtRead n =
+                if byBranch && n = 2 then
+                    { branch with BranchId = branchId; BranchName = config.BranchName; LatestReference = ReferenceDto.Default }
+                else
+                    branch
+
+            let value =
+                match selector with
+                | "--sha256-hash" -> string reference.Sha256Hash
+                | "--blake3-hash" -> string reference.Blake3Hash
+                | "--reference-id" -> string reference.ReferenceId
+                | "--to-branch-id" -> string destination
+                | _ -> string branch.BranchName
+
+            withSwitchLoopback [| "vendor" |] branchAtRead reference selected [||] [||] incoming ignore (fun uri requests _ bodies ->
+                config.ServerUri <- uri
+                saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) config
+                runSwitchProcess config uri [| "branch"; "switch"; selector; value |] |> ignore
+
+                /// Check the actual SDK selection independently of the successful fabricated reply.
+                let payloads route =
+                    Seq.zip requests bodies
+                    |> Seq.choose (fun (line, body) ->
+                        if line.Contains(route + " ", StringComparison.OrdinalIgnoreCase) then
+                            Some(Encoding.UTF8.GetString body)
+                        else
+                            None)
+
+                if byBranch then
+                    let lookup = payloads "/branch/get" |> Seq.head |> deserialize<GetBranchParameters>
+
+                    if selector = "--to-branch-name" then
+                        Assert.That(lookup.BranchName, Is.EqualTo value)
+                        Assert.That(lookup.BranchId, Is.Empty)
+                    else
+                        Assert.That(lookup.BranchId, Is.EqualTo value)
+
+                let version =
+                    payloads "/branch/getversion"
+                    |> Seq.exactlyOne
+                    |> deserialize<GetBranchVersionParameters>
+
+                Assert.That(version.RepositoryId, Is.EqualTo(string repositoryId))
+                Assert.That(version.BranchId, Is.EqualTo(string destination))
+
+                match selector with
+                | "--sha256-hash" -> Assert.That(version.Sha256Hash, Is.EqualTo value)
+                | "--blake3-hash" -> Assert.That(version.Blake3Hash, Is.EqualTo value)
+                | _ ->
+                    let lookup =
+                        payloads "/branch/getreference"
+                        |> Seq.exactlyOne
+                        |> deserialize<GetReferenceParameters>
+
+                    Assert.That(lookup.ReferenceId, Is.EqualTo(string reference.ReferenceId))
+                    Assert.That(version.ReferenceId, Is.EqualTo(string reference.ReferenceId))
+
+                resetConfiguration ()
+                Assert.That((Current()).BranchId, Is.EqualTo destination)
+                Assert.That(File.ReadAllBytes ordinary, Is.EqualTo incoming)
+                Assert.That(File.ReadAllBytes library, Is.EqualTo local)
+                Assert.That(File.GetLastWriteTimeUtc library, Is.EqualTo timestamp)
+                let status = (LocalStateDb.readStatusSnapshot config.GraceStatusFile).GetAwaiter().GetResult()
+                Assert.That(status.Index.Count, Is.EqualTo 1)
+                Assert.That(status.Index[status.RootDirectoryId].Files |> Seq.map _.RelativePath, Is.EqualTo [| "tracked.bin" |])
+                let expected = Some(reference.ReferenceId, reference.DirectoryId, reference.Sha256Hash, reference.Blake3Hash)
+                Assert.That(LocalStateDb.readSwitchSource config.GraceStatusFile status.RootDirectoryId, Is.EqualTo expected)
+                File.WriteAllBytes(library, [| 9uy |])
+                let output = runSwitchProcess config uri [| "diff"; "save"; "--output"; "Json" |]
+                use document = JsonDocument.Parse output
+                Assert.That(document.RootElement.GetProperty("ReturnValue").GetProperty("HasDifferences").GetBoolean(), Is.False)
+                Assert.That(output, Does.Not.Contain "private.bin")
+                Assert.That(File.ReadAllBytes library, Is.EqualTo [| 9uy |])
+
+                let routes =
+                    requests
+                    |> Seq.map (fun line -> (line.Split(' ')[1]).ToLowerInvariant())
+                    |> Seq.toArray
+
+                Assert.That(routes |> Array.filter ((=) "/diff/getdiff"), Has.Length.EqualTo 1)
+                Assert.That(routes |> Array.filter ((=) "/libraries/catalog/get"), Has.Length.EqualTo 2)
+
+                let reads =
+                    set
+                        [
+                            "/authenticate/oidc/config"
+                            "/branch/get"
+                            "/branch/getversion"
+                            "/branch/getreference"
+                            "/directory/getdirectoryversionsrecursive"
+                            "/libraries/catalog/get"
+                            "/branch/getsaves"
+                            "/diff/getdiff"
+                        ]
+
+                Assert.That(routes |> Array.filter (reads.Contains >> not), Is.Empty)
+                TestContext.Out.WriteLine(String.Join(" ", routes))))
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
-    let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
+    let private withSaveSwitchLoopback currentBranch selectedBranch =
+        withSwitchLoopback Array.empty (fun read -> if read < 3 then currentBranch else selectedBranch)
 
     /// Identifies the platform-specific OIDC discovery request that precedes SDK route calls on Linux.
     let private oidcDiscoveryRequest = "GET /authenticate/oidc/config HTTP/1.1"
@@ -886,6 +1333,7 @@ module BranchCommandTests =
         [
             "POST /branch/Get HTTP/1.1"
             "POST /branch/Get HTTP/1.1"
+            "POST /libraries/catalog/get HTTP/1.1"
             "POST /storage/getUploadMetadataForFiles HTTP/1.1"
             "PUT /fixture-container/save-object?sig=fake HTTP/1.1"
             "POST /directory/SaveDirectoryVersions HTTP/1.1"
@@ -896,7 +1344,6 @@ module BranchCommandTests =
             "POST /directory/GetDirectoryVersionsRecursive HTTP/1.1"
             "POST /storage/getDownloadUri HTTP/1.1"
             "GET /fixture-container/target-object?sig=fake HTTP/1.1"
-            "POST /libraries/catalog/get HTTP/1.1"
         ]
 
     /// Verify the selected root and retain the original request indices when excluding OIDC discovery.
@@ -1335,6 +1782,7 @@ module BranchCommandTests =
     [<Test>]
     let ``Save Reference switch command persists rereads and applies selected target`` () =
         withTempBranchSwitchRepo (fun () ->
+            use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
             let initialBytes = [| 1uy; 2uy; 3uy |]
@@ -2189,6 +2637,543 @@ module BranchCommandTests =
 
         File.WriteAllText(path, serialize snapshot)
 
+    /// A Branch-name switch must save ordinary edits without linking the previous status's Library subtree.
+    [<Test>]
+    let ``Save before Branch name switch drops stale Library entries and preserves local bytes`` () =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let original = [| 1uy |]
+            let edit = [| 2uy; 3uy |]
+            let incoming = [| 4uy |]
+            let directory path children file = switchFixtureDirectoryVersion configuration (Guid.NewGuid()) path children file original
+
+            let library = directory "library" Array.empty "library/local.txt"
+            let root = directory Constants.RootDirectoryPath [| library |] "tracked.bin"
+            let index = GraceIndex()
+            index[root.DirectoryVersionId] <- root
+            index[library.DirectoryVersionId] <- library
+
+            let previous =
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = root.DirectoryVersionId
+                    RootDirectorySha256Hash = root.Sha256Hash
+                    RootDirectoryBlake3Hash = root.Blake3Hash
+                }
+
+            let _, selected = switchFixtureStatus configuration (Guid.NewGuid()) "selected.bin" incoming
+
+            let reference =
+                { ReferenceDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    BranchId = Guid.NewGuid()
+                    ReferenceId = targetReferenceId
+                    DirectoryId = selected.DirectoryVersionId
+                }
+
+            let destination =
+                { BranchDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    BranchId = reference.BranchId
+                    BranchName = "selected"
+                    LatestReference = reference
+                }
+
+            let source =
+                { destination with
+                    BranchId = configuration.BranchId
+                    BranchName = configuration.BranchName
+                    SaveEnabled = true
+                    LatestReference = ReferenceDto.Default
+                }
+
+            let local = Path.Combine(configuration.RootDirectory, "library", "local.txt")
+            let watch = Services.IpcFileName()
+
+            try
+                Directory.CreateDirectory(Path.GetDirectoryName local) |> ignore
+
+                File.WriteAllText(local, "Library edit")
+                File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), edit)
+                let _, edited = switchFixtureStatus configuration (Guid.NewGuid()) "tracked.bin" edit
+                let cache = Services.getLocalObjectCachePathForFileVersion edited.Files[0].ToFileVersion
+
+                Directory.CreateDirectory(Path.GetDirectoryName cache) |> ignore
+
+                File.WriteAllBytes(cache, edit)
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                writeSwitchWatchSnapshot previous
+
+                withSwitchLoopback
+                    [| "library" |]
+                    (fun read -> if read = 2 || read = 3 then source else destination)
+                    reference
+                    [| selected |]
+                    Array.empty
+                    edit
+                    incoming
+                    ignore
+                    (fun uri requests _ bodies ->
+                        use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
+                        configuration.ServerUri <- uri
+                        configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, uri)
+
+                        let args = parse [| "branch"; "switch"; "--to-branch-name"; "selected" |]
+
+                        let code, output = captureOutput (fun () -> (new Branch.Switch()).InvokeAsync(args, CancellationToken.None).GetAwaiter().GetResult())
+
+                        Assert.That(code, Is.Zero, output)
+
+                        let body route =
+                            let i = requests |> Seq.findIndex (fun request -> request = $"POST /{route} HTTP/1.1")
+
+                            Encoding.UTF8.GetString(bodies[i])
+
+                        let save = deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters>(body "branch/Save")
+
+                        let batch =
+                            deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters>(body "directory/SaveDirectoryVersions")
+
+                        let saved =
+                            batch.DirectoryVersions
+                            |> Seq.find (fun version -> version.DirectoryVersionId = save.DirectoryVersionId)
+
+                        saved.Directories |> should be Empty
+
+                        saved.Files
+                        |> Seq.map (fun file -> file.RelativePath)
+                        |> Seq.toList
+                        |> should equal [ "tracked.bin" ]
+
+                        File.ReadAllText(local) |> should equal "Library edit"
+
+                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "selected.bin"))
+                        |> should equal incoming)
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalUri)
+                File.Delete(watch))
+
+    /// Check the actual Save destinations and Watch cursor through the command with cached content.
+    [<TestCase("both", true, true)>]
+    [<TestCase("source mismatch", false, true)>]
+    [<TestCase("destination mismatch", true, false)>]
+    [<TestCase("neither", false, false)>]
+    [<TestCase("same Branch", true, true)>]
+    [<TestCase("missing", true, true)>]
+    [<TestCase("stale", true, true)>]
+    [<TestCase("older cursor", true, true)>]
+    [<TestCase("newer cursor", true, true)>]
+    [<TestCase("expired Save", true, false)>]
+    [<TestCase("arrival cursor equal", true, false)>]
+    [<TestCase("arrival cursor older", true, false)>]
+    [<TestCase("arrival cursor missing", true, false)>]
+    [<TestCase("arrival cursor malformed", true, false)>]
+    [<TestCase("wrong reply", true, true)>]
+    [<TestCase("moved", true, false)>]
+    [<TestCase("explicit", false, false)>]
+    [<TestCase("edit", false, true)>]
+    [<TestCase("Save", false, false)>]
+    [<TestCase("Checkpoint", false, false)>]
+    [<TestCase("protected Save", true, true)>]
+    [<TestCase("protected Checkpoint", true, true)>]
+    [<TestCase("unconfirmed Commit", false, false)>]
+    [<TestCase("wrong evidence", false, false)>]
+    [<TestCase("day old", false, false)>]
+    [<TestCase("future", false, false)>]
+    [<TestCase("Promotion", false, false)>]
+    [<TestCase("Rebase", false, false)>]
+    [<TestCase("deleted", false, false)>]
+    [<TestCase("recompute", false, false)>]
+    [<TestCase("sha", false, false)>]
+    [<TestCase("directory", false, true)>]
+    let ``Switch skips only protected latest References on each Branch`` (scenario: string, skipFirst: bool, skipSecond: bool) =
+        withTempBranchSwitchRepo (fun () ->
+            let config = Current()
+            config.OwnerId <- ownerId
+            config.OrganizationId <- organizationId
+            saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) config
+            let bytes = Encoding.UTF8.GetBytes("unchanged")
+            let root = switchFixtureDirectoryVersion config (DirectoryVersionId.NewGuid()) Constants.RootDirectoryPath Array.empty "tracked.bin" bytes
+            let created = Instant.FromUtc(2025, 1, 1, 0, 0)
+            let edited = Encoding.UTF8.GetBytes("edited on the first Branch")
+            let explicitSelection = scenario = "explicit"
+            let needsResolution = List.contains scenario [ "missing"; "stale"; "older cursor"; "wrong reply" ]
+            let wrongReply = scenario = "wrong reply"
+            let rejectedCursor = scenario.StartsWith("arrival cursor", StringComparison.Ordinal)
+            let expired = scenario = "expired Save" || rejectedCursor
+
+            let saveCursor =
+                match scenario with
+                | "arrival cursor equal" -> Some(ReferenceCursor.encode (created + Duration.FromDays(1)))
+                | "arrival cursor older" -> Some(ReferenceCursor.encode created)
+                | "arrival cursor missing" -> None
+                | "arrival cursor malformed" -> Some "unrecognized"
+                | _ -> Some(ReferenceCursor.encode (created + Duration.FromDays(2)))
+
+            let otherBytes = Encoding.UTF8.GetBytes("content on the other Branch")
+
+            let otherRoot =
+                if expired || wrongReply || scenario = "missing" || scenario = "stale" then
+                    let directory =
+                        switchFixtureDirectoryVersion config (DirectoryVersionId.NewGuid()) Constants.RootDirectoryPath Array.empty "tracked.bin" otherBytes
+
+                    let path = getLocalObjectCachePathForFileVersion directory.Files[0].ToFileVersion
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+                    File.WriteAllBytes(path, otherBytes)
+                    directory
+                else
+                    root
+
+            let index = GraceIndex()
+            index[root.DirectoryVersionId] <- root
+
+            let status =
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = root.DirectoryVersionId
+                    RootDirectorySha256Hash = root.Sha256Hash
+                    RootDirectoryBlake3Hash = root.Blake3Hash
+                }
+
+            for path in
+                [
+                    Path.Combine(config.RootDirectory, "tracked.bin")
+                    getLocalObjectCachePathForFileVersion root.Files[0].ToFileVersion
+                ] do
+                Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+                File.WriteAllBytes(path, bytes)
+
+            LocalStateDb.replaceStatusSnapshot config.GraceStatusFile status
+            |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+            /// Give the two Branches independent history, even when their trees are identical.
+            let initialize id name mismatched =
+                let boundary =
+                    { ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = repositoryId
+                        BranchId = id
+                        DirectoryId = root.DirectoryVersionId
+                        Sha256Hash = root.Sha256Hash
+                        Blake3Hash = root.Blake3Hash
+                        EventCursor = ReferenceCursor.encode created
+                    }
+
+                let other = id <> config.BranchId
+
+                if not (other && (scenario = "missing" || wrongReply)) then
+                    LocalStateDb.establishRemoteReferenceBoundaryIfAbsent config.GraceStatusFile status boundary CancellationToken.None
+                    |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+                    if other && (needsResolution || scenario = "newer cursor" || expired) then
+                        let prior =
+                            { boundary with
+                                DirectoryId =
+                                    if scenario = "stale" then
+                                        DirectoryVersionId.NewGuid()
+                                    else
+                                        root.DirectoryVersionId
+                                EventCursor =
+                                    ReferenceCursor.encode (
+                                        created
+                                        + Duration.FromDays(if scenario = "newer cursor" || expired then 1 else -1)
+                                    )
+                            }
+
+                        LocalStateDb.advanceRemoteReferenceBoundaryCursor config.GraceStatusFile boundary prior CancellationToken.None
+                        |> fun work -> work.GetAwaiter().GetResult() |> ignore
+
+                let recorded = if other then otherRoot else root
+
+                let reference =
+                    { ReferenceDto.Default with
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        BranchId = id
+                        ReferenceId = ReferenceId.NewGuid()
+                        DirectoryId =
+                            if scenario = "directory" && not other then
+                                DirectoryVersionId.NewGuid()
+                            else
+                                recorded.DirectoryVersionId
+                        Sha256Hash =
+                            if scenario = "sha" then
+                                Sha256Hash(String.replicate 64 "b")
+                            else
+                                recorded.Sha256Hash
+                        Blake3Hash = if mismatched then Blake3Hash(String.replicate 64 "a") else recorded.Blake3Hash
+                        ReferenceType =
+                            match scenario with
+                            | "protected Save"
+                            | "wrong evidence"
+                            | "day old"
+                            | "future"
+                            | "Save" -> ReferenceType.Save
+                            | "protected Checkpoint"
+                            | "Checkpoint" -> ReferenceType.Checkpoint
+                            | "Promotion" -> ReferenceType.Promotion
+                            | "Rebase" -> ReferenceType.Rebase
+                            | _ -> ReferenceType.Commit
+                        DeletedAt = if scenario = "deleted" then Some created else None
+                        CreatedAt = created
+                    }
+
+                { BranchDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = id
+                    BranchName = name
+                    SaveEnabled = true
+                    ShouldRecomputeLatestReferences = scenario = "recompute"
+                    LatestReference = reference
+                }
+
+            let first = initialize config.BranchId config.BranchName (scenario = "source mismatch" || scenario = "neither")
+
+            let second =
+                if scenario = "same Branch" then
+                    first
+                else
+                    initialize (BranchId.NewGuid()) "other" (scenario = "destination mismatch" || scenario = "neither")
+
+            if scenario = "edit" then
+                File.WriteAllBytes(Path.Combine(config.RootDirectory, "tracked.bin"), edited)
+                let _, editedRoot = switchFixtureStatus config (DirectoryVersionId.NewGuid()) "tracked.bin" edited
+                File.WriteAllBytes(getLocalObjectCachePathForFileVersion editedRoot.Files[0].ToFileVersion, edited)
+
+            let variable = Constants.EnvironmentVariables.GraceServerUri
+            let original = Environment.GetEnvironmentVariable(variable)
+
+            try
+                for source, destination, skipBefore, skipAfter in
+                    [
+                        first, second, skipFirst, skipSecond
+                        if
+                            not expired
+                            && not (List.contains scenario [ "edit"; "moved"; "directory"; "wrong reply"; "same Branch" ])
+                        then
+                            second, first, skipSecond, skipFirst
+                    ] do
+                    let branchAtRead read =
+                        let position = if explicitSelection then read + 1 else read
+
+                        if position = 2 || position = 3 then
+                            source
+                        elif position = 4 && scenario = "moved" then
+                            { destination with LatestReference = { destination.LatestReference with ReferenceId = ReferenceId.NewGuid() } }
+                        else
+                            destination
+
+                    let resolve = needsResolution && destination.BranchId = second.BranchId
+                    let selected = if destination.BranchId = second.BranchId then otherRoot else root
+
+                    let before =
+                        LocalStateDb.readStatusSnapshot config.GraceStatusFile
+                        |> fun work -> work.GetAwaiter().GetResult()
+
+                    let reply =
+                        { ReferenceMaterializationBoundaryDto.Default with
+                            RepositoryId = repositoryId
+                            BranchId = if wrongReply then source.BranchId else destination.BranchId
+                            DirectoryId = selected.DirectoryVersionId
+                            Sha256Hash = selected.Sha256Hash
+                            Blake3Hash = selected.Blake3Hash
+                            EventCursor = ReferenceCursor.encode created
+                        }
+
+                    let expectedRoot = if wrongReply then root else selected
+
+                    withSwitchResponses
+                        Array.empty
+                        scenario
+                        saveCursor
+                        (Some reply)
+                        (fun _ -> 200, bytes)
+                        branchAtRead
+                        destination.LatestReference
+                        [| selected |]
+                        Array.empty
+                        edited
+                        bytes.Length
+                        ignore
+                        (fun uri requests _ bodies ->
+                            Current().ServerUri <- uri
+                            Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                            // A refused Switch leaves the saved configuration untouched. Watch must see the same loopback settings.
+                            saveConfigFile (Path.Combine(config.ConfigurationDirectory, Constants.GraceConfigFileName)) (Current())
+                            writeSwitchWatchSnapshot before
+                            Environment.SetEnvironmentVariable(variable, uri)
+
+                            let selector, value =
+                                if explicitSelection then
+                                    "--reference-id", string destination.LatestReference.ReferenceId
+                                else
+                                    "--to-branch-name", destination.BranchName
+
+                            let code, output =
+                                captureOutput (fun () ->
+                                    use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
+
+                                    (new Branch.Switch())
+                                        .InvokeAsync(parse [| "branch"; "switch"; selector; value |], CancellationToken.None)
+                                        .GetAwaiter()
+                                        .GetResult())
+
+                            if wrongReply || rejectedCursor then
+                                Assert.That(code, Is.Not.Zero, output)
+                            else
+                                Assert.That(code, Is.Zero, output)
+
+                            let saves =
+                                requests
+                                |> Seq.indexed
+                                |> Seq.choose (fun (i, line) ->
+                                    if line.Contains("/branch/Save ") then
+                                        let saved = deserialize<CreateReferenceParameters>(Encoding.UTF8.GetString bodies[i])
+
+                                        if scenario = "edit" then
+                                            saved.DirectoryVersionId |> should not' (equal root.DirectoryVersionId)
+                                            saved.Sha256Hash |> should not' (equal root.Sha256Hash)
+                                            Assert.That(i, Is.LessThan(requests |> Seq.findIndex (fun r -> r.Contains("/branch/GetReference "))))
+
+                                        Some saved.BranchId
+                                    else
+                                        None)
+                                |> Seq.toList
+
+                            let expected =
+                                [
+                                    if not skipBefore then
+                                        string source.BranchId
+                                    if not skipAfter then
+                                        string destination.BranchId
+                                ]
+
+                            saves |> should equal expected
+
+                            let protectionRequests =
+                                requests
+                                |> Seq.indexed
+                                |> Seq.choose (fun (i, line) ->
+                                    if line.Contains("/branch/Get ") then
+                                        let request = deserialize<GetBranchParameters>(Encoding.UTF8.GetString bodies[i])
+                                        if request.IncludeSwitchSaveProtection then Some request.BranchId else None
+                                    else
+                                        None)
+                                |> Seq.toList
+
+                            protectionRequests
+                            |> should
+                                equal
+                                (if explicitSelection then
+                                     []
+                                 else
+                                     [ string source.BranchId; string destination.BranchId ])
+
+                            let resolutions =
+                                requests
+                                |> Seq.filter (fun line -> line.Contains("/branch/ResolveReferenceEventBoundary "))
+                                |> Seq.length
+
+                            resolutions |> should equal (if resolve then 1 else 0)
+
+                            if scenario <> "edit" && not wrongReply then
+                                requests
+                                |> Seq.filter ((<>) oidcDiscoveryRequest)
+                                |> Seq.length
+                                |> should equal ((if explicitSelection then 7 else 8) + expected.Length + resolutions)
+
+                            Current().BranchId
+                            |> should equal (if wrongReply then source.BranchId else destination.BranchId)
+
+                            let installed =
+                                LocalStateDb.readStatusSnapshot config.GraceStatusFile
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            installed.RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
+
+                            File.ReadAllBytes(Path.Combine(config.RootDirectory, "tracked.bin"))
+                            |> should
+                                equal
+                                (if expectedRoot.DirectoryVersionId = root.DirectoryVersionId then
+                                     bytes
+                                 else
+                                     otherBytes)
+
+                            let actual =
+                                LocalStateDb.readRemoteReferenceBoundary config.GraceStatusFile repositoryId destination.BranchId
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                            if rejectedCursor then
+                                // The files have switched, but the server has not supplied a safe position for replay.
+                                actual.Value.DirectoryId |> should equal root.DirectoryVersionId
+                                actual.Value.Sha256Hash |> should equal root.Sha256Hash
+                                actual.Value.Blake3Hash |> should equal root.Blake3Hash
+
+                                actual.Value.EventCursor
+                                |> should equal (ReferenceCursor.encode (created + Duration.FromDays(1)))
+                            elif wrongReply then
+                                Assert.That(actual.IsNone, Is.True)
+                            else
+                                let expectedCursor =
+                                    if expired then
+                                        created + Duration.FromDays(2)
+                                    elif scenario = "newer cursor" && destination.BranchId = second.BranchId then
+                                        created + Duration.FromDays(1)
+                                    else
+                                        created
+
+                                actual.Value.EventCursor |> should equal (ReferenceCursor.encode expectedCursor)
+                                actual.Value.DirectoryId |> should equal expectedRoot.DirectoryVersionId
+
+                            File.Delete(Services.IpcFileName())
+
+                            let doctorCode, report =
+                                captureOutput (fun () ->
+                                    TestUserDirectory.runMain
+                                        [|
+                                            "--output"
+                                            "Json"
+                                            "doctor"
+                                            "--check"
+                                            "state.db.integrity-check,working-tree.scan"
+                                            "--select"
+                                            "Checks"
+                                        |])
+
+                            Assert.That(doctorCode, Is.Zero, report)
+                            use checks = JsonDocument.Parse(report)
+                            checks.RootElement.GetArrayLength() |> should equal 2
+
+                            for check in checks.RootElement.EnumerateArray() do
+                                Assert.That(check.GetProperty("Status").GetString(), Is.EqualTo("Ok"), report))
+
+                    try
+                        let start () =
+                            Watch.recoverInitializedLocalStateBeforeWatchRuntimeForTests CancellationToken.None
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        if rejectedCursor then
+                            let failure = Assert.Throws<InvalidOperationException>(fun () -> start () |> ignore)
+                            failure.Message |> should contain "matching initialized remote-event boundary"
+                        else
+                            (start ()).RootDirectoryId |> should equal expectedRoot.DirectoryVersionId
+                    finally
+                        File.Delete(Services.IpcFileName())
+                        Services.releaseGraceWatchLock ()
+            finally
+                Environment.SetEnvironmentVariable(variable, original))
+
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
     [<TestCase("--sha256-hash", false, false)>]
     [<TestCase("--blake3-hash", false, false)>]
@@ -2246,6 +3231,10 @@ module BranchCommandTests =
 
             let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
 
+            let libraries = [| "kept/library"; "a/b/library" |]
+
+            let libraryFiles = libraries |> Array.map (fun path -> onDisk (path + "/private.txt"))
+
             /// Switches to one tree with the selector under test, then checks the saved status and the shared file.
             let switchTo destinationId destinationName (tree: LocalDirectoryVersion array) =
                 let sourceId = Current().BranchId
@@ -2293,7 +3282,8 @@ module BranchCommandTests =
                     | "--reference-id" -> $"{reference.ReferenceId}"
                     | _ -> $"{branch.BranchName}"
 
-                withSwitchLoopback branchAtRead reference tree Array.empty Array.empty Array.empty (fun () -> ()) (fun serverUri requests _ bodies ->
+                withSwitchLoopback libraries branchAtRead reference tree Array.empty Array.empty Array.empty (fun () -> ()) (fun serverUri requests _ bodies ->
+                    use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
                     Current().ServerUri <- serverUri
                     Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                     Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
@@ -2406,15 +3396,32 @@ module BranchCommandTests =
                 if edited then
                     File.WriteAllBytes(onDisk "a/b/c/file.bin", edit)
 
+                for file in libraryFiles do
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)) |> ignore
+
+                    File.WriteAllText(file, "Library content")
+
                 let smallerStatus = switchTo otherId otherName smallerTree
 
+                for file in libraryFiles do
+                    File.ReadAllText(file) |> should equal "Library content"
+
                 if not edited then
-                    Directory.Exists(onDisk "a") |> should equal false
+                    File.Exists(onDisk "a/file.bin") |> should equal false
+
+                    File.Exists(onDisk "a/b/file.bin") |> should equal false
+
+                    Directory.Exists(onDisk "a/b/c") |> should equal false
+
+
 
                     if disableSave then
                         writeSwitchWatchSnapshot smallerStatus
 
                     switchTo originalId originalName nestedTree |> ignore
+
+                    for file in libraryFiles do
+                        File.ReadAllText(file) |> should equal "Library content"
 
                 for path in [ "a/file.bin"; "a/b/file.bin"; "a/b/c/file.bin" ] do
                     File.ReadAllBytes(onDisk path)
@@ -2429,6 +3436,7 @@ module BranchCommandTests =
     [<Test>]
     let ``Save Reference switch command rejects drift before target mutation`` () =
         withTempBranchSwitchRepo (fun () ->
+            use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
             let initialBytes = [| 1uy; 2uy; 3uy |]
@@ -2920,7 +3928,6 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let updateMarkerFile = Services.updateInProgressFileName ()
             let switchLeaseFile = Branch.branchSwitchWorkflowLeaseFileName updateMarkerFile
-            let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspectionCount = 0
             let mutable workflowRan = false
             let mutable leaseSeenByWorkflow = false
@@ -2942,7 +3949,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile switchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         leaseSeenByWorkflow <- File.Exists(switchLeaseFile)
@@ -2971,7 +3978,6 @@ module BranchCommandTests =
         withTempBranchSwitchRepo (fun () ->
             let updateMarkerFile = Services.updateInProgressFileName ()
             let switchLeaseFile = Branch.branchSwitchWorkflowLeaseFileName updateMarkerFile
-            let switchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspected = false
             let mutable workflowRan = false
 
@@ -2990,7 +3996,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile switchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId switchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         return ()
@@ -3029,7 +4035,6 @@ module BranchCommandTests =
             targetSwitchLeaseFile |> should equal sourceSwitchLeaseFile
 
             let sourceSwitchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
-            let targetSwitchLeaseText = $"`grace switch` workflow lease. Lease: {Guid.NewGuid():N}"
             let mutable inspected = false
             let mutable workflowRan = false
 
@@ -3052,7 +4057,7 @@ module BranchCommandTests =
                 }
 
             let result =
-                (Branch.runBranchSwitchWorkflowWithLease operations correlationId targetSwitchLeaseFile targetSwitchLeaseText (fun () ->
+                (Branch.runBranchSwitchWorkflowWithLease operations correlationId targetSwitchLeaseFile (fun () ->
                     task {
                         workflowRan <- true
                         return ()
@@ -3745,50 +4750,63 @@ module BranchCommandTests =
                         unpublished <- not (File.Exists file.FullObjectPath) && File.ReadAllBytes path = original
                         404, Array.empty
 
-            withSwitchResponses response (fun _ -> branch) selected [| destination |] Array.empty Array.empty wire.Length ignore (fun uri requests _ _ ->
-                configuration.ServerUri <- uri
-                saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
-                let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
-                let before = revision ()
-                Assert.That(File.Exists file.FullObjectPath, Is.False)
+            withSwitchResponses
+                Array.empty
+                ""
+                None
+                None
+                response
+                (fun _ -> branch)
+                selected
+                [| destination |]
+                Array.empty
+                Array.empty
+                wire.Length
+                ignore
+                (fun uri requests _ _ ->
+                    configuration.ServerUri <- uri
+                    saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, Constants.GraceConfigFileName)) configuration
+                    let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile).GetAwaiter().GetResult()
+                    let before = revision ()
+                    Assert.That(File.Exists file.FullObjectPath, Is.False)
 
-                match manifestFetch with
-                | Some fetch ->
-                    match fetch file with
-                    | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
-                    | Ok() -> Assert.Fail "Expected the second block to be unavailable."
-                | None ->
+                    match manifestFetch with
+                    | Some fetch ->
+                        match fetch file with
+                        | Error error -> Assert.That(error, Does.Contain "sample block unavailable")
+                        | Ok() -> Assert.Fail "Expected the second block to be unavailable."
+                    | None ->
+                        let code, output = runDownloadSwitch configuration uri destination
+                        Assert.That(code, Is.Not.Zero, output)
+                        Assert.That(rangeRequests, Is.EqualTo 2, output)
+                        Assert.That(nextRange && unpublished, Is.True, output)
+
+                    Assert.That(File.ReadAllBytes path, Is.EqualTo original)
+                    Assert.That(File.Exists file.FullObjectPath, Is.False)
+                    Assert.That(revision (), Is.EqualTo before)
+                    retry <- true
+                    requests.Clear()
+
+                    match manifestFetch with
+                    | Some fetch ->
+                        match fetch file with
+                        | Ok() -> ()
+                        | Error error -> Assert.Fail error
+                    | None -> ()
+
                     let code, output = runDownloadSwitch configuration uri destination
-                    Assert.That(code, Is.Not.Zero, output)
-                    Assert.That(rangeRequests, Is.EqualTo 2, output)
-                    Assert.That(nextRange && unpublished, Is.True, output)
+                    Assert.That(code, Is.Zero, output)
 
-                Assert.That(File.ReadAllBytes path, Is.EqualTo original)
-                Assert.That(File.Exists file.FullObjectPath, Is.False)
-                Assert.That(revision (), Is.EqualTo before)
-                retry <- true
-                requests.Clear()
+                    let transfers =
+                        requests
+                        |> Seq.filter (fun line -> line.Contains("/fixture-container/"))
+                        |> Seq.length
 
-                match manifestFetch with
-                | Some fetch ->
-                    match fetch file with
-                    | Ok() -> ()
-                    | Error error -> Assert.Fail error
-                | None -> ()
-
-                let code, output = runDownloadSwitch configuration uri destination
-                Assert.That(code, Is.Zero, output)
-
-                let transfers =
-                    requests
-                    |> Seq.filter (fun line -> line.Contains("/fixture-container/"))
-                    |> Seq.length
-
-                Assert.That(transfers, Is.EqualTo(if manifestFetch.IsSome then 0 else 1))
-                Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
-                Assert.That(File.ReadAllBytes path = payload, Is.True)
-                let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
-                Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
+                    Assert.That(transfers, Is.EqualTo(if manifestFetch.IsSome then 0 else 1))
+                    Assert.That(File.ReadAllBytes file.FullObjectPath = payload, Is.True)
+                    Assert.That(File.ReadAllBytes path = payload, Is.True)
+                    let after = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
+                    Assert.That(after.RootDirectoryId, Is.EqualTo destination.DirectoryVersionId)))
 
     /// Both the compressed text and the binary sample span two download ranges.
     [<TestCase("sample.txt")>]
@@ -3805,70 +4823,18 @@ module BranchCommandTests =
 
         checkDownloadRetry name payload None
 
-    /// Verifies that branch switch downloads use the visible reference whose root owns the selected directory version.
+    /// The server already selected the visible Reference. A child or echoed selector cannot replace it.
     [<Test>]
-    let ``branch switch download reference uses visible reference that owns selected root`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-        let olderReferenceId = ReferenceId.NewGuid()
-        let selectedReferenceId = ReferenceId.NewGuid()
-        let otherReferenceId = ReferenceId.NewGuid()
+    let ``branch switch download reference uses the server selection without history`` () =
+        let selected = ReferenceId.NewGuid()
+        let ids = [ DirectoryVersionId.NewGuid(); DirectoryVersionId.NewGuid() ] :> seq<DirectoryVersionId>
+        let version = GraceReturnValue.Create ids "selected"
+        version.enhance ("parameter:ReferenceId", ReferenceId.NewGuid()) |> ignore
+        version.enhance (nameof ReferenceId, selected) |> ignore
 
-        let references =
-            [|
-                { referenceDto olderReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
-                { referenceDto selectedReferenceId with DirectoryId = selectedRootId }
-                { referenceDto otherReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
-            |]
-
-        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
-        |> should equal (Some selectedReferenceId)
-
-    /// Verifies that branch switch downloads prefer the latest visible reference that owns the selected root.
-    [<Test>]
-    let ``branch switch download reference prefers latest visible owner for selected root`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-        let earlierReferenceId = ReferenceId.NewGuid()
-        let latestReferenceId = ReferenceId.NewGuid()
-
-        let references =
-            [|
-                { referenceDto earlierReferenceId with DirectoryId = selectedRootId }
-                { referenceDto latestReferenceId with DirectoryId = selectedRootId }
-            |]
-
-        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
-        |> should equal (Some latestReferenceId)
-
-    /// Verifies that branch switch downloads do not authorize against a reference that owns only a child directory.
-    [<Test>]
-    let ``branch switch download reference ignores child directory owners`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-        let childDirectoryId = DirectoryVersionId.NewGuid()
-        let rootReferenceId = ReferenceId.NewGuid()
-        let childReferenceId = ReferenceId.NewGuid()
-
-        let references =
-            [|
-                { referenceDto rootReferenceId with DirectoryId = selectedRootId }
-                { referenceDto childReferenceId with DirectoryId = childDirectoryId }
-            |]
-
-        Branch.trySelectSwitchDownloadReference [| selectedRootId; childDirectoryId |] references
-        |> should equal (Some rootReferenceId)
-
-    /// Verifies that branch switch downloads fail closed when no visible reference owns the selected root.
-    [<Test>]
-    let ``branch switch download reference fails closed without visible selected root owner`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-        let visibleReferenceId = ReferenceId.NewGuid()
-
-        let references =
-            [|
-                { referenceDto visibleReferenceId with DirectoryId = DirectoryVersionId.NewGuid() }
-            |]
-
-        Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
-        |> should equal None
+        Branch.hashSwitchReferenceId version
+        |> Result.defaultWith (fun error -> failwith error.Error)
+        |> should equal selected
 
     /// A missing match must not turn the echoed request ReferenceId into download permission.
     [<Test>]

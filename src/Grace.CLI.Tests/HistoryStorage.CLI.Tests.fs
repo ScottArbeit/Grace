@@ -93,6 +93,61 @@ module HistoryStorageTests =
         | Ok _ -> Assert.Fail("Expected Error, got Ok.")
         | Error _ -> Assert.Pass()
 
+    /// Requires a successful read before checking individual entries.
+    let private readEntries () =
+        match HistoryStorage.readHistoryEntries () with
+        | Ok result -> result
+        | Error error -> failwith error
+
+    /// Dispatches show without recording the test command in the file being checked.
+    let private showHistory () =
+        let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
+
+        use writer = new StringWriter()
+        let original = Console.Out
+
+        try
+            Console.SetOut(writer)
+
+            let code = GraceCommand.runWithHistory history [| "--output"; "Json"; "history"; "show" |]
+
+            code, writer.ToString()
+        finally
+            Console.SetOut(original)
+
+    /// Missing and empty files are successful reads. An exclusive lock must produce an error and preserve the file.
+    [<Test>]
+    let ``history show distinguishes unreadable history from empty history`` () =
+        let root = Directory.CreateTempSubdirectory("grace-history-")
+
+        try
+            TestUserDirectory.using root.FullName (fun () ->
+                let path = Path.Combine(root.FullName, "history.jsonl")
+                Assert.That(HistoryStorage.getHistoryFilePath (), Is.EqualTo(path))
+
+                for exists in [ false; true ] do
+                    if exists then
+                        File.WriteAllText(path, String.Empty)
+
+                    let code, output = showHistory ()
+                    Assert.That(code, Is.Zero, output)
+                    Assert.That((readEntries ()).Entries, Is.Empty)
+
+                let original = "synthetic history line"
+                File.WriteAllText(path, original)
+
+                do
+                    use locked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                    let code, output = showHistory ()
+                    Assert.That(code, Is.Not.Zero)
+                    use document = JsonDocument.Parse(output)
+                    Assert.That(document.RootElement.ToString(), Does.Contain("Failed to read local history."))
+                    Assert.That(HistoryStorage.clearHistory () |> Result.isError, Is.True)
+
+                Assert.That(File.ReadAllText(path), Is.EqualTo(original)))
+        finally
+            root.Delete(true)
+
     /// Verifies that read history entries skips corrupt lines.
     [<Test>]
     let ``readHistoryEntries skips corrupt lines`` () =
@@ -126,7 +181,7 @@ module HistoryStorageTests =
 
         withFileBackup historyPath (fun () ->
             File.WriteAllLines(historyPath, [| json; "not json" |])
-            let result = HistoryStorage.readHistoryEntries ()
+            let result = readEntries ()
             result.Entries.Length |> should equal 1
             result.CorruptCount |> should equal 1)
 
@@ -169,7 +224,7 @@ module HistoryStorageTests =
                             source = None
                         }
 
-                let result = HistoryStorage.readHistoryEntries ()
+                let result = readEntries ()
                 result.Entries.Length |> should equal 2))
 
     /// Records one finished command with the given source, arguments, and start time.
@@ -190,9 +245,7 @@ module HistoryStorageTests =
     let private recordCommand = recordCommandFrom None
 
     /// Reads the command lines now in the history file, in file order.
-    let private recordedCommandLines () =
-        (HistoryStorage.readHistoryEntries ()).Entries
-        |> List.map (fun entry -> entry.commandLine)
+    let private recordedCommandLines () = (readEntries ()).Entries |> List.map (fun entry -> entry.commandLine)
 
     /// Changes the saved history settings, as a user editing their configuration would.
     let private changeHistorySettings (change: UserConfiguration.HistoryConfiguration -> unit) =
@@ -235,7 +288,7 @@ module HistoryStorageTests =
             recordCommand [| "branch"; "second" |] (start.Plus(Duration.FromMinutes(1.0)))
             recordCommand [| "branch"; "third" |] (start.Plus(Duration.FromMinutes(2.0)))
 
-            let result = HistoryStorage.readHistoryEntries ()
+            let result = readEntries ()
 
             result.Entries
             |> List.map (fun entry -> entry.commandLine)
@@ -256,9 +309,7 @@ module HistoryStorageTests =
 
                 FileInfo(historyPath).Length |> should be (lessThanOrEqualTo maxFileBytes)
 
-            let kept =
-                (HistoryStorage.readHistoryEntries ()).Entries
-                |> List.map (fun entry -> entry.commandLine)
+            let kept = (readEntries ()).Entries |> List.map (fun entry -> entry.commandLine)
 
             kept.Length |> should be (greaterThan 5)
 
@@ -276,7 +327,7 @@ module HistoryStorageTests =
             recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
             recordCommand [| "branch"; "after" |] (start.Plus(Duration.FromMinutes(2.0)))
 
-            (HistoryStorage.readHistoryEntries ()).Entries
+            (readEntries ()).Entries
             |> List.map (fun entry -> entry.commandLine)
             |> should equal [ "branch before"; "branch after" ]
 
@@ -295,7 +346,7 @@ module HistoryStorageTests =
 
             recordCommand [| "branch"; "new" |] now
 
-            (HistoryStorage.readHistoryEntries ()).Entries
+            (readEntries ()).Entries
             |> List.map (fun entry -> entry.commandLine)
             |> should equal [ "branch recent"; "branch new" ])
 

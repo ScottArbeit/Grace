@@ -109,8 +109,3 @@ resource redisContainerGroup 'Microsoft.ContainerInstance/containerGroups@2023-0
     ]
   }
 }
-
-output containerGroupName string = redisContainerGroup.name
-output fqdn string = redisContainerGroup.properties.ipAddress.fqdn
-output image string = image
-output tlsPort int = 6380

@@ -11,6 +11,150 @@ open Orleans.Serialization.Invocation
 open Orleans.Serialization.NodaTime
 open System
 
+/// Exercises the same proposal selection before and after a report round trip without a silo.
+type SavedConflictProposalTests() =
+    /// The saved proposal is independent of both input blobs and of the disposable diff cache.
+    [<Test>]
+    member _.CompressedProposalRoundTrip() =
+        for text in [ ""; "λ\r\n  \n\u0000\uFEFF"; String.replicate 2000 "repeated text " ] do
+            let packed = Grace.Actors.PromotionSet.packProposal (ConflictProposal.Text text)
+            let json = Grace.Shared.Utilities.serialize packed
+
+            if text.Length > 1000 then
+                Assert.That(json.Length, Is.LessThan text.Length)
+
+            let read = Grace.Shared.Utilities.deserialize<Grace.Actors.PromotionSet.PackedProposal> json
+            Assert.That(Grace.Actors.PromotionSet.unpackProposal read, Is.EqualTo(ConflictProposal.Text text))
+
+        let deleted = Grace.Actors.PromotionSet.packProposal ConflictProposal.Delete
+        Assert.That(Grace.Actors.PromotionSet.unpackProposal deleted, Is.EqualTo ConflictProposal.Delete)
+
+    /// Reports without a proposal still carry the original analysis and explanation.
+    [<Test>]
+    member _.MissingProposalDoesNotHideExplanation() =
+        let json = """{"ModelResolution":"why","Confidence":0.4,"Accepted":false}"""
+        let restored = Grace.Shared.Utilities.deserialize<ConflictResolutionOutcome> json
+        Assert.That(restored.ModelResolution, Is.EqualTo "why")
+
+        Assert.That(
+            System.Text.Json.Serialization.Skippable.toOption restored.Proposal
+            |> Option.isNone,
+            Is.True
+        )
+
+    /// A second suggestion would delete the reviewed text or replace the reviewed deletion.
+    [<Test>]
+    member _.ReviewUsesSavedAnswerOnly() =
+        for proposal in
+            [
+                ConflictProposal.Text "λ\r\n[green]\n"
+                ConflictProposal.Text ""
+                ConflictProposal.Delete
+            ] do
+            let mutable calls = 0
+
+            let suggest () =
+                calls <- calls + 1
+
+                let answer =
+                    if calls = 1 then proposal
+                    elif proposal = ConflictProposal.Delete then ConflictProposal.Text "changed"
+                    else ConflictProposal.Delete
+
+                System.Threading.Tasks.Task.FromResult(
+                    Ok
+                        {
+                            ModelResolution = "reason"
+                            Confidence = 0.1
+                            Accepted = Option.None
+                            Proposal = System.Text.Json.Serialization.Skippable.Include answer
+                        }
+                )
+
+            let files = Collections.Generic.Dictionary<string, string>()
+            let reviewed = Collections.Generic.HashSet<string>()
+            let outcomes = Collections.Generic.Dictionary<string, ConflictResolutionOutcome>()
+
+            let resolve () =
+                Grace.Actors.PromotionSet.resolveProposal Guid.Empty "a" reviewed outcomes files suggest (fun bytes ->
+                    System.Threading.Tasks.Task.FromResult(Ok(Text.Encoding.UTF8.GetString(bytes: byte array))))
+                |> Async.AwaitTask
+                |> Async.RunSynchronously
+
+            let first =
+                resolve ()
+                |> function
+                    | Ok(value, _) -> value
+                    | Error reason -> failwith reason.Message
+
+            let entry path =
+                {
+                    RelativePath = path
+                    Kind = "modify/modify"
+                    IsBinary = Some false
+                    BaseSha256 = Option.None
+                    AccumulatedPath = Option.None
+                    IncomingPath = Option.None
+                    AccumulatedSha256 = Option.None
+                    IncomingSha256 = Option.None
+                    Proposed = Some true
+                    Accepted = Option.None
+                    Analysis =
+                        Some
+                            { FilePath = path; OriginalHunks = []; ProposedResolution = Some first; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+                }
+
+            let saved = [ entry "a"; entry "b" ] |> Grace.Shared.Utilities.serialize
+            reviewed.Add "a" |> ignore
+            files["a"] <- "previous"
+
+            for _ in 1..2 do
+                outcomes.Clear()
+                Grace.Actors.PromotionSet.restoreProposals outcomes (Grace.Shared.Utilities.deserialize<ConflictEntry list> saved)
+
+                match resolve () with
+                | Error reason -> failwith reason.Message
+                | Ok(answer, _) -> Assert.That(answer, Is.EqualTo { first with Accepted = Some true })
+
+                Assert.That(outcomes["b"], Is.EqualTo first)
+
+                match proposal with
+                | ConflictProposal.Text text -> Assert.That(files["a"], Is.EqualTo text)
+                | ConflictProposal.Delete -> Assert.That(files.ContainsKey "a", Is.False)
+
+            for missing in
+                [
+                    Option.None
+                    Some { first with Proposal = System.Text.Json.Serialization.Skippable.Skip }
+                    Some { first with Proposal = System.Text.Json.Serialization.Skippable.Include(ConflictProposal.Text null) }
+                ] do
+                outcomes.Clear()
+                missing |> Option.iter (fun value -> outcomes["a"] <- value)
+
+                match resolve () with
+                | Error(SavedProposalUnavailable _) -> ()
+                | _ -> Assert.Fail("Missing proposal did not block.")
+
+            match proposal with
+            | ConflictProposal.Delete -> ()
+            | ConflictProposal.Text _ ->
+                Grace.Actors.PromotionSet.restoreProposals outcomes (Grace.Shared.Utilities.deserialize<ConflictEntry list> saved)
+
+                let result =
+                    Grace.Actors.PromotionSet.resolveProposal Guid.Empty "a" reviewed outcomes files suggest (fun _ ->
+                        System.Threading.Tasks.Task.FromResult(Error()))
+                    |> Async.AwaitTask
+                    |> Async.RunSynchronously
+
+                match result with
+                | Error(SavedProposalWriteFailed _) -> ()
+                | _ -> Assert.Fail("The save callback declined the write.")
+
+                Assert.That(outcomes["a"].Proposal, Is.EqualTo first.Proposal)
+                Assert.That(outcomes["b"], Is.EqualTo first)
+
+            Assert.That(calls, Is.EqualTo 1)
+
 /// Checks both directions of the PromotionSet actor call without starting a silo.
 type PromotionSetVisibilitySerializationTests() =
     let assembly = Reflection.Assembly.Load("Grace.Orleans.CodeGen")
@@ -22,9 +166,8 @@ type PromotionSetVisibilitySerializationTests() =
         |> Array.map (fun t -> Activator.CreateInstance(t) :?> IInvokable)
         |> Array.find (fun request -> request.GetMethodName() = "CreatePromotionSet")
 
-    /// A default case can survive even when Orleans loses the union tag. Exercise each case independently.
-    [<Test>]
-    member _.CreatePromotionSetAndDtoPreserveVisibilityAndOwnership() =
+    /// Use the same JSON fallback as the server for both actor message tests.
+    let buildProvider () =
         let services = ServiceCollection()
 
         services.AddSerializer(fun builder ->
@@ -41,7 +184,67 @@ type PromotionSetVisibilitySerializationTests() =
             |> ignore)
         |> ignore
 
-        use provider = services.BuildServiceProvider()
+        services.BuildServiceProvider()
+
+    /// Check the whole inspection reply, including the nested proposal and the resolution method.
+    [<Test>]
+    member _.InspectionPreservesProposedFile() =
+        use provider = buildProvider ()
+        let serializer = provider.GetRequiredService<Serializer>()
+        let copier = provider.GetRequiredService<DeepCopier>()
+
+        for proposal in
+            [
+                Some(ConflictProposal.Text "λ\r\n")
+                Some(ConflictProposal.Text "")
+                Some ConflictProposal.Delete
+                Option.None
+            ] do
+            let outcome =
+                { ModelResolution = "reason"; Confidence = 0.1; Accepted = Option.None; Proposal = System.Text.Json.Serialization.Skippable.ofOption proposal }
+
+            let analysis = { FilePath = "a"; OriginalHunks = []; ProposedResolution = Some outcome; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+
+            let entry =
+                {
+                    RelativePath = "a"
+                    Kind = "modify/modify"
+                    IsBinary = Some false
+                    BaseSha256 = Option.None
+                    AccumulatedPath = Option.None
+                    IncomingPath = Option.None
+                    AccumulatedSha256 = Option.None
+                    IncomingSha256 = Option.None
+                    Proposed = Some proposal.IsSome
+                    Accepted = Option.None
+                    Analysis = Some analysis
+                }
+
+            let reply =
+                Some
+                    {
+                        PromotionSetId = Guid.NewGuid()
+                        StepId = Guid.NewGuid()
+                        Order = 1
+                        BlockedCorrelationId = "blocked"
+                        Reason = "review"
+                        ReportStatus = "Available"
+                        TotalCount = 1
+                        AvailableCount = 1
+                        ReturnedCount = 1
+                        Complete = true
+                        NextOffset = Option.None
+                        Recovery = Option.None
+                        Entries = [ entry ]
+                    }
+
+            Assert.That(copier.Copy reply, Is.EqualTo reply)
+            Assert.That(serializer.Deserialize<ConflictInspection option>(serializer.SerializeToArray(reply)), Is.EqualTo reply)
+
+    /// A default case can survive even when Orleans loses the union tag. Exercise each case independently.
+    [<Test>]
+    member _.CreatePromotionSetAndDtoPreserveVisibilityAndOwnership() =
+        use provider = buildProvider ()
         let serializer = provider.GetRequiredService<Serializer>()
         let copier = provider.GetRequiredService<DeepCopier>()
 
@@ -381,8 +584,13 @@ type PromotionSetSerializationTests() =
                         BinaryConflictRequiresManualOverride
                         ConflictsNotAllowedByPolicy step.StepId
                         ModelResolutionFailed step.StepId
+                        ModelApiKeyEnvVarMissing step.StepId
+                        ModelInputTooLong(step.StepId, 2)
+                        StoredVersionRequired step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
+                        SavedProposalUnavailable step.StepId
+                        SavedProposalWriteFailed step.StepId
                         ProposalRejected(step.StepId, "src/reviewed.fs")
                         ConfidenceBelowThreshold(step.StepId, 0.25, 0.9)
                     ]
@@ -495,6 +703,8 @@ type PromotionSetSerializationTests() =
       TestCase("changed-content");
       TestCase("three");
       TestCase("nested");
+      TestCase("metadata-error");
+      TestCase("upload-error");
       TestCase("mixed");
       TestCase("count");
       TestCase("escaped");
@@ -502,8 +712,6 @@ type PromotionSetSerializationTests() =
       Category(ActorTestHarness.InProcessGrains);
       Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.FirstBlockedCalculation(scenario: string) =
-        let unreadableText = scenario = "mixed"
-
         let paths =
             match scenario with
             | "three"
@@ -684,9 +892,16 @@ type PromotionSetSerializationTests() =
                         <| ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
                             if methodInfo.Name = "Get" then
                                 box (Task.FromResult reportMetadata)
-                            else
+                            elif methodInfo.Name = "Handle" then
                                 reports <- reports + 1
-                                failwith "Report unavailable")
+
+                                match scenario with
+                                | "metadata-error" -> box (Task.FromResult<GraceResult<string>>(Error(GraceError.Create "Metadata rejected" "first")))
+                                // Unknown storage gives the real upload helper an empty URI before any network access.
+                                | "upload-error" -> box (Task.FromResult<GraceResult<string>>(Ok(GraceReturnValue.Create "Created" "first")))
+                                | _ -> failwith "Report unavailable"
+                            else
+                                failwith methodInfo.Name)
                     )
                 else
                     failwith kind.Name)
@@ -751,16 +966,11 @@ type PromotionSetSerializationTests() =
                     let state = document.Activate().State
                     Assert.That(state.Count, Is.EqualTo(4))
                     Assert.That(state[3].Event, Is.EqualTo(PromotionSetEventType.Blocked(BinaryConflictRequiresManualOverride, Option.None)))
-                    Assert.That(reports, Is.EqualTo(if unreadableText then 0 else 1))
+                    // Saving a report no longer needs to download the input files.
+                    Assert.That(reports, Is.EqualTo 1)
 
-                    if unreadableText then
-                        let failures =
-                            warnings
-                            |> Seq.filter (fun warning -> warning.Contains("conflict report") && warning.Contains(string id))
-                            |> Seq.toArray
-
-                        Assert.That(failures.Length, Is.EqualTo(1), "Missing report preparation warning")
-                        Assert.That(failures[0], Does.Not.Contain("private."))
+                    for warning in warnings do
+                        Assert.That(warning, Does.Not.Contain("private."))
 
                     let details =
                         state[3].BlockedDetails
@@ -1052,7 +1262,14 @@ type PromotionSetSerializationTests() =
                                             [
                                                 { StartLine = 1; EndLine = 1; OursContent = "ours"; TheirsContent = "theirs" }
                                             ]
-                                        ProposedResolution = Some { ModelResolution = "proposal"; Confidence = 0.5; Accepted = Some false }
+                                        ProposedResolution =
+                                            Some
+                                                {
+                                                    ModelResolution = "proposal"
+                                                    Proposal = System.Text.Json.Serialization.Skippable.Include(ConflictProposal.Text "reviewed")
+                                                    Confidence = 0.5
+                                                    Accepted = Some false
+                                                }
                                         ResolutionMethod = ConflictResolutionMethod.ModelSuggested
                                     }
 
@@ -1063,7 +1280,7 @@ type PromotionSetSerializationTests() =
                                             stepId = details.StepId
                                             blockedCorrelationId = Some reportBlock
                                             inventory = Some nested.Value.Entries
-                                            conflicts = [ analysis ]
+                                            conflicts = [ Grace.Actors.PromotionSet.storeAnalysis analysis Option.None Option.None ]
                                         |}
                                 )
 
@@ -1077,19 +1294,39 @@ type PromotionSetSerializationTests() =
                         Assert.That(inventory.Head.Proposed, Is.EqualTo(Some true))
                         Assert.That({ inventory.Head with Proposed = Option.None; Accepted = Option.None }, Is.EqualTo nested.Value.Entries.Head)
                         let! selected, _, _ = read @"NESTED\PRIVATE.BIN" CancellationToken.None
-                        Assert.That(selected.Head.Analysis.Value.OriginalHunks.Head.OursContent, Is.EqualTo "ours")
+                        Assert.That(selected.Head.Analysis.Value.OriginalHunks, Is.Empty)
                         Assert.That(selected.Head.Analysis.Value.ProposedResolution.Value.ModelResolution, Is.EqualTo "proposal")
+
+                        Assert.That(
+                            System.Text.Json.Serialization.Skippable.toOption selected.Head.Analysis.Value.ProposedResolution.Value.Proposal,
+                            Is.EqualTo(Some(ConflictProposal.Text "reviewed"))
+                        )
+
                         Assert.That(reads, Is.EqualTo 6)
                         reportMetadata <- Some { metadata with RepositoryId = Guid.NewGuid() }
-                        let! foreign, _, _ = read "" CancellationToken.None
+                        let! foreign, foreignStatus, _ = read "" CancellationToken.None
+                        Assert.That(foreignStatus, Is.EqualTo "Unavailable")
                         Assert.That(foreign, Is.EqualTo nested.Value.Entries)
                         Assert.That(downloads, Is.EqualTo 2)
                         reportMetadata <- Some metadata
                         reportBlock <- "older"
-                        let! stale, _, _ = read "" CancellationToken.None
+                        let! stale, staleStatus, _ = read "" CancellationToken.None
+                        Assert.That(staleStatus, Is.EqualTo "Unavailable")
                         Assert.That(stale, Is.EqualTo nested.Value.Entries)
                         readable <- false
-                        let! recovered, _, _ = read "" CancellationToken.None
+
+                        // The summary records the link. Only a detail read checks the payload.
+                        let downloadsBeforeSummary = downloads
+
+                        let! _, summaryStatus, _ =
+                            (restarted :?> Grace.Actors.PromotionSet.PromotionSetActor)
+                                .ReadInventory({ request with PageSize = 0 }, details, "first", Some reportId, download, CancellationToken.None)
+
+                        Assert.That(summaryStatus, Is.EqualTo "Saved")
+                        Assert.That(downloads, Is.EqualTo downloadsBeforeSummary)
+                        let! recovered, recoveredStatus, _ = read "" CancellationToken.None
+                        Assert.That(downloads, Is.EqualTo(downloadsBeforeSummary + 1))
+                        Assert.That(recoveredStatus, Is.EqualTo "Unavailable")
                         Assert.That(recovered, Is.EqualTo nested.Value.Entries)
                         Assert.That(reads, Is.EqualTo 24)
                         let! _, _, recovery = read "" (CancellationToken true)
@@ -1098,70 +1335,105 @@ type PromotionSetSerializationTests() =
                         Assert.That(recursiveReads, Is.EqualTo previousRecursive)
                         inspectOnly <- false
 
+                    /// Run the Get handler against the active in-memory actor.
+                    let invoke (expectedStatus: int) allowed inspection =
+                        task {
+                            use activity = new Diagnostics.Activity("inspect")
+                            activity.Start() |> ignore
+
+                            let evaluator =
+                                { new IGracePermissionEvaluator with
+                                    member _.CheckForRouteAsync(_, _, _, _) = failwith "route"
+                                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
+                                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
+
+                                    member _.CheckAsync(_, _, op, resource) =
+                                        Assert.That(
+                                            resource,
+                                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(current.OwnerId, current.OrganizationId, repo))
+                                        )
+
+                                        let decision =
+                                            if allowed && op = Grace.Types.Authorization.Operation.RepositoryRead then
+                                                Grace.Types.Authorization.Allowed "read"
+                                            else
+                                                Grace.Types.Authorization.Denied "no access"
+
+                                        Task.FromResult(Decided decision)
+                                }
+
+                            use services =
+                                ServiceCollection()
+                                    .AddGiraffe()
+                                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                                    .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                                    .BuildServiceProvider()
+
+                            let context = DefaultHttpContext()
+                            context.RequestServices <- services
+                            context.Request.Method <- "POST"
+                            context.Request.Path <- PathString "/promotion-set/get"
+                            context.Request.ContentType <- "application/json"
+                            context.Items[Constants.CorrelationId] <- "inspect"
+
+                            context.Items[nameof GraceIds] <-
+                                { GraceIds.Default with
+                                    OwnerId = current.OwnerId
+                                    OrganizationId = current.OrganizationId
+                                    RepositoryId = repo
+                                    RepositoryIdString = string repo
+                                    OwnerIdString = string current.OwnerId
+                                    OrganizationIdString = string current.OrganizationId
+                                    CorrelationId = "inspect"
+                                }
+
+                            let parameters = Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string id, ConflictInspection = inspection)
+                            context.Request.Body <- new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                            use output = new IO.MemoryStream()
+                            context.Response.Body <- output
+                            let! _ = Grace.Server.PromotionSet.Get earlyReturn context
+                            let body = Text.Encoding.UTF8.GetString(output.ToArray())
+                            Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
+                            return body
+                        }
+
+
+                    /// Read the saved block through the handler, including its reconstructed paths.
+                    let inspect block =
+                        task {
+                            let! body = invoke 200 true (Some { request with BlockedCorrelationId = block })
+                            use response = JsonDocument.Parse body
+                            let report = response.RootElement.GetProperty("Properties").GetProperty("ConflictInspection")
+                            let page = report.Deserialize<ConflictInspection>(Constants.JsonSerializerOptions)
+                            Assert.That(page.PromotionSetId, Is.EqualTo id)
+                            Assert.That(page.BlockedCorrelationId, Is.EqualTo block)
+                            Assert.That(page.StepId, Is.EqualTo details.StepId)
+                            Assert.That(page.ReportStatus, Is.EqualTo "Not saved")
+                            Assert.That(page.Complete, Is.True)
+                            Assert.That(page.Entries |> List.map (fun entry -> string entry.RelativePath), Is.EqualTo paths)
+                        }
+
+                    if scenario = "metadata-error" || scenario = "upload-error" then
+                        let operation =
+                            if scenario = "metadata-error" then
+                                "Failed to persist conflict artifact metadata"
+                            else
+                                "Conflict artifact metadata was created but payload upload failed"
+
+                        let failures =
+                            warnings
+                            |> Seq.filter (fun message -> message.Contains(operation))
+                            |> Seq.toArray
+
+                        Assert.That(failures.Length, Is.EqualTo(1), operation)
+                        Assert.That(failures[0], Does.Contain(string id))
+                        active <- restarted
+
+                        do! inspect "first"
+
                     if scenario = "three" then
                         active <- restarted
                         let before = document.Document.Value
-
-                        let invoke (expectedStatus: int) allowed inspection =
-                            task {
-                                use activity = new Diagnostics.Activity("inspect")
-                                activity.Start() |> ignore
-
-                                let evaluator =
-                                    { new IGracePermissionEvaluator with
-                                        member _.CheckForRouteAsync(_, _, _, _) = failwith "route"
-                                        member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "visibility"
-                                        member _.ReadScopeAssignmentsAsync(_, _) = failwith "assignment"
-
-                                        member _.CheckAsync(_, _, op, resource) =
-                                            Assert.That(
-                                                resource,
-                                                Is.EqualTo(Grace.Types.Authorization.Resource.Repository(current.OwnerId, current.OrganizationId, repo))
-                                            )
-
-                                            let decision =
-                                                if allowed && op = Grace.Types.Authorization.Operation.RepositoryRead then
-                                                    Grace.Types.Authorization.Allowed "read"
-                                                else
-                                                    Grace.Types.Authorization.Denied "no access"
-
-                                            Task.FromResult(Decided decision)
-                                    }
-
-                                use services =
-                                    ServiceCollection()
-                                        .AddGiraffe()
-                                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
-                                        .AddSingleton<IGracePermissionEvaluator>(evaluator)
-                                        .BuildServiceProvider()
-
-                                let context = DefaultHttpContext()
-                                context.RequestServices <- services
-                                context.Request.Method <- "POST"
-                                context.Request.Path <- PathString "/promotion-set/get"
-                                context.Request.ContentType <- "application/json"
-                                context.Items[Constants.CorrelationId] <- "inspect"
-
-                                context.Items[nameof GraceIds] <-
-                                    { GraceIds.Default with
-                                        OwnerId = current.OwnerId
-                                        OrganizationId = current.OrganizationId
-                                        RepositoryId = repo
-                                        RepositoryIdString = string repo
-                                        OwnerIdString = string current.OwnerId
-                                        OrganizationIdString = string current.OrganizationId
-                                        CorrelationId = "inspect"
-                                    }
-
-                                let parameters = Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string id, ConflictInspection = inspection)
-                                context.Request.Body <- new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
-                                use output = new IO.MemoryStream()
-                                context.Response.Body <- output
-                                let! _ = Grace.Server.PromotionSet.Get earlyReturn context
-                                let body = Text.Encoding.UTF8.GetString(output.ToArray())
-                                Assert.That(context.Response.StatusCode, Is.EqualTo expectedStatus, body)
-                                return body
-                            }
 
                         reads <- 0
                         let! ordinary = invoke 200 false Option.None
@@ -1206,9 +1478,11 @@ type PromotionSetSerializationTests() =
                         Assert.That(reads, Is.EqualTo 3)
                         reads <- 0
                         let! summary = restarted.InspectConflicts { request with PageSize = 0 } "summary"
+                        Assert.That(summary.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(summary.Value.ReturnedCount, Is.EqualTo 100)
                         Assert.That(reads, Is.Zero)
                         let! page = restarted.InspectConflicts request "inspect"
+                        Assert.That(page.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(reads, Is.EqualTo 3)
                         let! tail = restarted.InspectConflicts { request with Offset = page.Value.NextOffset.Value } "next"
 
@@ -1218,6 +1492,7 @@ type PromotionSetSerializationTests() =
                         Assert.That(detail.Value.Entries.Head.AccumulatedSha256.Value, Is.EqualTo(String.replicate 64 "e"))
                         unavailable <- true
                         let! partial = restarted.InspectConflicts request "missing"
+                        Assert.That(partial.Value.ReportStatus, Is.EqualTo "Not saved")
                         Assert.That(partial.Value.Complete, Is.False)
                         Assert.That(partial.Value.AvailableCount, Is.EqualTo 100)
                         Assert.That(partial.Value.Recovery.Value, Does.Contain("accumulated"))
@@ -1228,6 +1503,10 @@ type PromotionSetSerializationTests() =
                     let! stale = restarted.InspectConflicts request "stale"
                     Assert.That(stale.IsNone, Is.True)
                     Assert.That((readDetails 5).GetRawText(), Is.EqualTo(saved.GetRawText()))
+
+                    if scenario = "metadata-error" || scenario = "upload-error" then
+                        Assert.That(reports, Is.EqualTo 2)
+                        do! inspect "retry"
 
                     if scenario = "nested" then
                         // Neither inspection nor recomputation may pick a winner from colliding siblings.
