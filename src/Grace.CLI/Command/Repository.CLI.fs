@@ -228,7 +228,7 @@ module Repository =
                 "--confidence-threshold",
                 Required = false,
                 Description =
-                    "The confidence threshold for auto-accepting conflict resolutions (0.0 to 1.0). Required when policy is ConflictsAllowedWithConfidence.",
+                    "Minimum model confidence (0.0 to 1.0) for automatically accepting a resolution under ConflictsAllowed. NoConflicts ignores this option.",
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> 0.8f)
             )
