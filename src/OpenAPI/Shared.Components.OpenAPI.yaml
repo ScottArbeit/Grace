@@ -492,11 +492,3 @@ components:
       enum:
         - repositoryOwned
         - contributorOwned
-
-    RepositoryStatus:
-      type: string
-      enum:
-        - active
-        - suspended
-        - closed
-        - deleted

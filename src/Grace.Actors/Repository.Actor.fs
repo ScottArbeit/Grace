@@ -931,12 +931,8 @@ module Repository =
                                     | SetObjectStorageProvider objectStorageProvider -> return ObjectStorageProviderSet objectStorageProvider
                                     | SetStorageAccountName storageAccountName -> return StorageAccountNameSet storageAccountName
                                     | SetStorageContainerName containerName -> return StorageContainerNameSet containerName
-                                    | SetRepositoryStatus repositoryStatus -> return RepositoryStatusSet repositoryStatus
                                     | SetRepositoryType repositoryType -> return RepositoryTypeSet repositoryType
                                     | SetAllowsLargeFiles allowsLargeFiles -> return AllowsLargeFilesSet allowsLargeFiles
-                                    | SetAnonymousAccess anonymousAccess -> return AnonymousAccessSet anonymousAccess
-                                    | SetRecordSaves recordSaves -> return RecordSavesSet recordSaves
-                                    | SetDefaultServerApiVersion version -> return DefaultServerApiVersionSet version
                                     | SetDefaultBranchName defaultBranchName -> return DefaultBranchNameSet defaultBranchName
                                     | SetLogicalDeleteDays days -> return LogicalDeleteDaysSet days
                                     | SetSaveDays days -> return SaveDaysSet days

@@ -6,7 +6,7 @@ mod openapi;
 
 use openapi::models::{
     ApprovalPolicy, ApprovalPolicyStatus, ApprovalTimeoutAction, FileVersion,
-    ObjectStorageProvider, OutboundUrlSafety, RepositoryDto, RepositoryStatus,
+    ObjectStorageProvider, OutboundUrlSafety, RepositoryDto,
     RepositoryVisibility, UploadSessionDto, UploadSessionLifecycleState,
     file_content_reference::ReferenceType,
 };
@@ -28,7 +28,7 @@ fn reject<T: DeserializeOwned>(mut body: Value, path: &str, wrong: &str) {
     assert!(error.to_string().contains(wrong), "{path}: {error}");
 }
 
-/// Check both storage providers, repository status, and the case of the RepositoryType token.
+/// Check both storage providers and the case of the RepositoryType token.
 #[test]
 fn repository() {
     let bodies = vectors();
@@ -42,7 +42,6 @@ fn repository() {
         s3.object_storage_provider,
         Some(ObjectStorageProvider::AwsS3)
     );
-    assert_eq!(repo.repository_status, Some(RepositoryStatus::Active));
     let visibility: RepositoryVisibility =
         from_value(bodies["Repository"]["RepositoryType"].clone()).unwrap();
     assert_eq!(visibility, RepositoryVisibility::Private);
@@ -57,7 +56,6 @@ fn repository() {
         "/ObjectStorageProvider",
         "AWSS3",
     );
-    reject::<RepositoryDto>(bodies["Repository"].clone(), "/RepositoryStatus", "Active");
 }
 
 /// Decode the timeout action, policy status and nested URL safety.

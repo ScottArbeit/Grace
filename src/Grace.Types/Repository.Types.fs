@@ -30,11 +30,7 @@ module Repository =
         | SetStorageAccountName of storageAccountName: StorageAccountName
         | SetStorageContainerName of storageContainerName: StorageContainerName
         | SetRepositoryType of repositoryVisibility: RepositoryType
-        | SetRepositoryStatus of repositoryStatus: RepositoryStatus
-        | SetRecordSaves of recordSaves: bool
         | SetAllowsLargeFiles of allowsLargeFiles: bool
-        | SetAnonymousAccess of anonymousAccess: bool
-        | SetDefaultServerApiVersion of defaultServerApiVersion: string
         | SetDefaultBranchName of defaultBranchName: BranchName
         | SetLogicalDeleteDays of duration: single
         | SetSaveDays of duration: single
@@ -66,11 +62,7 @@ module Repository =
         | StorageAccountNameSet of storageAccountName: StorageAccountName
         | StorageContainerNameSet of storageContainerName: StorageContainerName
         | RepositoryTypeSet of repositoryVisibility: RepositoryType
-        | RepositoryStatusSet of repositoryStatus: RepositoryStatus
         | AllowsLargeFilesSet of allowsLargeFiles: bool
-        | AnonymousAccessSet of anonymousAccess: bool
-        | RecordSavesSet of recordSaves: bool
-        | DefaultServerApiVersionSet of defaultServerApiVersion: string
         | DefaultBranchNameSet of defaultBranchName: BranchName
         | LogicalDeleteDaysSet of duration: single
         | SaveDaysSet of duration: single
@@ -111,10 +103,7 @@ module Repository =
             StorageAccountName: StorageAccountName
             StorageContainerName: StorageContainerName
             RepositoryType: RepositoryType
-            RepositoryStatus: RepositoryStatus
-            AnonymousAccess: bool
             AllowsLargeFiles: bool
-            DefaultServerApiVersion: string
             DefaultBranchName: BranchName
             LogicalDeleteDays: single
             SaveDays: single
@@ -122,7 +111,6 @@ module Repository =
             DirectoryVersionCacheDays: single
             DiffCacheDays: single
             Description: string
-            RecordSaves: bool
             ConflictResolutionPolicy: ConflictResolutionPolicy
             ManifestEligibilityPolicy: ManifestEligibilityPolicy
             CreatedAt: Instant
@@ -145,10 +133,7 @@ module Repository =
                 StorageAccountName = String.Empty
                 StorageContainerName = "grace-objects"
                 RepositoryType = RepositoryType.Private
-                RepositoryStatus = RepositoryStatus.Active
-                AnonymousAccess = false
                 AllowsLargeFiles = false
-                DefaultServerApiVersion = "latest"
                 DefaultBranchName = BranchName Constants.InitialBranchName
                 LogicalDeleteDays = 30.0f
                 SaveDays = 7.0f
@@ -156,7 +141,6 @@ module Repository =
                 DirectoryVersionCacheDays = 1.0f
                 DiffCacheDays = 1.0f
                 Description = String.Empty
-                RecordSaves = true
                 ConflictResolutionPolicy = ConflictResolutionPolicy.ConflictsAllowed 0.8f
                 ManifestEligibilityPolicy = ManifestEligibilityPolicy.Default
                 CreatedAt = Constants.DefaultTimestamp
@@ -170,7 +154,7 @@ module Repository =
         static member UpdateDto repositoryEvent currentRepositoryDto =
             let newRepositoryDto =
                 match repositoryEvent.Event with
-                | Created (name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+                | Created(name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
                     { RepositoryDto.Default with
                         RepositoryName = name
                         RepositoryId = repositoryId
@@ -187,10 +171,7 @@ module Repository =
                 | StoragePoolIdSet storagePoolId -> { currentRepositoryDto with StoragePoolId = storagePoolId }
                 | StorageAccountNameSet storageAccountName -> { currentRepositoryDto with StorageAccountName = storageAccountName }
                 | StorageContainerNameSet containerName -> { currentRepositoryDto with StorageContainerName = containerName }
-                | RepositoryStatusSet repositoryStatus -> { currentRepositoryDto with RepositoryStatus = repositoryStatus }
                 | RepositoryTypeSet repositoryType -> { currentRepositoryDto with RepositoryType = repositoryType }
-                | RecordSavesSet recordSaves -> { currentRepositoryDto with RecordSaves = recordSaves }
-                | DefaultServerApiVersionSet version -> { currentRepositoryDto with DefaultServerApiVersion = version }
                 | DefaultBranchNameSet defaultBranchName -> { currentRepositoryDto with DefaultBranchName = defaultBranchName }
                 | LogicalDeleteDaysSet days -> { currentRepositoryDto with LogicalDeleteDays = days }
                 | SaveDaysSet days -> { currentRepositoryDto with SaveDays = days }
@@ -200,12 +181,11 @@ module Repository =
                 | NameSet repositoryName -> { currentRepositoryDto with RepositoryName = repositoryName }
                 | DescriptionSet description -> { currentRepositoryDto with Description = description }
                 | ConflictResolutionPolicySet policy -> { currentRepositoryDto with ConflictResolutionPolicy = policy }
-                | LogicalDeleted (_, deleteReason) ->
+                | LogicalDeleted(_, deleteReason) ->
                     { currentRepositoryDto with DeletedAt = Some repositoryEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeletionStarted -> currentRepositoryDto
                 | PhysicalDeleted -> currentRepositoryDto // Do nothing because it's about to be deleted anyway.
                 | Undeleted -> { currentRepositoryDto with DeletedAt = None; DeleteReason = String.Empty }
                 | AllowsLargeFilesSet allowsLargeFiles -> { currentRepositoryDto with AllowsLargeFiles = allowsLargeFiles }
-                | AnonymousAccessSet anonymousAccess -> { currentRepositoryDto with AnonymousAccess = anonymousAccess }
 
             { newRepositoryDto with UpdatedAt = Some repositoryEvent.Metadata.Timestamp }

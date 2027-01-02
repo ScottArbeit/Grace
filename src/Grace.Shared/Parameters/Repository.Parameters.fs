@@ -41,25 +41,10 @@ module Repository =
         inherit RepositoryParameters()
         member val public Visibility = String.Empty with get, set
 
-    /// Parameters for the /repository/setStatus endpoint.
-    type SetRepositoryStatusParameters() =
-        inherit RepositoryParameters()
-        member val public Status = String.Empty with get, set
-
-    /// Parameters for the /repository/setAnonymousAccess endpoint.
-    type SetAnonymousAccessParameters() =
-        inherit RepositoryParameters()
-        member val public AnonymousAccess = false with get, set
-
     /// Parameters for the /repository/setAllowsLargeFiles endpoint.
     type SetAllowsLargeFilesParameters() =
         inherit RepositoryParameters()
         member val public AllowsLargeFiles = false with get, set
-
-    /// Parameters for the /repository/recordSaves endpoint.
-    type RecordSavesParameters() =
-        inherit RepositoryParameters()
-        member val public RecordSaves = false with get, set
 
     /// Parameters for the /repository/setLogicalDeleteDays endpoint.
     type SetLogicalDeleteDaysParameters() =
@@ -90,11 +75,6 @@ module Repository =
     type SetRepositoryDescriptionParameters() =
         inherit RepositoryParameters()
         member val public Description = String.Empty with get, set
-
-    /// Parameters for the /repository/setDefaultServerApiVersion endpoint.
-    type SetDefaultServerApiVersionParameters() =
-        inherit RepositoryParameters()
-        member val public DefaultServerApiVersion = String.Empty with get, set
 
     /// Parameters for the /repository/setName endpoint.
     type SetRepositoryNameParameters() =
