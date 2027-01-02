@@ -146,16 +146,25 @@ type IncompleteQueryTests() =
     /// A number cache miss may need a second page after an empty first page.
     [<TestCase(1); TestCase(2)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.WorkItemNumber(page: int) =
-        run page [||] """{"WorkItemId":"1677"}""" WorkItem.Get (fun () ->
-            let number =
-                ActorTestHarness.dispatchProxy<IWorkItemNumberActor>(fun methodInfo _ ->
-                    if methodInfo.Name <> "GetWorkItemId" then
-                        failwith methodInfo.Name
+    member _.WorkItemNumber(page: int) = run page [||] """{"WorkItemId":"1677"}""" WorkItem.Get IncompleteQueryTests.NumberMiss
 
-                    box (Task.FromResult(None: Guid option)))
+    /// A failed number lookup must stop AddSummary before it reads the requested PromotionSet or writes anything.
+    [<TestCase(1); TestCase(2)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AddSummaryNumber(page: int) =
+        let body = serialize {| WorkItemId = "1677"; SummaryContent = "summary"; PromotionSetId = string (Guid.NewGuid()) |}
+        run page [||] body WorkItem.AddSummary IncompleteQueryTests.NumberMiss
 
-            Task.FromResult((fun kind _ -> if kind = typeof<IWorkItemNumberActor> then Some(box number) else None), ignore))
+    /// Only the number cache may be consulted before the scripted query fails.
+    static member private NumberMiss() : Task<(Type -> obj -> obj option) * (unit -> unit)> =
+        let number =
+            ActorTestHarness.dispatchProxy<IWorkItemNumberActor>(fun methodInfo _ ->
+                if methodInfo.Name <> "GetWorkItemId" then
+                    failwith methodInfo.Name
+
+                box (Task.FromResult(None: Guid option)))
+
+        Task.FromResult((fun kind _ -> if kind = typeof<IWorkItemNumberActor> then Some(box number) else None), ignore)
 
     /// Assign must not dispatch a command using the sole match on an incomplete first page.
     member private _.CheckAssign(sha: bool, blake: bool, page: int, retries: int) =

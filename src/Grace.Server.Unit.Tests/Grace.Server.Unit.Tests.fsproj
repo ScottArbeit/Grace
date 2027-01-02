@@ -132,6 +132,7 @@
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="RecursiveSizeSelection.Tests.fs" />
     <Compile Include="StoppedReferenceReplay.Tests.fs" />
     <Compile Include="ReferenceBinding.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
