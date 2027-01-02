@@ -1549,16 +1549,6 @@ module Review =
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: ResolveFindingParameters) =
-                    let principal =
-                        if
-                            isNull context.User
-                            || isNull context.User.Identity
-                            || String.IsNullOrEmpty(context.User.Identity.Name)
-                        then
-                            Constants.GraceSystemUser
-                        else
-                            context.User.Identity.Name
-
                     let resolutionState =
                         discriminatedUnionFromString<FindingResolutionState> parameters.ResolutionState
                         |> Option.get
@@ -1569,7 +1559,7 @@ module Review =
                         else
                             Option.Some parameters.Note
 
-                    ReviewCommand.ResolveFinding(Guid.Parse(parameters.FindingId), resolutionState, UserId principal, note)
+                    Attribution.resolveFinding context.User (Guid.Parse(parameters.FindingId)) resolutionState note
                     |> returnValueTask
 
                 context.Items["Command"] <- nameof ResolveFinding
