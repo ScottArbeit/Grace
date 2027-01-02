@@ -24,7 +24,6 @@ module Repository =
             ownerId: OwnerId *
             organizationId: OrganizationId *
             objectStorageProvider: ObjectStorageProvider
-        | Initialize
         | SetObjectStorageProvider of objectStorageProvider: ObjectStorageProvider
         | SetStoragePoolId of storagePoolId: StoragePoolId
         | SetStorageAccountName of storageAccountName: StorageAccountName
@@ -60,7 +59,13 @@ module Repository =
             ownerId: OwnerId *
             organizationId: OrganizationId *
             objectStorageProvider: ObjectStorageProvider
-        | Initialized
+        | Initialized of
+            repositoryName: RepositoryName *
+            repositoryId: RepositoryId *
+            ownerId: OwnerId *
+            organizationId: OrganizationId *
+            objectStorageProvider: ObjectStorageProvider
+        | AccessStarted
         | ObjectStorageProviderSet of objectStorageProvider: ObjectStorageProvider
         | StoragePoolIdSet of storagePoolId: StoragePoolId
         | StorageAccountNameSet of storageAccountName: StorageAccountName
@@ -170,7 +175,7 @@ module Repository =
         static member UpdateDto repositoryEvent currentRepositoryDto =
             let newRepositoryDto =
                 match repositoryEvent.Event with
-                | Created (name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+                | Initialized(name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
                     { RepositoryDto.Default with
                         RepositoryName = name
                         RepositoryId = repositoryId
@@ -180,9 +185,10 @@ module Repository =
                         StoragePoolId = StoragePoolId Constants.DefaultStoragePoolId
                         StorageAccountName = DefaultObjectStorageAccount
                         StorageContainerName = $"{repositoryId}"
-                        CreatedAt = repositoryEvent.Metadata.Timestamp
+                        InitializedAt = Some repositoryEvent.Metadata.Timestamp
                     }
-                | Initialized -> { currentRepositoryDto with InitializedAt = Some repositoryEvent.Metadata.Timestamp }
+                | AccessStarted -> currentRepositoryDto
+                | Created _ -> { currentRepositoryDto with CreatedAt = repositoryEvent.Metadata.Timestamp }
                 | ObjectStorageProviderSet objectStorageProvider -> { currentRepositoryDto with ObjectStorageProvider = objectStorageProvider }
                 | StoragePoolIdSet storagePoolId -> { currentRepositoryDto with StoragePoolId = storagePoolId }
                 | StorageAccountNameSet storageAccountName -> { currentRepositoryDto with StorageAccountName = storageAccountName }
@@ -200,7 +206,7 @@ module Repository =
                 | NameSet repositoryName -> { currentRepositoryDto with RepositoryName = repositoryName }
                 | DescriptionSet description -> { currentRepositoryDto with Description = description }
                 | ConflictResolutionPolicySet policy -> { currentRepositoryDto with ConflictResolutionPolicy = policy }
-                | LogicalDeleted (_, deleteReason) ->
+                | LogicalDeleted(_, deleteReason) ->
                     { currentRepositoryDto with DeletedAt = Some repositoryEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeletionStarted -> currentRepositoryDto
                 | PhysicalDeleted -> currentRepositoryDto // Do nothing because it's about to be deleted anyway.

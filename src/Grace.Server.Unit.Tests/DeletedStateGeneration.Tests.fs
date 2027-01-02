@@ -23,7 +23,7 @@ type DeletedStateGenerationTests() =
         use _ = cache
         let observed = generation.Read()
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(generation.TryPublish(cache, repositoryId, observed, exists), Is.True)
             Assert.That(cache.GetDeletedRepositoryIdEntry repositoryId, Is.EqualTo(Some exists)))
 
@@ -35,7 +35,7 @@ type DeletedStateGenerationTests() =
         generation.Forget(cache, repositoryId)
         let observed = generation.Read()
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(generation.TryPublish(cache, repositoryId, observed, doesNotExist), Is.True)
             Assert.That(cache.GetDeletedRepositoryIdEntry repositoryId, Is.EqualTo(Some doesNotExist)))
 
@@ -46,15 +46,13 @@ type DeletedStateGenerationTests() =
         use _ = cache
         let kept = Guid.NewGuid()
 
-        generation.TryPublish(cache, forgotten, generation.Read(), exists)
-        |> ignore
+        generation.TryPublish(cache, forgotten, generation.Read(), exists) |> ignore
 
-        generation.TryPublish(cache, kept, generation.Read(), exists)
-        |> ignore
+        generation.TryPublish(cache, kept, generation.Read(), exists) |> ignore
 
         generation.Forget(cache, forgotten)
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(cache.GetDeletedRepositoryIdEntry kept, Is.EqualTo(Some exists))
             Assert.That(cache.GetDeletedRepositoryIdEntry forgotten, Is.EqualTo(None: string option)))
 
@@ -64,13 +62,12 @@ type DeletedStateGenerationTests() =
         let cache, generation, repositoryId = fresh ()
         use _ = cache
 
-        generation.TryPublish(cache, repositoryId, generation.Read(), exists)
-        |> ignore
+        generation.TryPublish(cache, repositoryId, generation.Read(), exists) |> ignore
 
         let before = generation.Read()
         generation.Forget(cache, repositoryId)
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(cache.GetDeletedRepositoryIdEntry repositoryId, Is.EqualTo(None: string option))
             Assert.That(generation.Read(), Is.EqualTo(before + 1L)))
 
@@ -90,7 +87,7 @@ type RepositoryDeletedStateLookupTests() =
             let created: Grace.Types.Repository.RepositoryEvent =
                 {
                     Event =
-                        Grace.Types.Repository.RepositoryEventType.Created(
+                        Grace.Types.Repository.RepositoryEventType.Initialized(
                             "deleted-state-lookup",
                             repositoryId,
                             ownerId,
@@ -113,8 +110,10 @@ type RepositoryDeletedStateLookupTests() =
 
             let factory =
                 Grace.Server.Tests.ActorTestHarness.grainFactory (fun grainInterface key ->
-                    if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
-                       && unbox<Guid> key = repositoryId then
+                    if
+                        grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                        && unbox<Guid> key = repositoryId
+                    then
                         box repository.Value
                     else
                         failwith $"Unexpected grain {grainInterface.Name} {key}.")
@@ -145,7 +144,7 @@ type RepositoryDeletedStateLookupTests() =
 
             let answer, cached = observed.Value.Value
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(answer, Is.EqualTo(None: string option))
                 Assert.That(cached, Is.EqualTo(Some Grace.Shared.Constants.MemoryCache.Exists)))
         }

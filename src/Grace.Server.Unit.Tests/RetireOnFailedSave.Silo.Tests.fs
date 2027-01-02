@@ -966,7 +966,13 @@ type RetireOnFailedSaveSiloTests() =
                         let created: Repository.RepositoryEvent =
                             {
                                 Event =
-                                    Repository.RepositoryEventType.Created("repository", id, ownerId, Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+                                    Repository.RepositoryEventType.Initialized(
+                                        "repository",
+                                        id,
+                                        ownerId,
+                                        Guid.NewGuid(),
+                                        ObjectStorageProvider.AzureBlobStorage
+                                    )
                                 Metadata = metadata "create"
                             }
 

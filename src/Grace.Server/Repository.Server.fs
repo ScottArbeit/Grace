@@ -62,12 +62,15 @@ module Repository =
             return visibleBranches.ToArray()
         }
 
+    /// Use the mapped user ID for matching retries, never a shared display name.
+    let private creatorId (context: HttpContext) = PrincipalMapper.tryGetUserId context.User |> Option.defaultValue ""
+
     /// Coordinates process command with post success processing for Grace Server.
     let processCommandWithPostSuccess<'T when 'T :> RepositoryParameters>
         (context: HttpContext)
         (validations: Validations<'T>)
         (command: 'T -> ValueTask<RepositoryCommand>)
-        (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
+        (postSuccess: RepositoryCommand -> GraceReturnValue<string> -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
             let graceIds = getGraceIds context
@@ -89,7 +92,14 @@ module Repository =
                     task {
                         let actorProxy = Repository.CreateActorProxy repositoryId correlationId
 
-                        match! actorProxy.Handle cmd (createMetadata context) with
+                        let metadata = createMetadata context
+
+                        let requestMetadata =
+                            match cmd with
+                            | RepositoryCommand.Create _ -> { metadata with Principal = creatorId context }
+                            | _ -> metadata
+
+                        match! actorProxy.Handle cmd requestMetadata with
                         | Ok graceReturnValue ->
                             graceReturnValue
                                 .enhance(parameterDictionary)
@@ -100,7 +110,7 @@ module Repository =
                                 .enhance("Path", context.Request.Path.Value)
                             |> ignore
 
-                            match! postSuccess () with
+                            match! postSuccess cmd graceReturnValue with
                             | Ok() -> return! context |> result200Ok graceReturnValue
                             | Error failure ->
                                 let graceError = failure.GraceError
@@ -213,7 +223,7 @@ module Repository =
 
     /// Coordinates process command processing for Grace Server.
     let processCommand<'T when 'T :> RepositoryParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<RepositoryCommand>) =
-        processCommandWithPostSuccess context validations command (fun () -> Task.FromResult(Ok()))
+        processCommandWithPostSuccess context validations command (fun _ _ -> Task.FromResult(Ok()))
 
     /// Coordinates process query processing for Grace Server.
     let processQuery<'T, 'U when 'T :> RepositoryParameters>
@@ -293,12 +303,27 @@ module Repository =
                 context.Items.Add("Command", nameof Create)
                 let graceIds = getGraceIds context
 
-                //let! parameters = context |> parse<CreateParameters>
+                /// Compare all immutable facts before excluding this ID from the name check.
+                let request (parameters: CreateRepositoryParameters) =
+                    RepositoryCommand.Create(
+                        parameters.RepositoryName,
+                        graceIds.RepositoryId,
+                        graceIds.OwnerId,
+                        graceIds.OrganizationId,
+                        parameters.ObjectStorageProvider
+                    )
+
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: CreateRepositoryParameters) =
                     [|
-                        Repository.repositoryIdDoesNotExist parameters.RepositoryId parameters.CorrelationId RepositoryIdAlreadyExists
-                        Repository.repositoryNameIsUnique
+                        task {
+                            let actor = Repository.CreateActorProxy graceIds.RepositoryId parameters.CorrelationId
+                            let! accepted = actor.CanCreate (request parameters) (creatorId context)
+                            return if accepted then Ok() else Error RepositoryIdAlreadyExists
+                        }
+                        |> ValidationResult
+                        Repository.repositoryNameIsUniqueForRename
+                            parameters.RepositoryId
                             parameters.OwnerId
                             parameters.OrganizationId
                             parameters.RepositoryName
@@ -306,33 +331,30 @@ module Repository =
                             RepositoryNameAlreadyExists
                     |]
 
-                /// Implements command for the server request pipeline.
-                let command (parameters: CreateRepositoryParameters) =
-                    task {
-                        return
-                            Create(
-                                RepositoryName parameters.RepositoryName,
-                                (Guid.Parse(parameters.RepositoryId)),
-                                graceIds.OwnerId,
-                                graceIds.OrganizationId,
-                                parameters.ObjectStorageProvider
-                            )
-                    }
-                    |> ValueTask<RepositoryCommand>
+                /// Use the same immutable facts for admission and execution.
+                let command parameters = ValueTask<RepositoryCommand>(request parameters)
 
-                /// Ensures creator admin before the handler returns success.
-                let ensureCreatorAdmin () =
-                    task {
-                        let graceIds = getGraceIds context
+                /// Complete only after the creator's access has been confirmed.
+                let ensureCreatorAdmin cmd prepared =
+                    let scope = Grace.Types.Authorization.Scope.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId)
+                    let assign () = CreatorScopeAdminGrant.ensureCreatorAdminForCreatedScope context scope
 
-                        match!
-                            CreatorScopeAdminGrant.ensureCreatorAdminForCreatedScope
-                                context
-                                (Grace.Types.Authorization.Scope.Repository(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId))
-                        with
-                        | Ok _ -> return Ok()
-                        | Error error -> return Error error
-                    }
+                    let confirm () =
+                        let evaluator = context.RequestServices.GetRequiredService<IGracePermissionEvaluator>()
+
+                        evaluator.CheckAsync(
+                            PrincipalMapper.getPrincipals context.User,
+                            PrincipalMapper.getEffectiveClaims context.User,
+                            CreatorScopeAdminGrant.adminOperationForScope scope,
+                            CreatorScopeAdminGrant.resourceForScope scope
+                        )
+
+                    let finish () =
+                        let metadata = { createMetadata context with Principal = creatorId context }
+                        let actor = Repository.CreateActorProxy graceIds.RepositoryId metadata.CorrelationId
+                        actor.CompleteCreation cmd metadata
+
+                    CreatorScopeAdminGrant.finishRepositoryCreation prepared assign confirm finish
 
                 return! processCommandWithPostSuccess context validations command ensureCreatorAdmin
             }
