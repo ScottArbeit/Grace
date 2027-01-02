@@ -45,6 +45,14 @@ module EndpointAuthorizationManifest =
                     ]
             ]
 
+    /// Creating, updating, and deleting a ValidationSet require the same Repository grant.
+    let private validationSetWrite =
+        AnyOf
+            [
+                Authorized(RepositoryAdmin, Repository)
+                Authorized(RepositoryWrite, Repository)
+            ]
+
     let definitions: EndpointSecurityDefinition list =
         [
             endpoint "GET" "/" AllowAnonymous
@@ -171,18 +179,11 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/promotion-set/apply" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/promotion-set/%O/resolve-conflicts" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/promotion-set/delete" (Authorized(BranchWrite, Branch))
-            endpoint
-                "POST"
-                "/validation-set/create"
-                (AnyOf
-                    [
-                        Authorized(RepositoryAdmin, Repository)
-                        Authorized(RepositoryWrite, Repository)
-                    ])
-            endpoint "POST" "/validation-set/get" Authenticated
+            endpoint "POST" "/validation-set/create" validationSetWrite
+            endpoint "POST" "/validation-set/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/validation-set/list" (Authorized(RepositoryRead, Repository))
-            endpoint "POST" "/validation-set/update" Authenticated
-            endpoint "POST" "/validation-set/delete" Authenticated
+            endpoint "POST" "/validation-set/update" validationSetWrite
+            endpoint "POST" "/validation-set/delete" validationSetWrite
             endpoint
                 "POST"
                 "/validation-result/record"

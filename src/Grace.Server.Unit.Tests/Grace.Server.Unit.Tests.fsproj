@@ -176,6 +176,7 @@
     <Compile Include="ReminderScheduling.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="WebhookRules.Actor.Tests.fs" />
+    <Compile Include="ValidationSet.Positive.Tests.fs" />
     <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="RequiredInputs.Server.Tests.fs" />

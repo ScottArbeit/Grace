@@ -1800,16 +1800,16 @@ module Application =
                                 route "/create" (composeHandlers requireRepositoryWriteOrAdmin ValidationSet.Create)
                                 |> addMetadata typeof<Grace.Shared.Parameters.Validation.CreateValidationSetParameters>
 
-                                route "/get" ValidationSet.Get
+                                route "/get" (composeHandlers requireRepositoryRead ValidationSet.Get)
                                 |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
 
                                 route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
                                 |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
 
-                                route "/update" ValidationSet.Update
+                                route "/update" (composeHandlers requireRepositoryWriteOrAdmin ValidationSet.Update)
                                 |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
 
-                                route "/delete" ValidationSet.Delete
+                                route "/delete" (composeHandlers requireRepositoryWriteOrAdmin ValidationSet.Delete)
                                 |> addMetadata typeof<Grace.Shared.Parameters.Validation.DeleteValidationSetParameters>
                             ]
                     ]

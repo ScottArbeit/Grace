@@ -158,7 +158,6 @@ type SignInOnlyRouteListTests() =
                         "resolve"
                     ]
                 gaps "/queue" [ "status"; "enqueue"; "pause"; "resume"; "dequeue" ]
-                gaps "/validation-set" [ "get"; "update"; "delete" ]
             ]
 
     /// The complete sign-in-only list.
