@@ -603,7 +603,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                     Grace.Actors.Context.setHostServiceProvider previousServices
             })
 
-    /// Submit a serialized decision list through the real handler with a public PromotionSet and no admin rights.
+    /// Submit decisions as a writer on the receiving Branch without Repository administration.
     member _.ResolveThroughHttp(actor: IPromotionSetActor, id: string, stepId: Guid, blockedId: string, decisions, expectedStatus: int) =
         task {
             use activity = new Diagnostics.Activity("resolve")
@@ -616,14 +616,26 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup"
 
                     member _.CheckAsync(_, _, op, resource) =
-                        Assert.That(op, Is.EqualTo Grace.Types.Authorization.Operation.RepositoryAdmin)
+                        match op with
+                        | Grace.Types.Authorization.Operation.RepositoryAdmin ->
+                            Assert.That(
+                                resource,
+                                Is.EqualTo(
+                                    Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId)
+                                )
+                            )
 
-                        Assert.That(
-                            resource,
-                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId))
-                        )
+                            Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                        | Grace.Types.Authorization.Operation.BranchWrite ->
+                            Assert.That(
+                                resource,
+                                Is.EqualTo(
+                                    Grace.Types.Authorization.Resource.Branch(repository.OwnerId, repository.OrganizationId, repository.RepositoryId, branchId)
+                                )
+                            )
 
-                        Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                            Task.FromResult(Decided(Grace.Types.Authorization.Allowed "Receiving Branch writer"))
+                        | _ -> failwith $"Unexpected permission {op}"
                 }
 
             use services =
@@ -1059,10 +1071,8 @@ type PromotionSetRecomputeTreesTests() =
                             let outsider = "report-outsider"
                             let readerId = grant.Principal.PrincipalId
                             let! denied = inspect outsider
-                            Assert.That(denied.Status, Is.EqualTo 200)
-                            let concealed = Utilities.deserialize<GraceReturnValue<PromotionSetDto>> denied.Body
-                            Assert.That(concealed.ReturnValue.PromotionSetId, Is.EqualTo Guid.Empty)
-                            Assert.That(concealed.Properties.ContainsKey "ConflictInspection", Is.False)
+                            Assert.That(denied.Status, Is.EqualTo 403)
+                            Assert.That(Utilities.deserialize<string> denied.Body, Is.EqualTo "Forbidden.")
                             Assert.That(denied.Body, Does.Not.Contain("private.bin").And.Not.Contain(string reportId))
                             let! hidden = download outsider reportId
                             let! absent = download outsider missingId
