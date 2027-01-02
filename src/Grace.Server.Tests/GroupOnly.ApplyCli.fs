@@ -86,7 +86,7 @@ module internal GroupOnlyApplyCli =
 
 /// The CLI runs with the same isolated profile and startup hook as other CLI tests.
 [<NonParallelizable>]
-type GroupOnlyApplyTests() =
+type IsolatedGroupOnlyCliTests() =
     /// Execute the production command against the fabricated user's in-process Apply route.
     [<Test; Explicit("Requires the isolated grain environment")>]
     member _.CliRequiresValidationAndStoredApproval() = Grace.Server.Tests.ApprovalRequestSiloTests().RunGroupOnlyCli(GroupOnlyApplyCli.invoke)

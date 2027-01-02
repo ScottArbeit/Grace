@@ -975,7 +975,7 @@ type ApprovalRequestSiloTests() =
             TestContext.Out.WriteLine($"Silo ports {ports[0]} and {ports[1]} stopped listening.")
         }
 
-    /// The CLI assembly owns its isolated working copy and startup hook.
+    /// The CLI test owns its isolated working copy and startup hook.
     member _.RunGroupOnlyCli(invoke) =
         task {
             use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.)
@@ -983,7 +983,7 @@ type ApprovalRequestSiloTests() =
         }
 
     /// Dispatch only the service bound in this silo, without starting a scheduler.
-    [<Test; Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.QueueHeadRequiresValidationAndStoredApproval() =
         task {
             use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.)
