@@ -293,13 +293,7 @@ module Repository =
         )
 
     /// Validates the complete response before changing the shared configuration.
-    let internal saveCreatedRepository
-        doNotSwitch
-        readConfiguration
-        saveConfiguration
-        (request: CreateRepositoryParameters)
-        (returned: GraceReturnValue<string>)
-        =
+    let internal saveCreatedRepository doNotSwitch readConfiguration saveConfiguration (request: CreateRepositoryParameters) (returned: GraceReturnValue<'T>) =
         if doNotSwitch then
             Ok()
         else
@@ -364,7 +358,7 @@ module Repository =
 
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<string>>) =
+    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<Grace.Types.Repository.CreateRepositoryResult>>) =
         inherit AsynchronousCommandLineAction()
 
         /// Uses the SDK for the registered command.
@@ -376,7 +370,7 @@ module Repository =
                 try
                     let graceIds = resolveCreateGraceIds OptionName.RepositoryId parseResult
 
-                    if parseResult |> verbose then
+                    if verbose parseResult && not (hasSelect parseResult) then
                         printParseResultWithResolvedValues parseResult (Some graceIds)
 
                     let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
@@ -394,7 +388,9 @@ module Repository =
                         match result with
                         | Ok returnValue ->
                             // Only a successful create should leave the completed progress row on the console.
-                            if parseResult |> hasOutput then
+                            if hasOutput parseResult && not (hasSelect parseResult) then
+                                logToConsole $"Creating repository: RepositoryId: {parameters.RepositoryId}; RepositoryName: {parameters.RepositoryName}."
+
                                 AnsiConsole
                                     .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
                                     .Columns(progressColumns)

@@ -1540,6 +1540,81 @@ module HelpDoesNotReadConfigTests =
         text.ReplaceLineEndings("\n").TrimEnd()
         |> should equal (expected.ReplaceLineEndings("\n").TrimEnd())
 
+    /// Fabricated failures exercise the SDK error mapping and CLI renderer without a storage request.
+    [<TestCase("Json")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Verbose")>]
+    let ``storage download failures expose only safe reasons`` (mode: string) =
+        let parsed = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let detail = @"private-provider https://example.invalid/private-object?sig=fake-secret C:\private-path\file"
+        let provider status = Azure.RequestFailedException(status, detail, "private-code", Exception("private-inner")) :> exn
+
+        let cases: (exn * string) list =
+            [
+                provider 401, "AccessDenied"
+                provider 403, "AccessDenied"
+                provider 404, "NotFound"
+                provider 408, "Timeout"
+                provider 429, "Throttled"
+                provider 504, "Timeout"
+                provider 503, "Provider"
+                Azure.RequestFailedException(0, detail, "private-code", HttpRequestException(detail)), "Network"
+                Tasks.TaskCanceledException(detail, TimeoutException(detail)), "Timeout"
+                AggregateException(detail, [| HttpRequestException(detail) :> exn; HttpRequestException(detail) :> exn |]), "Network"
+                AggregateException(detail, [| Tasks.TaskCanceledException(detail, TimeoutException(detail)) :> exn |]), "Timeout"
+                AggregateException(detail), "Unknown"
+                TimeoutException(detail), "Timeout"
+                OperationCanceledException(detail), "CanceledOrTimedOut"
+                AggregateException(
+                    detail,
+                    [|
+                        Tasks.TaskCanceledException(detail, Tasks.TaskCanceledException(detail)) :> exn
+                    |]
+                ),
+                "CanceledOrTimedOut"
+                HttpRequestException(detail), "Network"
+                UnauthorizedAccessException(detail), "AccessDenied"
+                InvalidDataException(detail), "InvalidData"
+                IOException(detail), "IO"
+                Exception(detail), "Unknown"
+            ]
+
+        let message = Grace.Shared.Validation.Errors.StorageError.getErrorMessage Grace.Shared.Validation.Errors.StorageError.ObjectStorageException
+
+        let file = FileVersion(RelativePath = "private-object", Blake3Hash = String.replicate 64 "a")
+
+        for failure, reason in cases do
+            let stdout, stderr =
+                captureStdoutAndStderr (fun () ->
+                    AnsiConsole.Profile.Width <- 400
+                    let transfer () = Tasks.Task.FromException<GraceResult<string>>(failure)
+                    let pending = Grace.SDK.Storage.downloadWithTransfer file "download-correlation" transfer
+                    Common.renderOutput parsed (pending.GetAwaiter().GetResult()) |> should equal -1)
+
+            stderr |> should equal String.Empty
+
+            for marker in [ "private-"; "example.invalid"; "fake-secret" ] do
+                stdout |> should not' (contain marker)
+
+            match mode with
+            | "Json" ->
+                use document = parseJsonOutput stdout
+                let root = document.RootElement
+                root.GetProperty("Error").GetString() |> should equal message
+
+                root.GetProperty("CorrelationId").GetString()
+                |> should equal "download-correlation"
+
+                root.GetProperty("Properties").GetProperty("FailureReason").GetString()
+                |> should equal reason
+            | "Silent" -> stdout |> should equal String.Empty
+            | "Verbose" ->
+                stdout |> should contain reason
+                stdout |> should contain "download-correlation"
+            | _ -> stdout.Trim() |> should equal message
+
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =
@@ -3801,11 +3876,8 @@ module HelpDoesNotReadConfigTests =
             properties.GetProperty("StatusCode").GetString() |> should equal "BadRequest"
         | _ -> stdout.Trim() |> should equal message
 
-    /// Runs the Repository action and SDK with an in-memory POST, including the diagnostic printed on success.
-    [<TestCase("Normal", false)>]
-    [<TestCase("Json", false)>]
-    [<TestCase("Normal", true)>]
-    let ``repository create prints its diagnostic only on success`` (format: string, succeeds: bool) =
+    /// Runs the Repository action and SDK with an in-memory POST and no configuration update.
+    let private checkRepositoryCreate (format: string) succeeds (selector: string) =
         let repositoryId = "33333333-3333-3333-3333-333333333333"
 
         let parseResult =
@@ -3824,6 +3896,9 @@ module HelpDoesNotReadConfigTests =
                     "--do-not-switch"
                     "--output"
                     format
+                    if selector <> "" then
+                        "--select"
+                        selector
                 |]
             )
 
@@ -3832,7 +3907,11 @@ module HelpDoesNotReadConfigTests =
 
         let status, body =
             if succeeds then
-                HttpStatusCode.OK, serialize (GraceReturnValue.Create "ok" "server-correlation")
+                let reply = (GraceReturnValue.Create "ok" "server-correlation").enhance("ServerProperty", "server value")
+                let created = Grace.Types.Repository.CreateRepositoryResult.FromSuccess (Guid.Parse repositoryId) "sample-repo" reply
+                created.EventTime |> should equal reply.EventTime
+                created.Properties["ServerProperty"] |> should equal (box "server value")
+                HttpStatusCode.OK, serialize created
             else
                 let error = (GraceError.Create message "server-correlation").enhance("ServerProperty", "server value")
 
@@ -3844,7 +3923,7 @@ module HelpDoesNotReadConfigTests =
         /// Returns the SDK result without sending a request.
         let post (_, route) =
             calls <- calls + 1
-            Grace.SDK.Common.readPostResponse<string> "client-correlation" route NodaTime.Duration.Zero response
+            Grace.SDK.Common.readPostResponse<Grace.Types.Repository.CreateRepositoryResult> "client-correlation" route NodaTime.Duration.Zero response
 
         let command = Grace.CLI.Command.Repository.Create(fun parameters -> Grace.SDK.Repository.CreateWith(parameters, post))
 
@@ -3852,14 +3931,61 @@ module HelpDoesNotReadConfigTests =
         let invoke () = command.InvokeAsync(parseResult, CancellationToken.None).GetAwaiter().GetResult()
 
         if succeeds then
-            let stdout = captureOutput (fun () -> invoke () |> should equal 0)
+            let stdout, stderr = captureStdoutAndStderr (fun () -> invoke () |> should equal 0)
+            stderr |> should equal String.Empty
 
-            stdout
-            |> should contain $"Creating repository: RepositoryId: {repositoryId}; RepositoryName: sample-repo."
+            match format with
+            | _ when selector <> "" ->
+                use document = JsonDocument.Parse(stdout)
+                let expected = if selector = "RepositoryId" then repositoryId else "sample-repo"
+                document.RootElement.GetString() |> should equal expected
+            | "Json" ->
+                use document = parseJsonOutput stdout
+                let result = document.RootElement
+                let value = result.GetProperty("ReturnValue")
+
+                value.GetProperty("RepositoryId").GetGuid()
+                |> should equal (Guid.Parse repositoryId)
+
+                value.GetProperty("RepositoryName").GetString() |> should equal "sample-repo"
+                value.GetProperty("Message").GetString() |> should equal "ok"
+
+                result.GetProperty("CorrelationId").GetString()
+                |> should equal "server-correlation"
+            | "Silent"
+            | "Minimal" -> stdout |> should equal String.Empty
+            | _ ->
+                let diagnostic = $"Creating repository: RepositoryId: {repositoryId}; RepositoryName: sample-repo."
+                stdout.Split(diagnostic, StringSplitOptions.None).Length |> should equal 2
         else
             assertCreateRefusal format message invoke
 
         calls |> should equal 1
+
+    /// Only human output includes the successful Repository diagnostic.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Json")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Minimal")>]
+    let ``repository create success respects output mode`` format = checkRepositoryCreate format true ""
+
+    /// Both fields are selectable through the command contract and the ordinary SDK response.
+    [<TestCase("Normal", "RepositoryId")>]
+    [<TestCase("Normal", "RepositoryName")>]
+    [<TestCase("Verbose", "RepositoryId")>]
+    [<TestCase("Verbose", "RepositoryName")>]
+    let ``repository create projects a single field`` (format: string) (field: string) =
+        let identity = CommandOutputContract.commandIdentity [ "repository" ] "create"
+        let entry = CommandOutputContract.tryFind identity |> Option.get
+        entry.SupportsSelect |> should equal true
+        CommandOutputContract.returnValueAllowsPath entry [ field ] |> should equal true
+        checkRepositoryCreate format true field
+
+    /// A refusal still emits just the server error.
+    [<TestCase("Normal")>]
+    [<TestCase("Json")>]
+    let ``repository create refusal prints only the error`` format = checkRepositoryCreate format false ""
 
     /// Renders a fabricated SDK error without invoking the command or sending a request.
     [<TestCase("Normal")>]

@@ -27,9 +27,7 @@ module private ApprovalTestHelpers =
     let readEnvelope<'T> (response: HttpResponseMessage) (responseText: string) =
         let envelope = deserialize<GraceReturnValue<'T>> responseText
 
-        let echoedCorrelationId =
-            response.Headers.GetValues(Constants.CorrelationIdHeaderKey)
-            |> Seq.exactlyOne
+        let echoedCorrelationId = response.Headers.GetValues(Constants.CorrelationIdHeaderKey) |> Seq.exactlyOne
 
         Assert.That(envelope.CorrelationId, Is.Not.Empty, responseText)
         Assert.That(envelope.CorrelationId, Is.EqualTo(echoedCorrelationId), responseText)
@@ -102,7 +100,10 @@ module private ApprovalTestHelpers =
             let! response = Client.PostAsync("/repository/create", createJsonContent parameters)
             let! responseText = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), responseText)
-            let returnValue = deserialize<GraceReturnValue<string>> responseText
+            let returnValue = deserialize<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> responseText
+            Assert.That(returnValue.ReturnValue.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+            Assert.That(returnValue.ReturnValue.RepositoryName, Is.EqualTo(parameters.RepositoryName))
+            Assert.That(String.IsNullOrWhiteSpace(returnValue.ReturnValue.Message), Is.False)
             let branchId = Common.requireGuidProperty (nameof BranchId) returnValue.Properties[nameof BranchId]
             return repositoryId, $"{branchId}"
         }
@@ -295,11 +296,7 @@ type ApprovalApiIntegrationTests() =
             Assert.That(evaluateResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! evaluated = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> evaluateResponse
 
-            Assert.That(
-                evaluated
-                |> Array.map (fun policy -> policy.ApprovalPolicyId),
-                Does.Contain(created.ApprovalPolicyId)
-            )
+            Assert.That(evaluated |> Array.map (fun policy -> policy.ApprovalPolicyId), Does.Contain(created.ApprovalPolicyId))
 
             let evaluatedPolicy =
                 evaluated
@@ -314,11 +311,7 @@ type ApprovalApiIntegrationTests() =
             Assert.That(listResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! listed = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> listResponse
 
-            Assert.That(
-                listed
-                |> Array.map (fun policy -> policy.ApprovalPolicyId),
-                Does.Contain(created.ApprovalPolicyId)
-            )
+            Assert.That(listed |> Array.map (fun policy -> policy.ApprovalPolicyId), Does.Contain(created.ApprovalPolicyId))
 
             let! disableResponse = adminClient.PostAsync("/approval/policy/disable", createJsonContent showParameters)
             Assert.That(disableResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
@@ -357,11 +350,7 @@ type ApprovalApiIntegrationTests() =
                         let! listResult = Grace.SDK.ApprovalPolicy.List listParameters
                         let listed = ApprovalTestHelpers.requireSdkValue "ApprovalPolicy.List" listParameters.CorrelationId listResult
 
-                        Assert.That(
-                            listed
-                            |> Seq.map (fun policy -> policy.ApprovalPolicyId),
-                            Is.EquivalentTo([| created.ApprovalPolicyId |])
-                        )
+                        Assert.That(listed |> Seq.map (fun policy -> policy.ApprovalPolicyId), Is.EquivalentTo([| created.ApprovalPolicyId |]))
 
                         let showParameters = ApprovalTestHelpers.showPolicyParameters repositoryId branchId policyId
                         let! showResult = Grace.SDK.ApprovalPolicy.Show showParameters
@@ -395,11 +384,7 @@ type ApprovalApiIntegrationTests() =
                         let! evaluateResult = Grace.SDK.ApprovalPolicy.Evaluate evaluateParameters
                         let evaluated = ApprovalTestHelpers.requireSdkValue "ApprovalPolicy.Evaluate" evaluateParameters.CorrelationId evaluateResult
 
-                        Assert.That(
-                            evaluated
-                            |> Seq.map (fun policy -> policy.ApprovalPolicyId),
-                            Is.EquivalentTo([| created.ApprovalPolicyId |])
-                        )
+                        Assert.That(evaluated |> Seq.map (fun policy -> policy.ApprovalPolicyId), Is.EquivalentTo([| created.ApprovalPolicyId |]))
 
                         let disableParameters =
                             ApprovalTestHelpers.policyIdParameters<Parameters.Approval.DisableApprovalPolicyParameters> repositoryId branchId policyId
@@ -436,8 +421,7 @@ type ApprovalApiIntegrationTests() =
                         let listed = ApprovalTestHelpers.requireSdkValue "ApprovalRequest.List" listParameters.CorrelationId listResult
 
                         Assert.That(
-                            listed
-                            |> Seq.map (fun request -> request.ApprovalRequestId.ToString()),
+                            listed |> Seq.map (fun request -> request.ApprovalRequestId.ToString()),
                             Is.EquivalentTo([| approveRequestId; rejectRequestId |])
                         )
 
@@ -474,12 +458,7 @@ type ApprovalApiIntegrationTests() =
 
                         Assert.That(
                             history |> Seq.map (fun request -> request.Status),
-                            Is.EqualTo(
-                                [|
-                                    ApprovalRequestStatus.Pending
-                                    ApprovalRequestStatus.Approved
-                                |]
-                            )
+                            Is.EqualTo([| ApprovalRequestStatus.Pending; ApprovalRequestStatus.Approved |])
                         )
                     })
         }
@@ -562,11 +541,7 @@ type ApprovalApiIntegrationTests() =
 
             let! policies = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> listResponse
 
-            Assert.That(
-                policies
-                |> Array.map (fun policy -> policy.ApprovalPolicyId),
-                Is.EquivalentTo([| allowedPolicy.ApprovalPolicyId |])
-            )
+            Assert.That(policies |> Array.map (fun policy -> policy.ApprovalPolicyId), Is.EquivalentTo([| allowedPolicy.ApprovalPolicyId |]))
 
             Assert.That(
                 policies
@@ -655,11 +630,7 @@ type ApprovalApiIntegrationTests() =
 
             let requests = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listResponse listResponseText
 
-            Assert.That(
-                requests
-                |> Array.map (fun request -> request.ApprovalRequestId.ToString()),
-                Is.EquivalentTo([| allowedRequestId |])
-            )
+            Assert.That(requests |> Array.map (fun request -> request.ApprovalRequestId.ToString()), Is.EquivalentTo([| allowedRequestId |]))
 
             Assert.That(
                 requests
@@ -935,7 +906,7 @@ type ApprovalApiIntegrationTests() =
             let history = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> historyResponse historyText
 
             Assert.That(history, Has.Length.EqualTo(2))
-            Assert.That(history[ 0 ].ApprovalRequestId.ToString(), Is.EqualTo(requestId))
+            Assert.That(history[0].ApprovalRequestId.ToString(), Is.EqualTo(requestId))
             Assert.That(history[0].Status, Is.EqualTo(ApprovalRequestStatus.Pending))
             Assert.That(history[1].Status, Is.EqualTo(ApprovalRequestStatus.Rejected))
             Assert.That(history[1].Decision.IsSome, Is.True)
@@ -990,11 +961,7 @@ module internal ApprovalRestartScenario =
                 Assert.That(beforeRestartPolicies.StatusCode, Is.EqualTo(HttpStatusCode.OK))
                 let! policiesBeforeRestart = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> beforeRestartPolicies
 
-                Assert.That(
-                    policiesBeforeRestart
-                    |> Array.map (fun policy -> policy.ApprovalPolicyId),
-                    Does.Contain(created.ApprovalPolicyId)
-                )
+                Assert.That(policiesBeforeRestart |> Array.map (fun policy -> policy.ApprovalPolicyId), Does.Contain(created.ApprovalPolicyId))
 
                 return
                     {
@@ -1004,8 +971,8 @@ module internal ApprovalRestartScenario =
                         ApprovalPolicyId = created.ApprovalPolicyId
                         ApprovalRequestId = seededRequest.ApprovalRequestId
                     }
-            with
-            | ex -> return raise (InvalidOperationException("Shared Grace.Server restart Approval preparation failed.", ex))
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart Approval preparation failed.", ex))
         }
 
     /// Confirms process-local Approval policy loss and actor-backed request retention after restart.
@@ -1056,9 +1023,5 @@ module internal ApprovalRestartScenario =
             Assert.That(listRequestsAfterRestart.StatusCode, Is.EqualTo(HttpStatusCode.OK), listRequestsAfterRestartText)
             let requestsAfterRestart = ApprovalTestHelpers.readEnvelope<ApprovalRequest array> listRequestsAfterRestart listRequestsAfterRestartText
 
-            Assert.That(
-                requestsAfterRestart
-                |> Array.map (fun request -> request.ApprovalRequestId),
-                Does.Contain(context.ApprovalRequestId)
-            )
+            Assert.That(requestsAfterRestart |> Array.map (fun request -> request.ApprovalRequestId), Does.Contain(context.ApprovalRequestId))
         }

@@ -199,81 +199,109 @@ module Storage =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-    /// Reject invalid file metadata before the transfer can request a download URI.
-    let internal downloadWithTransfer fileVersion correlationId transfer =
-        if hasValidFileBlake3 fileVersion then
-            transfer ()
-        else
-            Task.FromResult(Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId))
+    /// Use only fixed labels. Retry wrappers can contain signed URLs, file paths and provider details.
+    let rec private downloadFailureReason (failure: exn) =
+        match failure with
+        | :? AggregateException as retries when retries.InnerExceptions.Count > 0 ->
+            downloadFailureReason retries.InnerExceptions[retries.InnerExceptions.Count - 1]
+        | :? RequestFailedException as provider when provider.Status = 0 && not (isNull provider.InnerException) ->
+            downloadFailureReason provider.InnerException
+        | :? OperationCanceledException when (failure.InnerException :? TimeoutException) -> "Timeout"
+        | :? RequestFailedException as provider ->
+            match provider.Status with
+            | 401
+            | 403 -> "AccessDenied"
+            | 404 -> "NotFound"
+            | 408
+            | 504 -> "Timeout"
+            | 429 -> "Throttled"
+            | _ -> "Provider"
+        | :? TimeoutException -> "Timeout"
+        // A provider timeout can also surface as a cancellation without a typed timeout cause.
+        | :? OperationCanceledException -> "CanceledOrTimedOut"
+        | :? HttpRequestException -> "Network"
+        | :? UnauthorizedAccessException -> "AccessDenied"
+        | :? InvalidDataException -> "InvalidData"
+        | :? IOException -> "IO"
+        | _ -> "Unknown"
+
+    /// Validate metadata before requesting a URI and keep transfer exceptions out of console output.
+    let internal downloadWithTransfer fileVersion correlationId (transfer: unit -> Task<GraceResult<'T>>) =
+        task {
+            if hasValidFileBlake3 fileVersion then
+                try
+                    return! transfer ()
+                with ex ->
+                    let error = GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId
+                    return Error(error.enhance ("FailureReason", downloadFailureReason ex))
+            else
+                return Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId)
+        }
 
     /// Downloads a validated FileVersion into the local object cache.
     let private transferFile (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId () =
         task {
-            try
-                let objectFileName = getLocalObjectCacheFileName fileVersion
+            let objectFileName = getLocalObjectCacheFileName fileVersion
 
-                match Current().ObjectStorageProvider with
-                | AzureBlobStorage ->
-                    // Get the URI to use when downloading the file. This includes a SAS token.
-                    let httpClient = ClientIdentity.getHttpClient correlationId
-                    do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
-                    let jsonContent = createJsonContent getDownloadUriParameters
-                    let! response = httpClient.PostAsync(serviceUrl, jsonContent)
+            match Current().ObjectStorageProvider with
+            | AzureBlobStorage ->
+                // Get the URI to use when downloading the file. This includes a SAS token.
+                let httpClient = ClientIdentity.getHttpClient correlationId
+                do! Auth.addAuthorizationHeader httpClient
+                let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
+                let jsonContent = createJsonContent getDownloadUriParameters
+                let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
-                    match! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) with
-                    | Ok downloadUriReturnValue ->
-                        let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
-                        //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
+                match! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) with
+                | Ok downloadUriReturnValue ->
+                    let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
+                    //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
+                    let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
 
-                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath)) |> ignore
+                    Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath)) |> ignore
 
-                        // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
-                        // when it is complete and its content hash is right, even if this process is killed.
-                        let downloadPath = getTemporarySiblingPath objectFilePath
-                        let decompressedPath = getTemporarySiblingPath objectFilePath
+                    // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
+                    // when it is complete and its content hash is right, even if this process is killed.
+                    let downloadPath = getTemporarySiblingPath objectFilePath
+                    let decompressedPath = getTemporarySiblingPath objectFilePath
 
-                        try
-                            // Download the file from object storage.
-                            let blobClient = BlobClient(Uri(blobUriWithSasToken))
-                            let! azureResponse = blobClient.DownloadToAsync(downloadPath)
+                    try
+                        // Download the file from object storage.
+                        let blobClient = BlobClient(Uri(blobUriWithSasToken))
+                        let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
-                            if not <| azureResponse.IsError then
-                                if not fileVersion.IsBinary then
-                                    do! decompressFile downloadPath decompressedPath
+                        if not <| azureResponse.IsError then
+                            if not fileVersion.IsBinary then
+                                do! decompressFile downloadPath decompressedPath
 
-                                let completedPath = if fileVersion.IsBinary then downloadPath else decompressedPath
+                            let completedPath = if fileVersion.IsBinary then downloadPath else decompressedPath
 
-                                match! hasExpectedContent fileVersion completedPath with
-                                | true ->
-                                    File.Move(completedPath, objectFilePath, overwrite = true)
+                            match! hasExpectedContent fileVersion completedPath with
+                            | true ->
+                                File.Move(completedPath, objectFilePath, overwrite = true)
 
-                                    return
-                                        GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                        |> fun value -> value.enhance downloadUriReturnValue.Properties |> Ok
-                                | false ->
-                                    let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
-
-                                    return error.enhance downloadUriReturnValue.Properties |> Error
-                            else
-                                let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
-
-                                error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
-                                error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
+                                return
+                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                    |> fun value -> value.enhance downloadUriReturnValue.Properties |> Ok
+                            | false ->
+                                let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
 
                                 return error.enhance downloadUriReturnValue.Properties |> Error
-                        finally
-                            deleteTemporaryFile downloadPath
-                            deleteTemporaryFile decompressedPath
-                    | Error error -> return Error error
-                | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-                | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-                | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
-            with ex ->
-                logToConsole $"Exception downloading file: {ex.Message}"
-                return Error(GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
+                        else
+                            let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
+
+                            error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
+                            error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
+
+                            return error.enhance downloadUriReturnValue.Properties |> Error
+                    finally
+                        deleteTemporaryFile downloadPath
+                        deleteTemporaryFile decompressedPath
+                | Error error -> return Error error
+            | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
+            | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
+            | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
         }
 
     /// Gets a file from object storage and saves it to the local object directory.

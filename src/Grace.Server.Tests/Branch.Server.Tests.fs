@@ -5515,7 +5515,7 @@ type BranchServer() =
             let! createResponse = Client.PostAsync("/repository/create", createJsonContent createParameters)
             let! createBody = createResponse.Content.ReadAsStringAsync()
             Assert.That(createResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), createBody)
-            let createReturnValue = deserialize<GraceReturnValue<string>> createBody
+            let createReturnValue = deserialize<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> createBody
             let mainBranchId = Grace.Server.Tests.Common.requireGuidProperty (nameof BranchId) createReturnValue.Properties[nameof BranchId]
             let! mainBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId $"{mainBranchId}"
             Assert.That(mainBranch.LatestPromotion.ReferenceId, Is.Not.EqualTo(ReferenceId.Empty), "Repository creation promotes an empty root.")

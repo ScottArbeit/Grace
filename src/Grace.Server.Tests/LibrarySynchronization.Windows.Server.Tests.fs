@@ -323,7 +323,7 @@ module LibrarySynchronizationWindowsServerTests =
             create.RepositoryName <- $"LibraryTracer{repositoryId:N}"
             create.CorrelationId <- generateCorrelationId ()
             use! createResponse = Client.PostAsync("/repository/create", createJsonContent create)
-            let! _ = requireReturnValueAsync<string> createResponse
+            let! _ = requireReturnValueAsync<Grace.Types.Repository.CreateRepositoryResult> createResponse
 
             let grant = Parameters.Access.GrantRoleParameters()
             grant.OwnerId <- ownerId

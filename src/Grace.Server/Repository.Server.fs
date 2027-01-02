@@ -101,7 +101,13 @@ module Repository =
                             |> ignore
 
                             match! postSuccess () with
-                            | Ok() -> return! context |> result200Ok graceReturnValue
+                            | Ok() ->
+                                match cmd with
+                                | RepositoryCommand.Create(name, id, _, _, _) ->
+                                    return!
+                                        context
+                                        |> result200Ok (CreateRepositoryResult.FromSuccess id name graceReturnValue)
+                                | _ -> return! context |> result200Ok graceReturnValue
                             | Error failure ->
                                 let graceError = failure.GraceError
 

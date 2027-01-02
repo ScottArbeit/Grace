@@ -1162,12 +1162,23 @@ module Branch =
                     else
                         getRecursiveSize sdkParameters
 
-                if not (parseResult |> json) then
+                match result with
+                | Error error when
+                    error.Exception.IsDefault()
+                    && not (json parseResult)
+                    && (normal parseResult || minimal parseResult)
+                    ->
+                    // Keep the correlation ID and properties in the single human-readable diagnostic.
+                    return renderOutput parseResult (Error { error with Error = error.ToString() })
+                | _ ->
                     match result with
-                    | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
-                    | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]"
+                    | Ok value when not (json parseResult || silent parseResult) ->
+                        AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {value.ReturnValue:N0}[/]"
+                    | Error error when not (json parseResult || silent parseResult) ->
+                        AnsiConsole.MarkupLine $"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]"
+                    | _ -> ()
 
-                return result |> renderOutput parseResult
+                    return result |> renderOutput parseResult
             }
 
     /// Executes the get recursive size command by binding ParseResult values to the SDK request and CLI output contract.

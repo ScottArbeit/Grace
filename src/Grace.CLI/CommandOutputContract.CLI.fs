@@ -646,7 +646,7 @@ module CommandOutputContract =
             "queue.pause", typeof<string>
             "queue.resume", typeof<string>
             "queue.status", typeof<Grace.Types.Queue.PromotionQueue>
-            "repository.create", typeof<string>
+            "repository.create", typeof<Grace.Types.Repository.CreateRepositoryResult>
             "repository.delete", typeof<string>
             "repository.set-allows-large-files", typeof<string>
             "repository.set-anonymous-access", typeof<string>

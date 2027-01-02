@@ -24,7 +24,7 @@
                   ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
-          $ref: './Repository.Components.OpenAPI.yaml#/RepositoryCommandResponse'
+          $ref: './Repository.Components.OpenAPI.yaml#/CreateRepositoryResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403':

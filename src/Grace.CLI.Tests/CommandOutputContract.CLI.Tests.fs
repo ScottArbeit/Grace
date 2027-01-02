@@ -1465,3 +1465,151 @@ module GetCommandOutputTests =
 
             let children = values[1].GetProperty("DirectoryVersion").GetProperty("Directories")
             children[0].GetGuid() |> should equal child.DirectoryVersionId
+
+    /// An injected server error must reach stdout only through the command's renderer.
+    [<TestCase("Json")>]
+    [<TestCase("Silent")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    let ``fabricated command failures render once`` (format: string) =
+        let mutable calls = 0
+
+        /// Count requests so an early parser or validation error cannot satisfy the assertions.
+        let fail _ =
+            calls <- calls + 1
+            Task.FromResult(Error(GraceError.Create "synthetic-failure" "get-test"))
+
+        for command in [ "get"; "list-contents" ] do
+            let parsed = branchParse command format false false
+
+            let handler: System.CommandLine.Invocation.AsynchronousCommandLineAction =
+                if command = "get" then
+                    Branch.Get(fail, fun _ -> failwith "Unexpected events request")
+                else
+                    Branch.ListContents(fail)
+
+            let code, output = capture (fun () -> handler.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+            code |> should equal -1
+            checkOutput output "" format false true
+
+        for command in [ "show"; "create" ] do
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "workitem"
+                        command
+                        if command = "show" then
+                            Guid.NewGuid().ToString()
+                        else
+                            "--title"
+                            "Synthetic WorkItem"
+                        for option in [ "--owner-id"; "--organization-id"; "--repository-id" ] do
+                            option
+                            Guid.NewGuid().ToString()
+                        "--output"
+                        format
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+
+            let code, output =
+                capture (fun () ->
+                    if command = "show" then
+                        Common.renderOutput parsed ((WorkItemCommand.showHandlerWith fail parsed).GetAwaiter().GetResult())
+                    else
+                        Common.renderOutput parsed ((WorkItemCommand.createHandlerWith fail parsed).GetAwaiter().GetResult()))
+
+            code |> should equal -1
+            checkOutput output "" format false true
+
+        calls |> should equal 4
+
+    /// Exercise the Reminder action without contacting a server.
+    [<TestCase("Json", false)>]
+    [<TestCase("Silent", false)>]
+    [<TestCase("Normal", false)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Verbose", false)>]
+    [<TestCase("Normal", true)>]
+    [<TestCase("Verbose", true)>]
+    let ``fabricated reminder get renders only the requested result`` (format: string) selected =
+        let id = Guid.NewGuid()
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "admin"
+                    "reminder"
+                    "get"
+                    "--reminder-id"
+                    string id
+                    for option in [ "--owner-id"; "--organization-id"; "--repository-id" ] do
+                        option
+                        Guid.NewGuid().ToString()
+                    "--output"
+                    format
+                    if selected then
+                        "--select"
+                        "ActorName"
+                |]
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+
+        for failed in [ false; true ] do
+            let mutable requested = ""
+
+            let action =
+                Admin.Reminder.Get(fun parameters ->
+                    requested <- parameters.ReminderId
+
+                    if failed then
+                        Task.FromResult(Error(GraceError.Create "synthetic-failure" "get-test"))
+                    else
+                        let dto = { Grace.Types.Reminder.ReminderDto.Default with ReminderId = id; ActorName = "synthetic-item" }
+                        Task.FromResult(Ok(GraceReturnValue.Create dto "get-test")))
+
+            let code, output = capture (fun () -> action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+            requested |> should equal (string id)
+            code |> should equal (if failed then -1 else 0)
+            checkOutput output "ActorName" format selected failed
+
+    /// Selecting the name must not print the token or the rest of the human summary.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``fabricated token creation projects only the requested name`` (format: string) =
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "authenticate"
+                    "token"
+                    "create"
+                    "--name"
+                    "test"
+                    "--output"
+                    format
+                    "--select"
+                    "Summary.Name"
+                |]
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+
+        let created: Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated =
+            {
+                Token = "synthetic-private-value"
+                Summary =
+                    {
+                        TokenId = Guid.NewGuid()
+                        Name = "synthetic-item"
+                        CreatedAt = NodaTime.Instant.FromUnixTimeSeconds(1L)
+                        ExpiresAt = None
+                        LastUsedAt = None
+                        RevokedAt = None
+                    }
+            }
+
+        let code, output = capture (fun () -> Auth.renderCreatedToken parsed (GraceReturnValue.Create created "get-test"))
+        code |> should equal 0
+        checkOutput output "Name" format true false

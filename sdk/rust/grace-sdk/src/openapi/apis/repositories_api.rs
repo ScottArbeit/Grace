@@ -204,7 +204,7 @@ pub enum UndeleteRepositoryError {
 
 
 /// Creates a repository in an organization.
-pub async fn create_repository(configuration: &configuration::Configuration, create_repository_parameters: models::CreateRepositoryParameters) -> Result<models::RepositoryCommandReturnValue, Error<CreateRepositoryError>> {
+pub async fn create_repository(configuration: &configuration::Configuration, create_repository_parameters: models::CreateRepositoryParameters) -> Result<models::CreateRepositoryReturnValue, Error<CreateRepositoryError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_create_repository_parameters = create_repository_parameters;
 
@@ -234,8 +234,8 @@ pub async fn create_repository(configuration: &configuration::Configuration, cre
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::RepositoryCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::RepositoryCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::CreateRepositoryReturnValue`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::CreateRepositoryReturnValue`")))),
         }
     } else {
         let content = resp.text().await?;

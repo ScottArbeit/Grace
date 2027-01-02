@@ -67,6 +67,8 @@ export * from './CreateOwnerParameters.js';
 export * from './CreateParameters.js';
 export * from './CreateReferenceParameters.js';
 export * from './CreateRepositoryParameters.js';
+export * from './CreateRepositoryResult.js';
+export * from './CreateRepositoryReturnValue.js';
 export * from './CreateWebhookRuleParameters.js';
 export * from './CurrentBranchReferenceNotification.js';
 export * from './DedupeDiscoverySnapshot.js';

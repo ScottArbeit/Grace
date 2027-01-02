@@ -680,7 +680,7 @@ module ReferenceLibraryAnchorServerTests =
             LibraryHttp.scope repository create
             create.RepositoryName <- $"ReferenceAnchor{repositoryId:N}"
             create.CorrelationId <- generateCorrelationId ()
-            let! _ = LibraryHttp.post<string> "/repository/create" create
+            let! _ = LibraryHttp.post<Grace.Types.Repository.CreateRepositoryResult> "/repository/create" create
 
             let catalog = Parameters.Library.GetLibraryCatalogParameters()
             LibraryHttp.scope repository catalog

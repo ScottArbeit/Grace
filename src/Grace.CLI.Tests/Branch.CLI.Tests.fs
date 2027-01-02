@@ -5686,11 +5686,36 @@ module BranchCommandTests =
         let parsed = GraceCommand.fullRootCommand.Value.Parse(withIds [| "branch"; "get-recursive-size"; "--output"; outputMode |])
 
         Assert.That(parsed.Errors, Is.Empty)
-        let action = Branch.GetRecursiveSize(fun _ -> Task.FromResult result)
+        let mutable called = false
 
-        captureOutput (fun () ->
-            AnsiConsole.Profile.Width <- 400
-            action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+        let action =
+            Branch.GetRecursiveSize(fun _ ->
+                called <- true
+                Task.FromResult result)
+
+        let captured =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 400
+                action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult())
+
+        called |> should equal true
+        captured
+
+    /// Silent returns the failure exit code without writing the error or its correlation ID.
+    [<Test>]
+    let ``recursive size silent failure writes nothing`` () =
+        let error = GraceError.Create "Cannot read app/[id]/my%20file." correlationId
+        let exitCode, output = runRecursiveSize "Silent" (Error error)
+
+        exitCode |> should equal -1
+        output |> should equal String.Empty
+
+    /// Silent suppresses the human-readable total even when the server returns a nonzero size.
+    [<Test>]
+    let ``recursive size silent success writes nothing`` () =
+        let exitCode, output = runRecursiveSize "Silent" (Ok(GraceReturnValue.Create 1234567L correlationId))
+        exitCode |> should equal 0
+        output |> should equal String.Empty
 
     /// A successful Json result is one document that still holds the size, with no text around it.
     [<Test>]
@@ -5741,6 +5766,9 @@ module BranchCommandTests =
 
         failure |> should contain $"Error: {message}"
         failure |> should contain $"CorrelationId: {correlationId}"
+
+        if outputMode <> "Verbose" then
+            failure.Split(message, StringSplitOptions.None).Length |> should equal 2
 
     /// Verifies that the References table prints brackets in a message as typed, including text that looks like a closing tag.
     [<TestCase("Normal")>]

@@ -47,7 +47,7 @@ module LibrarySizeDiagnosisHttpTests =
             let repository = Guid.NewGuid().ToString("D")
             let create = Parameters.Repository.CreateRepositoryParameters(RepositoryName = "LibrarySize" + Guid.NewGuid().ToString("N"))
             scope repository create
-            let! _, _ = post<string> "/repository/create" create
+            let! _, _ = post<Grace.Types.Repository.CreateRepositoryResult> "/repository/create" create
 
             let grant =
                 Parameters.Access.GrantRoleParameters(
@@ -73,26 +73,11 @@ module LibrarySizeDiagnosisHttpTests =
             use emptyJson = JsonDocument.Parse(emptyBody)
             let emptyValue = emptyJson.RootElement.GetProperty("ReturnValue")
 
-            Assert.That(
-                emptyValue
-                    .GetProperty("DeclaredLogicalBytes")
-                    .GetInt64(),
-                Is.EqualTo 0L
-            )
+            Assert.That(emptyValue.GetProperty("DeclaredLogicalBytes").GetInt64(), Is.EqualTo 0L)
 
-            Assert.That(
-                emptyValue
-                    .GetProperty("DistinctManifestCount")
-                    .GetInt64(),
-                Is.EqualTo 0L
-            )
+            Assert.That(emptyValue.GetProperty("DistinctManifestCount").GetInt64(), Is.EqualTo 0L)
 
-            Assert.That(
-                emptyValue
-                    .GetProperty("CommittedCursor")
-                    .GetInt64(),
-                Is.EqualTo 0L
-            )
+            Assert.That(emptyValue.GetProperty("CommittedCursor").GetInt64(), Is.EqualTo 0L)
 
             let zeroOutput = Path.Combine(TestContext.CurrentContext.WorkDirectory, "library-size-diagnostic-hosted-zero-response.json")
             File.WriteAllText(zeroOutput, emptyBody)
@@ -103,11 +88,7 @@ module LibrarySizeDiagnosisHttpTests =
             let parent = { Kind = "root"; LibraryPath = Some "Library"; ItemId = None }
             let payloadA = Encoding.UTF8.GetBytes("Library-size-A-" + Guid.NewGuid().ToString("N"))
 
-            let payloadB =
-                Encoding.UTF8.GetBytes(
-                    "Library-size-B-longer-"
-                    + Guid.NewGuid().ToString("N")
-                )
+            let payloadB = Encoding.UTF8.GetBytes("Library-size-B-longer-" + Guid.NewGuid().ToString("N"))
 
             let operation = Guid.NewGuid()
             let! prepared = prepare repository operation payloadA

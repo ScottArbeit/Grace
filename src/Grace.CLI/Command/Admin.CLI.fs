@@ -296,14 +296,17 @@ module Admin =
 
         // Get subcommand
         /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-        type Get() =
+        type Get internal (getReminder: GetReminderParameters -> Task<GraceResult<ReminderDto>>) =
             inherit AsynchronousCommandLineAction()
+
+            /// Uses the SDK for CLI invocations.
+            new() = Get(Reminder.Get)
 
             /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
                 task {
                     try
-                        if parseResult |> verbose then
+                        if verbose parseResult && not (hasSelect parseResult) then
                             printParseResult parseResult
 
                         let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
@@ -325,28 +328,26 @@ module Admin =
                                 )
 
                             let! result =
-                                if parseResult |> hasOutput then
+                                if hasOutput parseResult && not (hasSelect parseResult) then
                                     progress
                                         .Columns(progressColumns)
                                         .StartAsync(fun progressContext ->
                                             task {
                                                 let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                                let! response = Reminder.Get(parameters)
+                                                let! response = getReminder parameters
                                                 t0.Increment(100.0)
                                                 return response
                                             })
                                 else
-                                    Reminder.Get(parameters)
+                                    getReminder parameters
 
                             match result with
-                            | Ok graceReturnValue ->
-                                let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                                AnsiConsole.Write(jsonText)
+                            | Ok value when not (json parseResult || silent parseResult) ->
+                                AnsiConsole.Write(JsonText(serialize value.ReturnValue))
                                 AnsiConsole.WriteLine()
-                                return Ok graceReturnValue |> renderOutput parseResult
-                            | Error graceError ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{graceError}"))
-                                return result |> renderOutput parseResult
+                            | _ -> ()
+
+                            return result |> renderOutput parseResult
                         | Error error -> return Error error |> renderOutput parseResult
 
                     with ex ->

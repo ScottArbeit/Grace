@@ -12,6 +12,23 @@ open System.Runtime.Serialization
 /// Contains repository helpers.
 module Repository =
 
+    /// The assigned identity and original success message returned by repository/create.
+    type CreateRepositoryResult =
+        {
+            RepositoryId: RepositoryId
+            RepositoryName: RepositoryName
+            Message: string
+        }
+
+        /// Expose the accepted command values without reloading the Repository or replacing the actor metadata.
+        static member FromSuccess repositoryId repositoryName (reply: GraceReturnValue<string>) : GraceReturnValue<CreateRepositoryResult> =
+            {
+                ReturnValue = { RepositoryId = repositoryId; RepositoryName = repositoryName; Message = reply.ReturnValue }
+                EventTime = reply.EventTime
+                CorrelationId = reply.CorrelationId
+                Properties = reply.Properties
+            }
+
     /// The state held in the database when creating a physical deletion reminder for a repository.
     type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId }
 
@@ -170,7 +187,7 @@ module Repository =
         static member UpdateDto repositoryEvent currentRepositoryDto =
             let newRepositoryDto =
                 match repositoryEvent.Event with
-                | Created (name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
+                | Created(name, repositoryId, ownerId, organizationId, objectStorageProvider) ->
                     { RepositoryDto.Default with
                         RepositoryName = name
                         RepositoryId = repositoryId
@@ -200,7 +217,7 @@ module Repository =
                 | NameSet repositoryName -> { currentRepositoryDto with RepositoryName = repositoryName }
                 | DescriptionSet description -> { currentRepositoryDto with Description = description }
                 | ConflictResolutionPolicySet policy -> { currentRepositoryDto with ConflictResolutionPolicy = policy }
-                | LogicalDeleted (_, deleteReason) ->
+                | LogicalDeleted(_, deleteReason) ->
                     { currentRepositoryDto with DeletedAt = Some repositoryEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeletionStarted -> currentRepositoryDto
                 | PhysicalDeleted -> currentRepositoryDto // Do nothing because it's about to be deleted anyway.

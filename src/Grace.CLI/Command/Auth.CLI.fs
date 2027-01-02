@@ -1515,6 +1515,28 @@ module Auth =
                 | Error error -> return Error error |> renderOutput parseResult
             }
 
+    /// Render a successful response without contacting the token service.
+    let internal renderCreatedToken parseResult (graceReturnValue: GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>) =
+        let created = graceReturnValue.ReturnValue
+        let storedPath: string option = None
+
+        if hasOutput parseResult && not (hasSelect parseResult) then
+            let summary = created.Summary
+            let expiresText = formatInstantOption summary.ExpiresAt
+
+            AnsiConsole.MarkupLine($"[{Colors.Important}]Token created.[/]")
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Name:[/] {Markup.Escape(summary.Name)}")
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Token Id:[/] {summary.TokenId}")
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Expires:[/] {Markup.Escape(expiresText)}")
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Token:[/] {Markup.Escape(created.Token)}")
+            AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]This token will not be shown again.[/]")
+
+            match storedPath with
+            | Some path -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Stored token at:[/] {Markup.Escape(path)}")
+            | None -> ()
+
+        Ok graceReturnValue |> renderOutput parseResult
+
     /// Executes the token create command by binding ParseResult values to the SDK request and CLI output contract.
     type TokenCreate() =
         inherit AsynchronousCommandLineAction()
@@ -1554,26 +1576,7 @@ module Auth =
                         let! result = Grace.SDK.PersonalAccessToken.Create parameters
 
                         match result with
-                        | Ok graceReturnValue ->
-                            let created = graceReturnValue.ReturnValue
-                            let storedPath: string option = None
-
-                            if parseResult |> hasOutput then
-                                let summary = created.Summary
-                                let expiresText = formatInstantOption summary.ExpiresAt
-
-                                AnsiConsole.MarkupLine($"[{Colors.Important}]Token created.[/]")
-                                AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Name:[/] {Markup.Escape(summary.Name)}")
-                                AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Token Id:[/] {summary.TokenId}")
-                                AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Expires:[/] {Markup.Escape(expiresText)}")
-                                AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Token:[/] {Markup.Escape(created.Token)}")
-                                AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]This token will not be shown again.[/]")
-
-                                match storedPath with
-                                | Some path -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Stored token at:[/] {Markup.Escape(path)}")
-                                | None -> ()
-
-                            return Ok graceReturnValue |> renderOutput parseResult
+                        | Ok graceReturnValue -> return renderCreatedToken parseResult graceReturnValue
                         | Error error -> return Error error |> renderOutput parseResult
             }
 
