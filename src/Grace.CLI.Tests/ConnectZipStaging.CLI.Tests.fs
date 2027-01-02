@@ -103,7 +103,8 @@ module ConnectZipStagingTests =
 
         /// Reads at most the configured chunk size from the remaining fixture bytes.
         override _.Read(buffer, offset, count) =
-            if disposed then raise (ObjectDisposedException(nameof ChunkedReadStream))
+            if disposed then
+                raise (ObjectDisposedException(nameof ChunkedReadStream))
 
             let bytesToRead = min (min count maxChunkSize) (bytes.Length - position)
 
@@ -154,18 +155,14 @@ module ConnectZipStagingTests =
 
             let sourceDisposed = not source.CanRead
 
-            let residueCount =
-                Directory.EnumerateFileSystemEntries(tempDirectory)
-                |> Seq.length
+            let residueCount = Directory.EnumerateFileSystemEntries(tempDirectory) |> Seq.length
 
             result, sourceDisposed, residueCount
         finally
             Directory.Delete(tempDirectory, recursive = true)
 
     /// Builds a valid prepared manifest or fails the fixture with its rejection reason.
-    let private manifest entries =
-        WorkingDirectoryUpdate.PreparedManifest.create entries
-        |> required
+    let private manifest entries = WorkingDirectoryUpdate.PreparedManifest.create entries |> required
 
     /// Verifies a staged failure consumed the source and removed the random local zip.
     let private shouldRejectWithoutResidue manifest zipBytes =
@@ -181,14 +178,20 @@ module ConnectZipStagingTests =
         let textBytes = Encoding.UTF8.GetBytes("Om Sai Ram")
 
         let manifest =
-            manifest [ WorkingDirectoryUpdate.PreparedManifestEntry.Directory(RelativePath "src")
-                       fileEntry "image.bin" binaryBytes
-                       fileEntry "src/readme.txt" textBytes ]
+            manifest
+                [
+                    WorkingDirectoryUpdate.PreparedManifestEntry.Directory(RelativePath "src")
+                    fileEntry "image.bin" binaryBytes
+                    fileEntry "src/readme.txt" textBytes
+                ]
 
         let zipBytes =
-            createZip [ "src/", None
-                        "image.bin", Some binaryBytes
-                        "src/readme.txt", Some(gzip textBytes) ]
+            createZip
+                [
+                    "src/", None
+                    "image.bin", Some binaryBytes
+                    "src/readme.txt", Some(gzip textBytes)
+                ]
 
         let result, sourceDisposed, residueCount = stage manifest zipBytes
         let preparedContent = result |> required
@@ -213,6 +216,27 @@ module ConnectZipStagingTests =
 
         WorkingDirectoryUpdate.PreparedContent.dispose preparedContent
 
+    /// Connect must still recover text uploaded before PR #1946 closed the gzip writer before upload.
+    [<Test>]
+    let ``staging reads text uploaded by the old gzip writer`` () =
+        let path = "readme.txt"
+        let expected = Encoding.UTF8.GetBytes("Om Sai Ram")
+        // Captured after FlushAsync and before disposal using the upload sequence at e01897f1.
+        let stored = Convert.FromHexString("1F8B080000000000020AF2CF55084ECC54084ACC05000000FFFF")
+        let result, _, _ = stage (manifest [ fileEntry path expected ]) (createZip [ path, Some stored ])
+        let prepared = required result
+
+        try
+            use text =
+                WorkingDirectoryUpdate.PreparedContent.openRead prepared (RelativePath path)
+                |> required
+
+            use actual = new MemoryStream()
+            text.CopyTo(actual)
+            actual.ToArray() |> should equal expected
+        finally
+            WorkingDirectoryUpdate.PreparedContent.dispose prepared
+
     /// Verifies missing, extra, and duplicate non-directory entries cannot produce prepared content.
     [<Test>]
     let ``staging requires exact archive file coverage`` () =
@@ -221,10 +245,8 @@ module ConnectZipStagingTests =
 
         [
             createZip []
-            createZip [ "selected.txt", Some bytes
-                        "extra.txt", Some bytes ]
-            createZip [ "selected.txt", Some bytes
-                        "selected.txt", Some bytes ]
+            createZip [ "selected.txt", Some bytes; "extra.txt", Some bytes ]
+            createZip [ "selected.txt", Some bytes; "selected.txt", Some bytes ]
         ]
         |> List.iter (shouldRejectWithoutResidue selectedManifest)
 
@@ -236,8 +258,7 @@ module ConnectZipStagingTests =
 
         [
             createZip [ "../selected.txt", Some bytes ]
-            createZip [ "../", None
-                        "selected.txt", Some bytes ]
+            createZip [ "../", None; "selected.txt", Some bytes ]
         ]
         |> List.iter (shouldRejectWithoutResidue selectedManifest)
 
@@ -247,9 +268,7 @@ module ConnectZipStagingTests =
         let bytes = Encoding.UTF8.GetBytes("selected")
         let selectedManifest = manifest [ fileEntry "Case.txt" bytes ]
 
-        let zipBytes =
-            createZip [ "Case.txt", Some bytes
-                        "case.txt", Some bytes ]
+        let zipBytes = createZip [ "Case.txt", Some bytes; "case.txt", Some bytes ]
 
         shouldRejectWithoutResidue selectedManifest zipBytes
 
@@ -343,8 +362,7 @@ module ConnectZipStagingTests =
             let preparedContent = result |> required
             source.CanRead |> should equal false
 
-            source.LargestRead
-            |> should be (lessThanOrEqualTo 1024)
+            source.LargestRead |> should be (lessThanOrEqualTo 1024)
 
             source.ReadCount |> should be (greaterThan 1)
 
