@@ -18,7 +18,6 @@ open Grace.Types.Diff
 open Grace.Types.Reference
 open Grace.Types.Common
 open Grace.Shared.Validation.Errors
-open Spectre.Console
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -28,15 +27,53 @@ open System.CommandLine.Parsing
 open System.Linq
 open System.IO
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Spectre.Console
 open Spectre.Console
 open Grace.Shared.Parameters.Storage
 
 /// Groups the diff command parser, handlers, and output helpers.
 module Diff =
+
+    /// Project both result collections before display or JSON. A directory hash alone can reflect an excluded child.
+    let private workingTreeResult libraries (diff: DiffDto) =
+        if Array.isEmpty libraries then
+            diff
+        else
+            let comparison =
+                if OperatingSystem.IsWindows() then
+                    StringComparison.OrdinalIgnoreCase
+                else
+                    StringComparison.Ordinal
+
+            let owned = libraryOwnsRelativePath comparison libraries
+
+            let parents =
+                HashSet<string>(
+                    if OperatingSystem.IsWindows() then
+                        StringComparer.OrdinalIgnoreCase
+                    else
+                        StringComparer.Ordinal
+                )
+
+            let directoryChange (change: FileSystemDifference) =
+                change.FileSystemEntryType = FileSystemEntryType.Directory
+                && change.DifferenceType = DifferenceType.Change
+
+            let visible = diff.Differences.FindAll(fun change -> not (owned change.RelativePath))
+
+            for change in visible do
+                if not (directoryChange change) then
+                    let mutable path = (string change.RelativePath).Replace('\\', '/')
+                    parents.Add "." |> ignore
+
+                    while path.Contains "/" do
+                        path <- path.Substring(0, path.LastIndexOf '/')
+                        parents.Add path |> ignore
+
+            let changes = visible.FindAll(fun change -> not (directoryChange change) || parents.Contains(string change.RelativePath))
+            let files = diff.FileDiffs.FindAll(fun file -> not (owned file.RelativePath))
+            { diff with Differences = changes; FileDiffs = files; HasDifferences = changes.Count > 0 || files.Count > 0 }
 
     /// Defines the options parsed by the diff command handlers.
     module private Options =
@@ -306,13 +343,6 @@ module Diff =
         finally
             stringBuilderPool.Return buffer
 
-    /// Formats the diff summary against the latest reference of the requested type.
-    type GetDiffByReferenceTypeParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public BranchId = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public BranchName = BranchName String.Empty with get, set
-
     /// Reference, SHA and single-ID comparisons can scan the working tree and create an implicit Save.
     let internal runWorkingTreeDiff correlationId (run: unit -> Task<'a>) =
         WorkingDirectoryUpdateCoordination.Lease.withCapture correlationId (fun () ->
@@ -341,7 +371,7 @@ module Diff =
     /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
-            let! built = build ()
+            let! built = stopOnFailedRead (fun () -> stopOnFileErrors fileErrors) build
             stopOnFileErrors fileErrors
             return built
         }
@@ -392,7 +422,7 @@ module Diff =
                     // A failed lookup leaves nothing to compare. JSON returns the first error after progress closes.
                     let firstError = ref None
 
-                    /// Record the failure for the exit code and print human-readable errors as they happen.
+                    /// Record the failure for the exit code and print human-readable errors as they happen. The logger escapes the message.
                     let reportError (error: GraceError) message =
                         if firstError.Value.IsNone then
                             firstError.Value <- Some error
@@ -437,7 +467,7 @@ module Diff =
                                         task {
                                             t0.StartTask()
 
-                                            match! getGraceWatchStatus () with
+                                            match! watchStatusForPublication () with
                                             | Some graceWatchStatus ->
                                                 t0.Value <- 100.0
                                                 t1.Value <- 100.0
@@ -450,10 +480,12 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForDifferences previousGraceStatus
-                                                stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                                stopOnFileErrors fileErrors
+                                                let stopOnErrors () = stopOnFileErrors fileErrors
+                                                let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForStatusUpdate previousGraceStatus)
+
+                                                let! newFileVersions =
+                                                    stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                                 t1.Value <- 100.0
 
                                                 t2.StartTask()
@@ -605,7 +637,7 @@ module Diff =
                                                     let branchDto = returnValue.ReturnValue
                                                     promotions.Add(branchDto.BasedOn)
                                                 | Error error ->
-                                                    reportError error (Markup.Escape($"Error in Branch.Get: {error}"))
+                                                    reportError error $"Error in Branch.Get: {error}"
 
                                                     if parseResult |> verbose then
                                                         logToAnsiConsole Colors.Verbose (serialize error)
@@ -638,7 +670,7 @@ module Diff =
 
                                             selected
                                         | Error error ->
-                                            reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
+                                            reportError error $"Error getting latest reference: {error.Error}."
                                             None
 
                                     t6.Value <- 100.0
@@ -651,6 +683,8 @@ module Diff =
 
                                         t7.StartTask()
 
+                                        let! comparisonId, _, libraries = workingTreeDiffSource rootDirectoryId String.Empty
+
                                         let getDiffParameters =
                                             GetDiffParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -660,17 +694,17 @@ module Diff =
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
                                                 DirectoryVersionId1 = reference.DirectoryId,
-                                                DirectoryVersionId2 = rootDirectoryId,
+                                                DirectoryVersionId2 = comparisonId,
                                                 CorrelationId = graceIds.CorrelationId
                                             )
 
                                         let! getDiffResult = operations.GetDiff getDiffParameters
 
                                         match getDiffResult with
-                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue
+                                        | Ok returnValue ->
+                                            fetchedDiff.Value <- Some { returnValue with ReturnValue = workingTreeResult libraries returnValue.ReturnValue }
                                         | Error error ->
-                                            let s = StringExtensions.EscapeMarkup($"{error.Error}")
-                                            reportError error $"Error submitting diff: {s}"
+                                            reportError error $"Error submitting diff: {error.Error}"
 
                                             if parseResult |> verbose then
                                                 logToAnsiConsole Colors.Verbose (serialize error)
@@ -719,6 +753,9 @@ module Diff =
                 return
                     (Error(GraceError.CreateWithException cause cause.Message (getCorrelationId parseResult)): GraceResult<DiffDto>)
                     |> renderOutput parseResult
+            | :? IOException as ex ->
+                logToAnsiConsole Colors.Error ex.Message
+                return 1
         }
 
     /// Executes the promotion handler command by binding ParseResult values to the SDK request and CLI output contract.
@@ -890,7 +927,7 @@ module Diff =
                                         let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
 
                                         // Watch supplies the current root. Otherwise scan the working copy before comparing.
-                                        match! getGraceWatchStatus () with
+                                        match! watchStatusForPublication () with
                                         | Some graceWatchStatus ->
                                             t0.Value <- 100.0
                                             t1.Value <- 100.0
@@ -904,18 +941,19 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForDifferences previousGraceStatus
-                                            stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
-                                            stopOnFileErrors fileErrors
+                                            let stopOnErrors () = stopOnFileErrors fileErrors
+                                            let! differences = stopOnFailedRead stopOnErrors (fun () -> scanForStatusUpdate previousGraceStatus)
+
+                                            let! newFileVersions =
+                                                stopOnFailedRead stopOnErrors (fun () -> copyUpdatedFilesToObjectCache t1 previousGraceStatus differences)
+
                                             t1.Value <- 100.0
 
                                             t2.StartTask()
 
                                             let! (updatedGraceStatus, newDirectoryVersions) =
-                                                getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                                stopOnFailedRead stopOnErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
-                                            stopOnFileErrors fileErrors
                                             rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
                                             t2.Value <- 100.0
@@ -1006,13 +1044,15 @@ module Diff =
 
                                         t6.StartTask()
 
+                                        let! id, sha, libraries = workingTreeDiffSource rootDirectoryId rootDirectorySha256Hash
+
                                         let! result =
                                             match comparison with
-                                            | ById -> compareIds parseResult graceIds rootDirectoryId
-                                            | BySha -> compareHashes parseResult graceIds rootDirectorySha256Hash
+                                            | ById -> compareIds parseResult graceIds id
+                                            | BySha -> compareHashes parseResult graceIds sha
 
                                         match result with
-                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
+                                        | Ok returnValue -> fetchedDiff.Value <- Some(workingTreeResult libraries returnValue.ReturnValue)
                                         | Error error when quietComparison parseResult -> reportComparisonError parseResult error.Error
                                         | Error error when comparison = ById -> logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                                         | Error error -> logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
@@ -1060,10 +1100,29 @@ module Diff =
             task {
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
-                with ex when quietComparison parseResult ->
+                with
+                | :? IOException as ex ->
+                    reportComparisonError parseResult ex.Message
+                    return 1
+                | ex when quietComparison parseResult ->
                     reportComparisonError parseResult (ex.GetBaseException().Message)
                     return 1
             }
+
+    /// Prints the BLAKE3 failure in the requested format and returns the command's exit code.
+    let internal renderBlake3Error (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            Error error |> renderOutput parseResult
+        elif quietComparison parseResult then
+            reportComparisonError parseResult error.Error
+            1
+        else
+            logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {error.Error}"
+
+            if parseResult |> verbose then
+                logToAnsiConsole Colors.Verbose (serialize error)
+
+            1
 
     /// Compare both explicit BLAKE3 hashes even when the caller suppresses output.
     type Blake3Handler() =
@@ -1107,19 +1166,7 @@ module Diff =
                                     printDiffResults returnValue.ReturnValue
 
                                 return 0
-                        | Error error ->
-                            if parseResult |> json then
-                                return Error error |> renderOutput parseResult
-                            elif quietComparison parseResult then
-                                reportComparisonError parseResult error.Error
-                                return 1
-                            else
-                                logToAnsiConsole Colors.Error $"Failed to get diff by BLAKE3 hash. {Markup.Escape(error.Error)}"
-
-                                if parseResult |> verbose then
-                                    logToAnsiConsole Colors.Verbose (serialize error)
-
-                                return 1
+                        | Error error -> return renderBlake3Error parseResult error
                     else
                         return 0
                 | Error error -> return (Error error) |> renderOutput parseResult

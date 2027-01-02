@@ -55,7 +55,11 @@ module ValidationCommandTests =
 
         try
             Console.SetOut writer
-            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput writer))
+            // Keep GitHub Actions from inserting color codes between the label and its value.
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput writer, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
             action ()
             writer.ToString()
         finally
@@ -253,26 +257,23 @@ module ValidationCommandTests =
         | Error error, [] -> error.Error |> should contain "validation set ID is invalid"
         | result -> Assert.Fail($"Expected an error and no request, but got {result}.")
 
-    /// Runs validation-set create in the Verbose output mode with a fake service and renders the result as the command does.
+    /// Runs validation-set create with a fake service and renders the result in the requested output mode.
     /// Returns the exit code, what was written, and the ValidationSetId that was sent.
-    let private createVerboseOutput extraArgs =
+    let private createOutputWith response mode extraArgs =
         let parseResult =
             [ "validation-set"; "create" ]
             @ testsOnSteps
             @ [ "--branch"; string mainBranchId ]
             @ extraArgs
-            |> parseWithOutput "Verbose"
+            |> parseWithOutput mode
 
         let mutable sentId = String.Empty
         let mutable exitCode = Int32.MinValue
 
-        /// Accepts the request with the text and an envelope property, as Grace Server does.
+        /// Captures the generated ID before returning the supplied service response.
         let create (parameters: Parameters.Validation.CreateValidationSetParameters) =
             sentId <- parameters.ValidationSetId
-
-            (GraceReturnValue.Create "Validation set command succeeded." "corr").enhance("Path", "/validation-set/create")
-            |> Ok
-            |> Task.FromResult
+            Task.FromResult response
 
         let output =
             captureOutput (fun () ->
@@ -283,27 +284,69 @@ module ValidationCommandTests =
 
         exitCode, output, sentId
 
-    /// Runs validation-result record in the Verbose output mode with a fake service and renders the result as the command
-    /// does. Returns the exit code and what was written.
-    let private recordVerboseOutput extraArgs =
+    /// Passes the status on the command line and renders the supplied service response.
+    let private recordOutputWith response mode status extraArgs =
         let parseResult =
-            [ "validation-result"; "record" ] @ recordArgs "" "" @ extraArgs
-            |> parseWithOutput "Verbose"
+            [ "validation-result"; "record" ] @ recordArgs "--status" status @ extraArgs
+            |> parseWithOutput mode
 
         let mutable exitCode = Int32.MinValue
 
         let output =
             captureOutput (fun () ->
-                let result =
-                    (ValidationCommand.recordValidationResultWith
-                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create { ValidationResultDto.Default with ValidationName = "tests" } "corr")))
-                        parseResult)
-                        .GetAwaiter()
-                        .GetResult()
+                let result = (ValidationCommand.recordValidationResultWith (fun _ -> Task.FromResult response) parseResult).GetAwaiter().GetResult()
 
                 exitCode <- Common.renderOutput parseResult result)
 
         exitCode, output
+
+    /// Supplies the success text and envelope property used by the create output checks.
+    let private createOutput mode extraArgs =
+        let response = (GraceReturnValue.Create "Validation set command succeeded." "corr").enhance("Path", "/validation-set/create")
+        createOutputWith (Ok response) mode extraArgs
+
+    /// Supplies a successful record response with the validation name used by selection.
+    let private recordOutput mode status extraArgs =
+        let response = GraceReturnValue.Create { ValidationResultDto.Default with ValidationName = "tests" } "corr"
+        recordOutputWith (Ok response) mode status extraArgs
+
+    /// A service refusal must reach the caller after the BranchId has been resolved.
+    [<Test>]
+    let ``validation-set create prints the service refusal and returns an error`` () =
+        let message = "Cannot create validation set [tests]."
+        let exitCode, output, _ = createOutputWith (Error(GraceError.Create message "corr")) "Normal" []
+        (exitCode, output.TrimEnd()) |> should equal (-1, message)
+
+    /// A refused request must not look like a successfully recorded result.
+    [<Test>]
+    let ``validation-result record prints the service refusal and returns an error`` () =
+        let message = "Cannot record result for [tests] version 1%20beta."
+        let exitCode, output = recordOutputWith (Error(GraceError.Create message "corr")) "Normal" "Pass" []
+        (exitCode, output.TrimEnd()) |> should equal (-1, message)
+
+    /// Normal output identifies the created ValidationSet by the ID sent to the fake service.
+    [<Test>]
+    let ``validation-set create shows the created ID in Normal output`` () =
+        let exitCode, output, sentId = createOutput "Normal" []
+        exitCode |> should equal 0
+        Guid.Parse sentId |> should not' (equal Guid.Empty)
+        output |> should contain $"Created validation set {sentId}"
+
+    /// Normal output spells each status as users see it, regardless of input case.
+    [<TestCase("pass", "Pass")>]
+    [<TestCase("fail", "Fail")>]
+    [<TestCase("BLOCK", "Block")>]
+    [<TestCase("skipped", "Skipped")>]
+    let ``validation-result record shows the status in Normal output`` (typed: string, expected: string) =
+        let exitCode, output = recordOutput "Normal" typed []
+        exitCode |> should equal 0
+        output |> should contain $"Recorded {expected} for validation tests 1.0"
+
+    /// Preserves the Verbose create arguments for the selection and envelope checks.
+    let private createVerboseOutput = createOutput "Verbose"
+
+    /// Uses the original Pass result for Verbose output checks.
+    let private recordVerboseOutput = recordOutput "Verbose" "Pass"
 
     /// A script that creates a validation set needs its ID, and must get only that value even in the Verbose output mode.
     [<Test>]

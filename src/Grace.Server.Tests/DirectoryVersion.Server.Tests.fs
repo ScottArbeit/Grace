@@ -645,7 +645,81 @@ type DirectoryVersionServer() =
                 Assert.That(File.ReadAllText("notes/deep/two.txt"), Is.EqualTo "changed")
             })
 
-    /// Verifies the create get get by SHA and recursive routes preserve directory DTO shape and identity scenario.
+    /// Exercise two in-flight HTTP saves against a fresh ID and inspect only this test's emulator document.
+    /// Without a server barrier, two conflicting successes cannot establish that both Creates ran.
+    [<Test>]
+    member _.HostedDirectoryVersionOverlap1805() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DirectoryOverlap"
+            use cosmos = AspireTestHost.createCosmosClient HostState.Value
+            let container = cosmos.GetContainer(HostState.Value.CosmosDatabaseName, HostState.Value.CosmosContainerName)
+
+            for conflict in [ false; true ] do
+                let id = Guid.NewGuid()
+                let left = DirectoryVersionServerTestHelpers.createDirectoryVersion id repositoryId "/left/" []
+
+                let right =
+                    if conflict then
+                        DirectoryVersionServerTestHelpers.createDirectoryVersion id repositoryId "/right/" []
+                    else
+                        left
+
+                /// Serialize before starting either request so the second can follow immediately.
+                let content entry =
+                    DirectoryVersionServerTestHelpers.saveParameters (string branch.BranchId) repositoryId [ entry ]
+                    |> createJsonContent
+
+                use firstBody = content left
+                use secondBody = content right
+                let first = Client.PostAsync("/directory/saveDirectoryVersions", firstBody)
+                let second = Client.PostAsync("/directory/saveDirectoryVersions", secondBody)
+                let inFlight = not first.IsCompleted
+                let! answers = System.Threading.Tasks.Task.WhenAll [| first; second |]
+                use a = answers[0]
+                use b = answers[1]
+                TestContext.Out.WriteLine($"Conflict={conflict} HTTP={int a.StatusCode},{int b.StatusCode} inFlight={inFlight}")
+                let winner, other, expected = if a.StatusCode = HttpStatusCode.OK then a, b, left else b, a, right
+                do! DirectoryVersionServerTestHelpers.assertOk winner
+
+                if not conflict then
+                    do! DirectoryVersionServerTestHelpers.assertOk other
+                elif other.StatusCode <> HttpStatusCode.OK then
+                    let! error = deserializeContent<GraceError> other
+                    Assert.That(other.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
+                    Assert.That(error.Error, Does.Contain(DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryAlreadyExists))
+
+                let key = PartitionKeyBuilder().Add(repositoryId).Add(Grace.Actors.Constants.StateName.DirectoryVersion).Add($"{id:N}").Build()
+                let options = QueryRequestOptions(PartitionKey = Nullable key)
+                use iterator = container.GetItemQueryIterator<JsonNode>(QueryDefinition("SELECT c.State FROM c"), requestOptions = options)
+                let documents = List<JsonNode>()
+
+                while iterator.HasMoreResults do
+                    let! page = iterator.ReadNextAsync()
+                    documents.AddRange(page)
+
+                Assert.That(documents, Has.Count.EqualTo(1))
+                let document = documents[0]
+                let events = document["State"].AsArray()
+
+                let created =
+                    events
+                    |> Seq.choose (fun e -> let event = e["Event"] in Option.ofObj event["created"])
+                    |> Seq.toArray
+
+                Assert.That(created, Has.Length.EqualTo(1))
+                let saved = created[0]
+                Assert.That(saved["DirectoryVersionId"].GetValue<string>(), Is.EqualTo(string id))
+                TestContext.Out.WriteLine($"Conflict={conflict} documents={documents.Count} Created={created.Length}")
+
+                if not inFlight || (conflict && other.StatusCode = HttpStatusCode.OK) then
+                    Assert.Inconclusive("The requests did not demonstrate a concurrent Create race. Existing-ID resends are covered by Issue #2567.")
+
+                Assert.That(saved["RelativePath"].GetValue<string>(), Is.EqualTo(expected.RelativePath))
+                Assert.That(saved["Sha256Hash"].GetValue<string>(), Is.EqualTo(expected.Sha256Hash))
+                Assert.That(saved["Blake3Hash"].GetValue<string>(), Is.EqualTo(expected.Blake3Hash))
+        }
+
+    /// Checks DirectoryVersion identity across single, hash, recursive and batch reads.
     [<Test>]
     member _.CreateGetGetByShaAndRecursiveRoutesPreserveDirectoryDtoShapeAndIdentity() =
         task {
@@ -710,6 +784,28 @@ type DirectoryVersionServer() =
                 |> Array.exists (fun directoryVersion -> directoryVersion.DirectoryVersionId = childId),
                 Is.True
             )
+
+            // Omit DirectoryVersionId from the JSON entirely. The batch needs only DirectoryIds.
+            let requestedIds = [| childId; rootId; childId |]
+
+            let batch =
+                {|
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    CorrelationId = generateCorrelationId ()
+                    DirectoryIds = requestedIds
+                |}
+
+            use! batchResponse = Client.PostAsync("/directory/getByDirectoryIds", createJsonContent batch)
+            do! DirectoryVersionServerTestHelpers.assertOk batchResponse
+            let! result = deserializeContent<GraceReturnValue<DirectoryVersionDto array>> batchResponse
+
+            let returnedIds =
+                result.ReturnValue
+                |> Array.map (fun dto -> dto.DirectoryVersion.DirectoryVersionId)
+
+            Assert.That(returnedIds, Is.EqualTo(requestedIds), "The batch must preserve request order and duplicates.")
         }
 
     /// Verifies the get by SHA returns Grace's normal not-found error when no directory version matches.

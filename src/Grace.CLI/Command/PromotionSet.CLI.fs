@@ -69,6 +69,8 @@ module PromotionSetCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        let expectedAttemptId = new Option<Guid>("--expected-attempt-id", Required = true, Description = "Attempt returned by recompute-status.")
+
         let reason =
             new Option<string>(
                 "--reason",
@@ -493,6 +495,17 @@ module PromotionSetCommand =
                 | Error error -> return { baseDisplay with DownloadUriError = Option.Some error.Error }
         }
 
+    /// Use the reversible JSON representation when a terminal would replace characters or interpret control codes.
+    let internal proposalPreview (encoding: Text.Encoding) (content: string) =
+        let controls =
+            content.Replace("\r\n", "\n")
+            |> Seq.exists (fun c -> Char.IsControl c && c <> '\n' && c <> '\t')
+
+        if controls || encoding.GetString(encoding.GetBytes content) <> content then
+            "Proposed text (JSON escaped):", serialize content
+        else
+            "Proposed text:", content
+
     /// Renders conflict summary results only when the selected output mode includes human-readable console text.
     let private renderConflictSummary (parseResult: ParseResult) (promotionSet: PromotionSetDto) (stepsOutOfDate: bool option) (result: ConflictShowResult) =
         if not (parseResult |> json) && not (parseResult |> silent) then
@@ -535,6 +548,20 @@ module PromotionSetCommand =
                         AnsiConsole.WriteLine($"  Incoming     {incoming}")
 
                     if not (String.IsNullOrEmpty(parseResult.GetValue Options.conflictPath)) then
+                        match
+                            entry.Analysis
+                            |> Option.bind (fun analysis -> analysis.ProposedResolution)
+                            |> Option.bind (fun outcome -> System.Text.Json.Serialization.Skippable.toOption outcome.Proposal)
+                        with
+                        | Some(ConflictProposal.Text "") -> AnsiConsole.WriteLine("Proposal: keep an empty file.")
+                        | Some(ConflictProposal.Text content) when not (isNull content) ->
+                            let label, preview = proposalPreview Console.OutputEncoding content
+                            AnsiConsole.WriteLine label
+                            AnsiConsole.WriteLine preview
+                        | Some ConflictProposal.Delete -> AnsiConsole.WriteLine("Proposal: delete this file.")
+                        | _ when entry.IsBinary = Some false -> AnsiConsole.WriteLine("No saved proposal is available.")
+                        | _ -> ()
+
                         AnsiConsole.WriteLine(serialize entry)
 
                 match page.Recovery with
@@ -1079,6 +1106,110 @@ module PromotionSetCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Routes the restart-recompute promotion set command from parsed options through validation, the SDK call, and result rendering.
+    let private restartRecomputeHandler (parseResult: ParseResult) =
+        task {
+            try
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
+                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
+
+                match tryParseGuid promotionSetIdRaw (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) parseResult with
+                | Error error -> return Error error
+                | Ok promotionSetId ->
+                    let parameters =
+                        Parameters.PromotionSet.RestartRecomputeParameters(
+                            PromotionSetId = promotionSetId.ToString(),
+                            ExpectedAttemptId = parseResult.GetValue(Options.expectedAttemptId),
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            CorrelationId = graceIds.CorrelationId
+                        )
+
+                    let! result = Grace.SDK.PromotionSet.RestartRecompute(parameters)
+
+                    match result with
+                    | Ok returnValue ->
+                        if not (parseResult |> json) && not (parseResult |> silent) then
+                            AnsiConsole.MarkupLine(Markup.Escape(returnValue.ReturnValue))
+
+                        return Ok returnValue
+                    | Error error -> return Error error
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Executes the restart-recompute promotion set command by binding ParseResult values to the SDK request and CLI output contract.
+    type RestartRecomputeCommand() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Runs the asynchronous restart-recompute promotion set action when System.CommandLine dispatches the parsed command.
+        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
+            task {
+                let! result = restartRecomputeHandler parseResult
+                return result |> renderOutput parseResult
+            }
+
+    /// Routes the recompute-status promotion set command from parsed options through validation, the SDK call, and result rendering.
+    let private recomputeStatusHandler (parseResult: ParseResult) =
+        task {
+            try
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
+                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
+
+                match tryParseGuid promotionSetIdRaw (QueueError.getErrorMessage QueueError.InvalidPromotionSetId) parseResult with
+                | Error error -> return Error error
+                | Ok promotionSetId ->
+                    let parameters =
+                        Parameters.PromotionSet.RecomputeStatusParameters(
+                            PromotionSetId = promotionSetId.ToString(),
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            CorrelationId = graceIds.CorrelationId
+                        )
+
+                    let! result = Grace.SDK.PromotionSet.RecomputeStatus(parameters)
+
+                    match result with
+                    | Ok returnValue ->
+                        if not (parseResult |> json) && not (parseResult |> silent) then
+                            let status = returnValue.ReturnValue
+                            AnsiConsole.MarkupLine(Markup.Escape(string status.RecomputeStatus))
+
+                            status.RestartAttemptId
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.iter (fun id -> AnsiConsole.MarkupLine($"Restart attempt ID: {id:D}"))
+
+                        return Ok returnValue
+                    | Error error -> return Error error
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Executes the recompute-status promotion set command by binding ParseResult values to the SDK request and CLI output contract.
+    type RecomputeStatusCommand() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Runs the asynchronous recompute-status promotion set action when System.CommandLine dispatches the parsed command.
+        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
+            task {
+                let! result = recomputeStatusHandler parseResult
+                return result |> renderOutput parseResult
+            }
+
     /// Routes the recompute promotion set command from parsed options through validation, the SDK call, and result rendering.
     let private recomputePromotionSetHandler (parseResult: ParseResult) =
         task {
@@ -1384,6 +1515,23 @@ module PromotionSetCommand =
         updateInputPromotionsCommand.Action <- new UpdateInputPromotions()
         promotionSetCommand.Subcommands.Add(updateInputPromotionsCommand)
 
+        let recomputeStatusCommand =
+            new Command("recompute-status", Description = "Inspect Recompute status and restart eligibility.")
+            |> addOption Options.promotionSetId
+            |> addCommonOptions
+
+        recomputeStatusCommand.Action <- new RecomputeStatusCommand()
+        promotionSetCommand.Subcommands.Add(recomputeStatusCommand)
+
+        let restartRecomputeCommand =
+            new Command("restart-recompute", Description = "Restart a confirmed interrupted Recompute.")
+            |> addOption Options.promotionSetId
+            |> addOption Options.expectedAttemptId
+            |> addCommonOptions
+
+        restartRecomputeCommand.Action <- new RestartRecomputeCommand()
+        promotionSetCommand.Subcommands.Add(restartRecomputeCommand)
+
         let recomputeCommand =
             new Command("recompute", Description = "Request recomputation of promotion set steps.")
             |> addOption Options.promotionSetId
@@ -1400,14 +1548,6 @@ module PromotionSetCommand =
 
         applyCommand.Action <- new ApplyPromotionSet()
         promotionSetCommand.Subcommands.Add(applyCommand)
-
-        let requestApprovalCommand =
-            new Command("request-approval", Description = "Request approval for a promotion set.")
-            |> addOption Options.promotionSetId
-            |> addCommonOptions
-
-        requestApprovalCommand.Action <- new ApplyPromotionSet()
-        promotionSetCommand.Subcommands.Add(requestApprovalCommand)
 
         let deleteCommand =
             new Command("delete", Description = "Logically delete a promotion set.")

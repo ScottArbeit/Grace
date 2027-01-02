@@ -178,12 +178,14 @@ module internal WorkingDirectoryUpdate =
             |> (=) targetBlake3
 
         /// Builds the complete tracked file and directory maps from one status snapshot while rejecting Windows collisions.
-        let private trackedTopology (status: GraceStatus) =
+        let private trackedTopology owned (status: GraceStatus) =
             let files = Dictionary<string, LocalFileVersion>(StringComparer.Ordinal)
             let directories = Dictionary<string, LocalDirectoryVersion>(StringComparer.Ordinal)
             let mutable rejection = None
 
-            for directoryVersion in orderedTrackedDirectories status.Index.Values do
+            for directoryVersion in
+                orderedTrackedDirectories status.Index.Values
+                |> Seq.filter (fun directory -> not (owned directory.RelativePath)) do
                 let directoryKey = pathKey directoryVersion.RelativePath
 
                 if directories.ContainsKey(directoryKey) || files.ContainsKey(directoryKey) then
@@ -191,7 +193,9 @@ module internal WorkingDirectoryUpdate =
                 else
                     directories[directoryKey] <- directoryVersion
 
-                for fileVersion in orderedTrackedFiles directoryVersion.Files do
+                for fileVersion in
+                    orderedTrackedFiles directoryVersion.Files
+                    |> Seq.filter (fun file -> not (owned file.RelativePath)) do
                     let fileKey = pathKey fileVersion.RelativePath
 
                     if files.ContainsKey(fileKey) || directories.ContainsKey(fileKey) then
@@ -307,7 +311,7 @@ module internal WorkingDirectoryUpdate =
 
         /// Finds the first descendant that is not tracked, a leftover temporary file or, for a retry, an exact entry that the recorded operation already wrote.
         let private firstUnsafeDescendant
-            classifierInput
+            (classifierInput: Services.RepositoryPathClassifierInput)
             files
             directories
             (leftovers: Dictionary<string, RelativePath>)
@@ -315,6 +319,8 @@ module internal WorkingDirectoryUpdate =
             localRoot
             rootDirectory
             =
+            let owned = Services.libraryOwnsRelativePath classifierInput.PathComparison classifierInput.Libraries
+
             let rec visit fullPath =
                 let children =
                     DirectoryInfo(fullPath).GetFileSystemInfos()
@@ -334,6 +340,15 @@ module internal WorkingDirectoryUpdate =
                     let childKind = if child :? DirectoryInfo then Directory else File
 
                     match localClassification classifierInput files directories child.FullName childRelative childKind with
+                    | Error _ when owned childRelative -> ()
+                    | Error value when
+                        value.Classification = Untracked
+                        && childKind = Directory
+                        && isNull child.LinkTarget
+                        && (classifierInput.Libraries
+                            |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap childRelative))
+                        ->
+                        conflict <- visit child.FullName
                     | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
                     | Error rejection when
                         rejection.Classification <> Untracked
@@ -353,7 +368,8 @@ module internal WorkingDirectoryUpdate =
         let private planSynchronously allowExactAdoption allowTargetReplacement preserved (currentStatus: GraceStatus) manifest =
             let scanInput = currentScanInput ()
             let classifier = classifierInput scanInput
-            let trackedRejection, trackedFiles, trackedDirectories = trackedTopology currentStatus
+            let owned = Services.libraryOwnsRelativePath classifier.PathComparison scanInput.Libraries
+            let trackedRejection, trackedFiles, trackedDirectories = trackedTopology owned currentStatus
             let targetRejection, targetFiles, targetDirectories = targetTopology manifest
 
             match trackedRejection, targetRejection with
@@ -401,6 +417,7 @@ module internal WorkingDirectoryUpdate =
                     if Option.isNone rejection && string targetDirectory <> Constants.RootDirectoryPath then
                         match fullPathUnderRoot scanInput.RootDirectory targetDirectory with
                         | Error value -> rejection <- Some value
+                        | Ok _ when owned targetDirectory -> rejection <- Some { Path = targetDirectory; Classification = Ignored }
                         | Ok fullPath ->
                             match actualKind fullPath with
                             | Missing when isDeletedByUser (trackedDirectories.ContainsKey(pathKey targetDirectory)) ->
@@ -418,7 +435,15 @@ module internal WorkingDirectoryUpdate =
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
                             | Directory ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetDirectory Directory with
+                                // Connect --force reuses this directory. Each selected child gets its own check.
                                 | Error value when allowTargetReplacement && value.Classification = Untracked -> ()
+                                | Error value when
+                                    value.Classification = Untracked
+                                    && isNull (DirectoryInfo(fullPath).LinkTarget)
+                                    && (scanInput.Libraries
+                                        |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetDirectory))
+                                    ->
+                                    rejection <- firstUnsafeDescendant fullPath
                                 | Error value when
                                     value.Classification <> Untracked
                                     || not (isExactTarget fullPath targetDirectory Directory)
@@ -435,6 +460,13 @@ module internal WorkingDirectoryUpdate =
 
                         match fullPathUnderRoot scanInput.RootDirectory targetPath with
                         | Error value -> rejection <- Some value
+                        | Ok fullPath when
+                            owned targetPath
+                            || (Directory.Exists(fullPath)
+                                && (scanInput.Libraries
+                                    |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetPath)))
+                            ->
+                            rejection <- Some { Path = targetPath; Classification = Ignored }
                         | Ok fullPath ->
                             match actualKind fullPath with
                             | Missing when isDeletedByUser (trackedFiles.ContainsKey(pathKey targetPath)) ->
@@ -509,6 +541,10 @@ module internal WorkingDirectoryUpdate =
                         Option.isNone rejection
                         && string directoryPath <> Constants.RootDirectoryPath
                         && not (targetDirectories.ContainsKey(pathKey directoryPath))
+                        && not (
+                            scanInput.Libraries
+                            |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap (string directoryPath))
+                        )
                     then
                         match fullPathUnderRoot scanInput.RootDirectory directoryPath with
                         | Error value -> rejection <- Some value
@@ -1229,6 +1265,9 @@ module internal WorkingDirectoryUpdate =
                 let mutable mutationStarted = false
 
                 try
+                    let! libraries = Services.workingTreeLibraries ()
+                    use _policy = Services.beginLibraryPolicy libraries
+
                     match! publishObjects preparedContent objectMetadata failureInjection with
                     | Some publishError -> return! rejectAndClean scope attemptToken publishError
                     | None ->
@@ -2045,11 +2084,7 @@ module internal WorkingDirectoryUpdate =
 
                                             if revisionBeforeValidation <> revisionAfterValidation then
                                                 return incomplete "Doctor found local status changed during pending Reference validation."
-                                            elif
-                                                not (Services.wasLastScanForDifferencesSuccessful ())
-                                                || differences.Count <> 0
-                                                || not exactBytesMatch
-                                            then
+                                            elif differences.Count <> 0 || not exactBytesMatch then
                                                 return incomplete "Doctor found working-tree bytes or paths do not match the pending Reference target."
                                             else
                                                 let! finalization = finalizeReferenceCompletionUnderLease scope receipt cancellationToken ignore

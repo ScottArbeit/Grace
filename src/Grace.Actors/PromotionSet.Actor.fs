@@ -23,6 +23,7 @@ open Grace.Types.Common
 open Grace.Types.Validation
 open Grace.Types.Visibility
 open Grace.Types.Webhooks
+open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Logging
 open NodaTime
 open Orleans
@@ -36,6 +37,132 @@ open System.IO.Compression
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
+
+/// A process instance is never reused. An attempt identifies one coordinator, including direct Handle calls.
+type RecomputeIdentity = { ProcessId: Guid; AttemptId: Guid }
+
+/// Track coordinator lifetimes independently of caller timeouts and Orleans activation lifetimes.
+module internal RecomputeCompletion =
+    /// The subscriber must leave this refusal unsettled for delivery after shutdown.
+    [<Literal>]
+    let Stopping = "Grace Server is stopping."
+
+    /// Release one admission exactly once, after the coordinator's final save attempt.
+    type Reservation(identity: RecomputeIdentity, release: unit -> unit) =
+        let once = lazy (release ())
+        member _.ProcessId = identity.ProcessId
+        member _.AttemptId = identity.AttemptId
+        member _.Identity = identity
+        member _.Dispose() = once.Force()
+
+        interface IDisposable with
+            member this.Dispose() = this.Dispose()
+
+    /// Closing and admitting share a lock so an empty snapshot cannot race a new coordinator.
+    type Registry() =
+        let gate = obj ()
+        let instance = Guid.NewGuid()
+        let drained = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable closed = false
+        let active = System.Collections.Generic.HashSet<Guid>()
+
+        /// Signal only after closing, even if the registry was idle earlier.
+        let signal () =
+            if closed && active.Count = 0 then
+                drained.TrySetResult(()) |> ignore
+
+        /// A diagnostic snapshot only. An empty registry does not establish completion until closed.
+        member _.ActiveCount = lock gate (fun () -> active.Count)
+
+        /// A process match without the exact live reservation is insufficient.
+        member _.Running(identity: RecomputeIdentity) = lock gate (fun () -> identity.ProcessId = instance && active.Contains identity.AttemptId)
+
+        /// Reserve before any RecomputeStarted write.
+        member _.TryEnter() =
+            lock gate (fun () ->
+                if closed then
+                    Option.None
+                else
+                    let attempt = Guid.NewGuid()
+                    active.Add attempt |> ignore
+
+                    let release () =
+                        lock gate (fun () ->
+                            active.Remove attempt |> ignore
+                            signal ())
+
+                    Some(new Reservation({ ProcessId = instance; AttemptId = attempt }, release)))
+
+        /// Reject future coordinators, including requests queued before shutdown.
+        member _.Close() =
+            lock gate (fun () ->
+                closed <- true
+                signal ())
+
+        /// Cancellation stops the wait without certifying unfinished work.
+        member this.Complete(save: Guid -> Task, token: System.Threading.CancellationToken) =
+            task {
+                this.Close()
+                do! drained.Task.WaitAsync(token)
+                token.ThrowIfCancellationRequested()
+                do! save instance
+            }
+
+    /// One registry for the entire Grace Server process, never per activation.
+    let registry = Registry()
+
+    /// Fail closed until the server binds its deployment-scoped reader.
+    let mutable confirmed: Guid -> Task<bool> = fun _ -> Task.FromResult false
+
+    /// A missing or malformed identity never authorizes a lookup or restart.
+    let inspect (owner: Registry) (lookup: Guid -> Task<bool>) (identity: RecomputeIdentity option) =
+        task {
+            let unknown = { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+
+            match identity with
+            | Some id when owner.Running id -> return { unknown with RecomputeStatus = RecomputeStatus.Running }
+            | Some id when id.ProcessId <> Guid.Empty && id.AttemptId <> Guid.Empty ->
+                try
+                    let! complete = lookup id.ProcessId
+
+                    if complete then
+                        return
+                            { RecomputeStatus = RecomputeStatus.Restartable; RestartAttemptId = System.Text.Json.Serialization.Skippable.Include id.AttemptId }
+                    else
+                        return unknown
+                with _ ->
+                    return unknown
+            | _ -> return unknown
+        }
+
+    /// Exact format shared by the create-only writer and the bounded reader.
+    type Receipt(scope: string, instance: Guid) =
+        let name = $"recompute-completion/v1/{scope}/{instance:N}.json"
+
+        let body =
+            System.Text.Json.JsonSerializer.Serialize(
+                {| schemaVersion = 1; deploymentScope = scope; processInstanceId = instance; recomputeExecutionEnded = true |}
+            )
+
+        /// Only the expected bytes for this deployment and process are positive evidence.
+        member _.Exists(read: string -> Task<string option>) =
+            task {
+                try
+                    let! actual = read name
+                    return actual = Some body
+                with _ ->
+                    return false
+            }
+
+        /// A duplicate create or lost response needs one exact readback. Never overwrite an existing record.
+        member this.Confirm(create: string -> string -> Task, read) =
+            task {
+                try
+                    do! create name body
+                    return true
+                with _ ->
+                    return! this.Exists read
+            }
 
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
@@ -218,6 +345,7 @@ module PromotionSet =
             Event: PromotionSetEventType
             Metadata: EventMetadata
             BlockedDetails: System.Text.Json.Serialization.Skippable<BlockedDetails>
+            RecomputeIdentity: System.Text.Json.Serialization.Skippable<RecomputeIdentity>
         }
 
         /// Only the original event crosses the actor boundary, including publication and history reads.
@@ -225,7 +353,21 @@ module PromotionSet =
 
     type private RecomputeFailure =
         | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
+        | ReviewNotSaved
         | Failed of reason: string
+
+    /// Check the total time once before starting a step. An expired budget must skip even the first Reference read.
+    let internal hydrateWithinRecomputeBudget
+        (elapsedMilliseconds: int64)
+        (limitMilliseconds: int)
+        (correlationId: CorrelationId)
+        (hydrate: unit -> Task<Result<PromotionSetStep, GraceError>>)
+        =
+        if elapsedMilliseconds > int64 limitMilliseconds then
+            let reason = $"Recompute exceeded total time budget ({elapsedMilliseconds} ms > {limitMilliseconds} ms)."
+            Task.FromResult(Error(GraceError.Create reason correlationId))
+        else
+            hydrate ()
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
@@ -399,6 +541,86 @@ module PromotionSet =
             OursFile: FileVersion option
             TheirsFile: FileVersion option
             IsBinary: bool
+        }
+
+    /// Only the Artifact uses this representation. A reviewer receives the original text.
+    [<RequireQualifiedAccess>]
+    type internal PackedProposal =
+        | Text of utf8Length: int * sha256: string * brotli: byte array
+        | Delete
+
+    /// Store one independent copy of the model's answer, including its exact whitespace.
+    let internal packProposal =
+        function
+        | ConflictProposal.Delete -> PackedProposal.Delete
+        | ConflictProposal.Text content ->
+            let bytes = UTF8Encoding(false, true).GetBytes content
+            use stream = new MemoryStream()
+            use writer = new BrotliStream(stream, CompressionLevel.Optimal, true)
+            writer.Write(bytes, 0, bytes.Length)
+            writer.Close()
+            PackedProposal.Text(bytes.Length, Convert.ToHexString(SHA256.HashData bytes), stream.ToArray())
+
+    /// Reject an incomplete or damaged answer before offering or replaying any of it.
+    let internal unpackProposal =
+        function
+        | PackedProposal.Delete -> ConflictProposal.Delete
+        | PackedProposal.Text(length, hash, data) ->
+            use stream = new MemoryStream(data, false)
+            use reader = new BrotliStream(stream, CompressionMode.Decompress)
+            use decoded = new MemoryStream()
+            let buffer = Array.zeroCreate<byte> 16384
+            let mutable count = reader.Read(buffer, 0, buffer.Length)
+
+            while count > 0 do
+                if decoded.Length + int64 count > int64 length then
+                    invalidOp "Invalid proposal size."
+
+                decoded.Write(buffer, 0, count)
+                count <- reader.Read(buffer, 0, buffer.Length)
+
+            let bytes = decoded.ToArray()
+
+            if bytes.Length <> length || Convert.ToHexString(SHA256.HashData bytes) <> hash then
+                invalidOp "Invalid proposal content."
+
+            ConflictProposal.Text(UTF8Encoding(false, true).GetString bytes)
+
+    /// Record the immutable identity without a storage URI or the source content.
+    type internal ReportFile = { Path: RelativePath; Sha256: string; Blake3: string; Binary: bool }
+
+    /// The final result is identified by the report's applied root and the per-path file, absent for deletion.
+    type internal ReportAnalysis =
+        {
+            FilePath: RelativePath
+            Base: ReportFile option
+            Accumulated: ReportFile option
+            Incoming: ReportFile option
+            Result: ReportFile option
+            ResolutionMethod: ConflictResolutionMethod
+            ProposedResolution: ConflictResolutionOutcome option
+            Packed: PackedProposal option
+        }
+
+    /// The report omits presentation hunks and never stores an uncompressed copy of the answer.
+    let internal storeAnalysis (analysis: ConflictAnalysis) (conflict: StepConflictFile option) (result: FileVersion option) =
+        let identity (version: FileVersion) =
+            { Path = version.RelativePath; Sha256 = version.Sha256Hash; Blake3 = version.Blake3Hash; Binary = version.IsBinary }
+
+        {
+            FilePath = analysis.FilePath
+            Base = conflict |> Option.bind (fun file -> file.BaseFile) |> Option.map identity
+            Accumulated = conflict |> Option.bind (fun file -> file.OursFile) |> Option.map identity
+            Incoming = conflict |> Option.bind (fun file -> file.TheirsFile) |> Option.map identity
+            Result = Option.map identity result
+            ResolutionMethod = analysis.ResolutionMethod
+            ProposedResolution =
+                analysis.ProposedResolution
+                |> Option.map (fun value -> { value with Proposal = System.Text.Json.Serialization.Skippable.Skip })
+            Packed =
+                analysis.ProposedResolution
+                |> Option.bind (fun value -> System.Text.Json.Serialization.Skippable.toOption value.Proposal)
+                |> Option.map packProposal
         }
 
     /// Project version identities without loading file contents or invoking a resolution provider.
@@ -693,10 +915,83 @@ module PromotionSet =
             | PromotionSetEventType.Blocked(reason, artifact) -> Some(item, reason, artifact)
             | _ -> Option.None)
 
+    /// A failed review write reopens the same report under a fresh command ID. Its payload still names its first block.
+    let private reportBlockId (events: seq<StoredPromotionSetEvent>) artifactId fallback =
+        events
+        |> Seq.tryPick (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Blocked(_, Some id) when id = artifactId -> Some item.Metadata.CorrelationId
+            | _ -> Option.None)
+        |> Option.defaultValue fallback
+
     /// Match inspection requests the same way the merge matches manual decisions.
     let private matchesPath requested actual =
         not (String.IsNullOrEmpty requested)
         && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
+
+    /// Keep every reviewed proposal available if another conflict blocks this step again.
+    let internal restoreProposals (outcomes: Dictionary<RelativePath, ConflictResolutionOutcome>) (entries: ConflictEntry list) =
+        for entry in entries do
+            match entry.Analysis |> Option.bind (fun analysis -> analysis.ProposedResolution) with
+            | Some outcome when (System.Text.Json.Serialization.Skippable.toOption outcome.Proposal).IsSome -> outcomes[entry.RelativePath] <- outcome
+            | _ -> ()
+
+    /// Only a new suggestion needs a model. A reviewed file bypasses the automatic confidence threshold.
+    let internal resolveProposal
+        stepId
+        path
+        (reviewed: HashSet<RelativePath>)
+        (outcomes: Dictionary<RelativePath, ConflictResolutionOutcome>)
+        (files: Dictionary<RelativePath, 'file>)
+        (suggest: unit -> Task<Result<ConflictResolutionOutcome, PromotionSetBlockedReason>>)
+        (save: byte array -> Task<Result<'file, unit>>)
+        =
+        task {
+            let accepted = reviewed.Contains path
+
+            let! answer =
+                if accepted then
+                    match outcomes.TryGetValue path with
+                    | true, outcome -> Task.FromResult(Ok { outcome with Accepted = Some true })
+                    | _ -> Task.FromResult(Error(SavedProposalUnavailable stepId))
+                else
+                    suggest ()
+
+            match answer with
+            | Error reason -> return Error reason
+            | Ok outcome ->
+                match System.Text.Json.Serialization.Skippable.toOption outcome.Proposal with
+                | Option.None
+                | Some(ConflictProposal.Text null) -> return Error(SavedProposalUnavailable stepId)
+                | Some proposal ->
+                    outcomes[path] <- outcome
+
+                    let! version =
+                        task {
+                            match proposal with
+                            | ConflictProposal.Delete -> return Ok Option.None
+                            | ConflictProposal.Text text ->
+                                let! result = save (Encoding.UTF8.GetBytes text)
+                                return Result.map Some result
+                        }
+
+                    match version with
+                    | Error() ->
+                        return
+                            Error(
+                                if accepted then
+                                    SavedProposalWriteFailed stepId
+                                else
+                                    ModelResolutionFailed stepId
+                            )
+                    | Ok file ->
+                        if accepted then
+                            match file with
+                            | Some value -> files[path] <- value
+                            | Option.None -> files.Remove path |> ignore
+
+                        return Ok(outcome, file)
+        }
 
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
@@ -744,6 +1039,9 @@ module PromotionSet =
                     Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
+            // InputPromotionsUpdated clears Computing before starting another Recompute.
+            | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing ->
+                Error(GraceError.Create "PromotionSet steps are already computing." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
 
     let private approvalSubject = "promotion"
@@ -964,6 +1262,15 @@ module PromotionSet =
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
         let mutable promotionSetDto = PromotionSetDto.Default
+        let mutable interrupted: (RecomputeIdentity * ReferenceId) option = Option.None
+
+        /// Only a committed start at the event tail may be recovered.
+        let captureStart (item: StoredPromotionSetEvent) =
+            match item.Event with
+            | PromotionSetEventType.RecomputeStarted terminal ->
+                System.Text.Json.Serialization.Skippable.toOption item.RecomputeIdentity
+                |> Option.map (fun id -> id, terminal)
+            | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
         let mutable outcomeUnknown = false
@@ -995,6 +1302,9 @@ module PromotionSet =
         let maxTotalTimeMilliseconds = getIntEnvironmentSetting "grace__promotionset__recompute__max_total_time_ms" 300000
 
         let maxFilesPerStep = getIntEnvironmentSetting "grace__promotionset__recompute__max_files_per_step" 20000
+
+        /// In-process tests can advance this activation's total budget clock without changing process-wide settings.
+        member val internal RecomputeBudgetOverride: (int * (unit -> int64)) option = Option.None with get, set
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1120,13 +1430,70 @@ module PromotionSet =
                 return blob.Value.Content.ToString()
             }
 
+        /// Rebuild the requested comparison only. Missing input content must never hide a saved proposal.
+        member private this.Comparison(id: ArtifactId, entry: ConflictEntry, analysis: ReportAnalysis, token: Threading.CancellationToken) =
+            task {
+                let file (identity: ReportFile) = FileVersion.CreateWithHashes identity.Path identity.Sha256 identity.Blake3 "" identity.Binary 0L
+
+                try
+                    let pair =
+                        {
+                            FilePath = analysis.FilePath
+                            ParentConflict = false
+                            BaseFile = Option.None
+                            OursFile = Option.map file analysis.Accumulated
+                            TheirsFile = Option.map file analysis.Incoming
+                            IsBinary = entry.IsBinary = Some true
+                        }
+
+                    let expected = entryFor pair
+
+                    if
+                        expected.AccumulatedPath <> entry.AccumulatedPath
+                        || expected.IncomingPath <> entry.IncomingPath
+                        || expected.AccumulatedSha256 <> entry.AccumulatedSha256
+                        || expected.IncomingSha256 <> entry.IncomingSha256
+                    then
+                        return []
+                    else
+                        // Keep at most the last inspected path per PromotionSet. The report is always read and scoped first.
+                        let key = struct ("ConflictComparison", promotionSetDto.RepositoryId, promotionSetDto.PromotionSetId)
+
+                        match memoryCache.TryGetValue<ArtifactId * RelativePath * ConflictHunk list>(key) with
+                        | true, (cachedId, path, hunks) when id = cachedId && path = entry.RelativePath -> return hunks
+                        | _ ->
+                            let! repo = (this.GetRepositoryDto()).WaitAsync(token)
+
+                            match! (this.ReadConflictTextPair(repo, pair)).WaitAsync(token) with
+                            | Error _ -> return []
+                            | Ok(ours, theirs) ->
+                                let hunks =
+                                    [
+                                        {
+                                            StartLine = 1
+                                            EndLine = max (ours.Split('\n').Length) (theirs.Split('\n').Length)
+                                            OursContent = ours
+                                            TheirsContent = theirs
+                                        }
+                                    ]
+
+                                if repo.DiffCacheDays > 0.0f then
+                                    memoryCache.Set(key, (id, entry.RelativePath, hunks), TimeSpan.FromDays(float repo.DiffCacheDays))
+                                    |> ignore
+
+                                return hunks
+                with _ ->
+                    return []
+            }
+
         /// Only a scoped, live report for this block can supply proposals or file contents.
         member private this.TryReadReport
             (
                 id,
                 details: BlockedDetails,
                 blockedId,
-                path,
+                includeAnalysis,
+                compareInputs: bool,
                 download: ArtifactMetadata -> Threading.CancellationToken -> Task<string>,
                 token: Threading.CancellationToken
             ) =
@@ -1154,7 +1521,7 @@ module PromotionSet =
                                     stepId: Guid
                                     blockedCorrelationId: string
                                     inventory: ConflictEntry list
-                                    conflicts: ConflictAnalysis list
+                                    conflicts: ReportAnalysis list
                                 |}
                              >(
                                 payload
@@ -1163,7 +1530,7 @@ module PromotionSet =
                         if
                             report.promotionSetId <> promotionSetDto.PromotionSetId
                             || report.stepId <> details.StepId
-                            || report.blockedCorrelationId <> blockedId
+                            || report.blockedCorrelationId <> reportBlockId state.State id blockedId
                             || report.inventory.Length <> details.TotalCount
                             || (report.inventory
                                 |> List.map (fun e -> e.RelativePath)
@@ -1175,21 +1542,50 @@ module PromotionSet =
                         then
                             return Option.None
                         else
-                            let entries =
-                                List.map2
-                                    (fun (entry: ConflictEntry) (analysis: ConflictAnalysis) ->
-                                        if entry.RelativePath <> analysis.FilePath then
-                                            invalidOp "Mismatched conflict analysis."
+                            let entries = ResizeArray<ConflictEntry>()
 
-                                        { entry with
-                                            Proposed = Some analysis.ProposedResolution.IsSome
-                                            Accepted = analysis.ProposedResolution |> Option.bind (fun outcome -> outcome.Accepted)
-                                            Analysis = if matchesPath path entry.RelativePath then Some analysis else Option.None
-                                        })
-                                    report.inventory
-                                    report.conflicts
+                            for entry, stored in List.zip report.inventory report.conflicts do
+                                if entry.RelativePath <> stored.FilePath then
+                                    invalidOp "Mismatched conflict analysis."
 
-                            return Some entries
+                                let selected = includeAnalysis entry.RelativePath
+
+                                let! hunks =
+                                    if selected && compareInputs then
+                                        this.Comparison(id, entry, stored, token)
+                                    else
+                                        Task.FromResult []
+
+                                let analysis =
+                                    if not selected then
+                                        Option.None
+                                    else
+                                        let outcome =
+                                            stored.ProposedResolution
+                                            |> Option.map (fun outcome ->
+                                                { outcome with
+                                                    Proposal =
+                                                        stored.Packed
+                                                        |> Option.map unpackProposal
+                                                        |> System.Text.Json.Serialization.Skippable.ofOption
+                                                })
+
+                                        Some
+                                            {
+                                                FilePath = stored.FilePath
+                                                ResolutionMethod = stored.ResolutionMethod
+                                                ProposedResolution = outcome
+                                                OriginalHunks = hunks
+                                            }
+
+                                entries.Add
+                                    { entry with
+                                        Proposed = Some stored.ProposedResolution.IsSome
+                                        Accepted = stored.ProposedResolution |> Option.bind (fun outcome -> outcome.Accepted)
+                                        Analysis = analysis
+                                    }
+
+                            return Some(List.ofSeq entries)
                     | _ -> return Option.None
                 with _ ->
                     return Option.None
@@ -1209,7 +1605,7 @@ module PromotionSet =
                 else
                     let! report =
                         match artifactId with
-                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path, download, token)
+                        | Some id -> this.TryReadReport(id, details, blockedId, matchesPath request.Path, true, download, token)
                         | _ -> Task.FromResult Option.None
 
                     match report with
@@ -1464,7 +1860,7 @@ module PromotionSet =
             }
 
         /// Reads read conflict text pair content required by the PromotionSet actor workflow.
-        member private this.ReadConflictTextPair(repositoryDto, conflictFile: StepConflictFile) =
+        member private this.ReadConflictTextPair(repositoryDto, conflictFile: StepConflictFile) : Task<Result<string * string, GraceError>> =
             task {
                 let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, this.correlationId)
 
@@ -1538,108 +1934,25 @@ module PromotionSet =
                                         else
                                             "Model-suggested merge proposal."
 
-                                if modelResponse.ShouldDelete then
+                                let proposal =
+                                    if modelResponse.ShouldDelete then
+                                        Some ConflictProposal.Delete
+                                    else
+                                        modelResponse.ProposedContent
+                                        |> Option.filter (isNull >> not)
+                                        |> Option.map ConflictProposal.Text
+
+                                match proposal with
+                                | Option.None -> return Error()
+                                | Some value ->
                                     return
-                                        Ok(
-                                            { ModelResolution = modelResolutionSummary; Confidence = modelResponse.Confidence; Accepted = Option.None },
-                                            Option.None
-                                        )
-                                else
-                                    match modelResponse.ProposedContent with
-                                    | Option.None -> return Error()
-                                    | Some proposedContent ->
-                                        let! overrideFileVersionResult =
-                                            this.CreateOverrideFileVersion(
-                                                conflictFile.FilePath,
-                                                Encoding.UTF8.GetBytes proposedContent,
-                                                repositoryDto,
-                                                metadata
-                                            )
-
-                                        match overrideFileVersionResult with
-                                        | Error _ -> return Error()
-                                        | Ok overrideFileVersion ->
-                                            return
-                                                Ok(
-                                                    { ModelResolution = modelResolutionSummary; Confidence = modelResponse.Confidence; Accepted = Option.None },
-                                                    Option.Some overrideFileVersion
-                                                )
-            }
-
-        /// Builds build conflict analyses data returned by the PromotionSet actor workflow.
-        member private this.BuildConflictAnalyses
-            (
-                repositoryDto,
-                conflictFiles: StepConflictFile list,
-                outcomesByPath: Dictionary<RelativePath, ConflictResolutionOutcome>,
-                resolutionMethodByPath: Dictionary<RelativePath, ConflictResolutionMethod>
-            ) =
-            task {
-                let! conflictTextResults =
-                    conflictFiles
-                    |> List.map (fun conflictFile ->
-                        task {
-                            let! conflictTextResult = this.ReadConflictTextPair(repositoryDto, conflictFile)
-                            return conflictFile, conflictTextResult
-                        })
-                    |> Task.WhenAll
-
-                let firstError =
-                    conflictTextResults
-                    |> Seq.tryPick (fun (_, result) ->
-                        match result with
-                        | Error graceError -> Option.Some graceError
-                        | Ok _ -> Option.None)
-
-                match firstError with
-                | Option.Some graceError -> return Error graceError
-                | Option.None ->
-                    let conflictAnalyses = ResizeArray<ConflictAnalysis>()
-
-                    conflictTextResults
-                    |> Seq.iter (fun (conflictFile, result) ->
-                        match result with
-                        | Error _ -> ()
-                        | Ok(oursContent, theirsContent) ->
-                            let lineCount =
-                                max
-                                    1
-                                    (max
-                                        (if String.IsNullOrEmpty oursContent then 0 else oursContent.Split('\n').Length)
-                                        (if String.IsNullOrEmpty theirsContent then
-                                             0
-                                         else
-                                             theirsContent.Split('\n').Length))
-
-                            let mutable resolvedOutcome = Unchecked.defaultof<ConflictResolutionOutcome>
-
-                            let proposedResolution =
-                                if outcomesByPath.TryGetValue(conflictFile.FilePath, &resolvedOutcome) then
-                                    Option.Some resolvedOutcome
-                                else
-                                    Option.None
-
-                            let mutable resolutionMethod = Unchecked.defaultof<ConflictResolutionMethod>
-
-                            let resolvedMethod =
-                                if resolutionMethodByPath.TryGetValue(conflictFile.FilePath, &resolutionMethod) then
-                                    resolutionMethod
-                                else
-                                    ConflictResolutionMethod.None
-
-                            conflictAnalyses.Add(
-                                {
-                                    FilePath = conflictFile.FilePath
-                                    OriginalHunks =
-                                        [
-                                            { StartLine = 1; EndLine = lineCount; OursContent = oursContent; TheirsContent = theirsContent }
-                                        ]
-                                    ProposedResolution = proposedResolution
-                                    ResolutionMethod = resolvedMethod
-                                }
-                            ))
-
-                    return Ok(conflictAnalyses |> Seq.toList)
+                                        Ok
+                                            {
+                                                ModelResolution = modelResolutionSummary
+                                                Confidence = modelResponse.Confidence
+                                                Accepted = Option.None
+                                                Proposal = System.Text.Json.Serialization.Skippable.Include value
+                                            }
             }
 
         /// Saves the DirectoryVersions the merged files need, reusing any with the same content, and returns the root's ID.
@@ -1886,6 +2199,7 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 conflictResolutionPolicy: ConflictResolutionPolicy,
                 manualDecisionsForStep: ConflictResolutionDecision list option,
+                savedReport: Lazy<Task<ConflictEntry list option>>,
                 repositoryDto,
                 metadata: EventMetadata
             ) =
@@ -1966,7 +2280,28 @@ module PromotionSet =
                                         else
                                             StepConflictStatus.NoConflicts
 
-                                    return Ok(appliedDirectoryVersionId, status, Option.None)
+                                    if choseVersion then
+                                        let! report =
+                                            this.CreateConflictArtifact(
+                                                step,
+                                                "Reviewer chose existing versions.",
+                                                Option.None,
+                                                computedAgainstBaseDirectoryVersionId,
+                                                metadata,
+                                                manualDecisionsForStep,
+                                                [],
+                                                Dictionary(),
+                                                Dictionary(),
+                                                mergedFilesByPath,
+                                                Some appliedDirectoryVersionId
+                                            )
+
+                                        if report.IsNone then
+                                            return Error ReviewNotSaved
+                                        else
+                                            return Ok(appliedDirectoryVersionId, status, report)
+                                    else
+                                        return Ok(appliedDirectoryVersionId, status, Option.None)
                                 | Error graceError -> return Error(Failed graceError.Error)
                             | Ok(mergedFilesByPath, conflicts) ->
                                 let acceptedDecisionsByPath = Dictionary<RelativePath, ConflictResolutionDecision>(StringComparer.OrdinalIgnoreCase)
@@ -1975,18 +2310,28 @@ module PromotionSet =
                                 let resolutionMethodByPath = Dictionary<RelativePath, ConflictResolutionMethod>(StringComparer.OrdinalIgnoreCase)
                                 let modelResolvedFilesByPath = Dictionary<RelativePath, FileVersion option>(StringComparer.OrdinalIgnoreCase)
                                 let decisions = manualDecisionsForStep |> Option.defaultValue []
-                                let mutable decisionIndex = 0
 
-                                while decisionIndex < decisions.Length do
-                                    let decision = decisions[decisionIndex]
+                                if manualDecisionsForStep.IsSome then
+                                    let! entries = savedReport.Value
+                                    let previous = Option.defaultValue [] entries
+                                    restoreProposals outcomesByPath previous
 
+                                    for entry in previous do
+                                        match entry.Analysis with
+                                        | Some analysis when outcomesByPath.ContainsKey entry.RelativePath ->
+                                            resolutionMethodByPath[entry.RelativePath] <- analysis.ResolutionMethod
+                                        | _ -> ()
+
+                                let rejectedPaths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
+
+                                for decision in decisions do
                                     if decision.Accepted then
                                         acceptedDecisionsByPath[normalizeFilePath decision.FilePath] <- decision
-
-                                    decisionIndex <- decisionIndex + 1
+                                    elif not (String.IsNullOrWhiteSpace decision.FilePath) then
+                                        rejectedPaths.Add(normalizeFilePath decision.FilePath) |> ignore
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
-                                let conflictsNeedingModel = ResizeArray<StepConflictFile>()
+                                let conflictsNeedingProposal = ResizeArray<StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
                                 let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
@@ -1998,7 +2343,10 @@ module PromotionSet =
                                     let normalizedFilePath = normalizeFilePath conflictFile.FilePath
                                     let mutable acceptedDecision = Unchecked.defaultof<ConflictResolutionDecision>
 
-                                    if acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
+                                    // Only decisions for this computation can prevent a new model proposal.
+                                    if rejectedPaths.Contains normalizedFilePath then
+                                        blockedReason <- Some(ProposalRejected(step.StepId, conflictFile.FilePath))
+                                    elif acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
                                         match acceptedDecision.OverrideContentArtifactId with
                                         | Option.Some artifactId ->
                                             let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
@@ -2017,6 +2365,7 @@ module PromotionSet =
                                                     outcomesByPath[conflictFile.FilePath] <-
                                                         {
                                                             ModelResolution = "Manual override artifact accepted."
+                                                            Proposal = System.Text.Json.Serialization.Skippable.Skip
                                                             Confidence = 1.0
                                                             Accepted = Option.Some true
                                                         }
@@ -2028,12 +2377,12 @@ module PromotionSet =
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath) |> ignore
 
-                                                conflictsNeedingModel.Add(conflictFile)
+                                                conflictsNeedingProposal.Add(conflictFile)
                                     else
                                         unresolvedConflicts.Add(conflictFile)
 
                                         if not conflictFile.IsBinary then
-                                            conflictsNeedingModel.Add(conflictFile)
+                                            conflictsNeedingProposal.Add(conflictFile)
 
                                     conflictIndex <- conflictIndex + 1
 
@@ -2056,32 +2405,43 @@ module PromotionSet =
                                         | ConflictResolutionPolicy.NoConflicts _ -> blockedReason <- Option.Some(ConflictsNotAllowedByPolicy step.StepId)
                                         | ConflictResolutionPolicy.ConflictsAllowed _ -> ()
 
-                                    if blockedReason.IsNone && conflictsNeedingModel.Count > 0 then
-                                        let mutable modelIndex = 0
+                                    if blockedReason.IsNone && conflictsNeedingProposal.Count > 0 then
+                                        let mutable proposalIndex = 0
 
-                                        while modelIndex < conflictsNeedingModel.Count && blockedReason.IsNone do
-                                            let conflictFile = conflictsNeedingModel[modelIndex]
+                                        while proposalIndex < conflictsNeedingProposal.Count && blockedReason.IsNone do
+                                            let conflictFile = conflictsNeedingProposal[proposalIndex]
 
-                                            let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                            let save bytes =
+                                                task {
+                                                    let! result = this.CreateOverrideFileVersion(conflictFile.FilePath, bytes, repositoryDto, metadata)
+                                                    return result |> Result.mapError ignore
+                                                }
 
-                                            match modelResolutionResult with
-                                            | Error() -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
-                                            | Ok(modelOutcome, resolvedFileVersion) ->
-                                                outcomesByPath[conflictFile.FilePath] <- modelOutcome
-                                                modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion
+                                            let suggest () =
+                                                task {
+                                                    let! result = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
+                                                    return result |> Result.mapError (fun () -> ModelResolutionFailed step.StepId)
+                                                }
 
-                                                if manualAcceptedWithoutOverride.Contains(conflictFile.FilePath) then
-                                                    outcomesByPath[conflictFile.FilePath] <- { modelOutcome with Accepted = Option.Some true }
-
+                                            match!
+                                                resolveProposal
+                                                    step.StepId
+                                                    conflictFile.FilePath
+                                                    manualAcceptedWithoutOverride
+                                                    outcomesByPath
+                                                    mergedFilesByPath
+                                                    suggest
+                                                    save
+                                            with
+                                            | Error reason -> blockedReason <- Some reason
+                                            | Ok(_, version) ->
+                                                if manualAcceptedWithoutOverride.Contains conflictFile.FilePath then
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ManualOverride
-
-                                                    match resolvedFileVersion with
-                                                    | Option.Some fileVersion -> mergedFilesByPath[conflictFile.FilePath] <- fileVersion
-                                                    | Option.None -> mergedFilesByPath.Remove(conflictFile.FilePath) |> ignore
                                                 else
+                                                    modelResolvedFilesByPath[conflictFile.FilePath] <- version
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ModelSuggested
 
-                                            modelIndex <- modelIndex + 1
+                                            proposalIndex <- proposalIndex + 1
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
@@ -2121,10 +2481,7 @@ module PromotionSet =
 
                                     let conflictFilesForArtifact = conflicts |> Seq.toList
 
-                                    let! conflictAnalysesResult =
-                                        this.BuildConflictAnalyses(repositoryDto, conflictFilesForArtifact, outcomesByPath, resolutionMethodByPath)
-
-                                    // Report preparation is optional once the step is known to be blocked.
+                                    // A manual decision must be recorded before replacing the block.
                                     let blocked reason artifactId =
                                         let details =
                                             {
@@ -2142,70 +2499,64 @@ module PromotionSet =
 
                                         Error(Blocked(reason, artifactId, details))
 
-                                    match conflictAnalysesResult with
-                                    | Error graceError ->
-                                        match blockedReason with
-                                        | Option.Some reason ->
-                                            // The read error includes the private path and may carry provider diagnostics.
-                                            log.LogWarning(
-                                                "Failed to read inputs for the conflict report for PromotionSetId {PromotionSetId}; CorrelationId {CorrelationId}. Saving Blocked without an Artifact.",
-                                                promotionSetDto.PromotionSetId,
-                                                metadata.CorrelationId
-                                            )
+                                    let saveReport reason appliedId =
+                                        this.CreateConflictArtifact(
+                                            step,
+                                            reason,
+                                            confidence,
+                                            computedAgainstBaseDirectoryVersionId,
+                                            metadata,
+                                            manualDecisionsForStep,
+                                            conflictFilesForArtifact,
+                                            outcomesByPath,
+                                            resolutionMethodByPath,
+                                            mergedFilesByPath,
+                                            appliedId
+                                        )
 
-                                            return blocked reason Option.None
-                                        | Option.None -> return Error(Failed graceError.Error)
-                                    | Ok conflictAnalyses ->
-                                        match blockedReason with
-                                        | Option.Some reason ->
-                                            let! artifactId =
-                                                this.CreateConflictArtifact(
-                                                    step,
-                                                    reason.Message,
-                                                    confidence,
-                                                    computedAgainstBaseDirectoryVersionId,
-                                                    metadata,
-                                                    manualDecisionsForStep,
-                                                    Option.Some conflictAnalyses,
-                                                    inventory = (conflictFilesForArtifact |> List.map entryFor)
-                                                )
+                                    match blockedReason with
+                                    | Some reason ->
+                                        let! artifactId = saveReport reason.Message Option.None
 
+                                        // A binary acceptance without content is invalid. With no earlier report to protect,
+                                        // preserve the actionable refusal and the newly verified input roots for the retry.
+                                        if reason = BinaryConflictRequiresOverrideContent && artifactId.IsNone then
+                                            match latestBlock state.State with
+                                            | Some(_, _, Some _) -> return Error ReviewNotSaved
+                                            | _ -> return blocked reason Option.None
+                                        elif manualDecisionsForStep.IsSome && artifactId.IsNone then
+                                            return Error ReviewNotSaved
+                                        else
                                             return blocked reason artifactId
-                                        | Option.None ->
-                                            let resolutionReason =
-                                                if appliedByPolicy && confidence.IsSome then
-                                                    sprintf "Conflicts auto-resolved by policy at confidence %.2f." confidence.Value
-                                                elif manualAcceptedWithoutOverride.Count > 0 then
-                                                    "Conflicts resolved through manual review decisions."
-                                                else
-                                                    "Conflicts resolved."
+                                    | Option.None ->
+                                        let resolutionReason =
+                                            if appliedByPolicy && confidence.IsSome then
+                                                sprintf "Conflicts auto-resolved by policy at confidence %.2f." confidence.Value
+                                            elif manualDecisionsForStep.IsSome then
+                                                "Conflicts resolved through manual review decisions."
+                                            else
+                                                "Conflicts resolved."
 
-                                            let! conflictArtifactId =
-                                                this.CreateConflictArtifact(
-                                                    step,
-                                                    resolutionReason,
-                                                    confidence,
-                                                    computedAgainstBaseDirectoryVersionId,
-                                                    metadata,
-                                                    manualDecisionsForStep,
-                                                    Option.Some conflictAnalyses
-                                                )
+                                        match!
+                                            this.MaterializeMergedDirectoryVersion(
+                                                repositoryDto,
+                                                step,
+                                                treesInMemory,
+                                                baseSnapshot,
+                                                oursSnapshot,
+                                                theirsSnapshot,
+                                                mergedFilesByPath,
+                                                metadata
+                                            )
+                                        with
+                                        | Ok appliedDirectoryVersionId ->
+                                            let! artifactId = saveReport resolutionReason (Some appliedDirectoryVersionId)
 
-                                            match!
-                                                this.MaterializeMergedDirectoryVersion(
-                                                    repositoryDto,
-                                                    step,
-                                                    treesInMemory,
-                                                    baseSnapshot,
-                                                    oursSnapshot,
-                                                    theirsSnapshot,
-                                                    mergedFilesByPath,
-                                                    metadata
-                                                )
-                                            with
-                                            | Ok appliedDirectoryVersionId ->
-                                                return Ok(appliedDirectoryVersionId, StepConflictStatus.AutoResolved, conflictArtifactId)
-                                            | Error graceError -> return Error(Failed graceError.Error)
+                                            if manualDecisionsForStep.IsSome && artifactId.IsNone then
+                                                return Error ReviewNotSaved
+                                            else
+                                                return Ok(appliedDirectoryVersionId, StepConflictStatus.AutoResolved, artifactId)
+                                        | Error graceError -> return Error(Failed graceError.Error)
             }
 
         /// Stores a step's conflict report as an Artifact: its metadata, then its payload. Returns the ArtifactId only when
@@ -2218,26 +2569,37 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 metadata: EventMetadata,
                 manualDecisions: ConflictResolutionDecision list option,
-                conflictAnalyses: ConflictAnalysis list option,
-                ?inventory: ConflictEntry list
-            ) =
+                files: StepConflictFile list,
+                outcomes: Dictionary<RelativePath, ConflictResolutionOutcome>,
+                methods: Dictionary<RelativePath, ConflictResolutionMethod>,
+                merged: Dictionary<RelativePath, FileVersion>,
+                appliedId: DirectoryVersionId option
+            ) : Task<ArtifactId option> =
             task {
                 try
-                    let defaultConflictAnalysis: ConflictAnalysis =
-                        {
-                            FilePath = "__step__"
-                            OriginalHunks =
-                                [
-                                    {
-                                        StartLine = 1
-                                        EndLine = 1
-                                        OursContent = $"{computedAgainstBaseDirectoryVersionId}"
-                                        TheirsContent = $"{step.OriginalPromotion.DirectoryVersionId}"
-                                    }
-                                ]
-                            ProposedResolution = Option.None
-                            ResolutionMethod = ConflictResolutionMethod.None
-                        }
+                    let reviewed = manualDecisions |> Option.bind (fun _ -> latestBlock state.State)
+
+                    let analyses =
+                        files
+                        |> List.map (fun file ->
+                            let path = file.FilePath
+
+                            let outcome =
+                                match outcomes.TryGetValue path with
+                                | true, value -> Some value
+                                | _ -> Option.None
+
+                            let method =
+                                match methods.TryGetValue path with
+                                | true, value -> value
+                                | _ -> ConflictResolutionMethod.None
+
+                            let result =
+                                match appliedId, merged.TryGetValue path with
+                                | Some _, (true, value) -> Some value
+                                | _ -> Option.None
+
+                            storeAnalysis { FilePath = path; OriginalHunks = []; ProposedResolution = outcome; ResolutionMethod = method } (Some file) result)
 
                     let report =
                         {|
@@ -2250,9 +2612,14 @@ module PromotionSet =
                             computedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
                             originalBaseDirectoryVersionId = step.OriginalBaseDirectoryVersionId
                             originalPromotionDirectoryVersionId = step.OriginalPromotion.DirectoryVersionId
-                            inventory = inventory
-                            blockedCorrelationId = inventory |> Option.map (fun _ -> metadata.CorrelationId)
-                            conflicts = conflictAnalyses |> Option.defaultValue [ defaultConflictAnalysis ]
+                            inventory = files |> List.map entryFor
+                            blockedCorrelationId = if appliedId.IsNone then Some metadata.CorrelationId else Option.None
+                            reviewedReportId = reviewed |> Option.bind (fun (_, _, id) -> id)
+                            reviewedBlockId = reviewed |> Option.map (fun (event, _, _) -> event.Metadata.CorrelationId)
+                            reviewer = reviewed |> Option.map (fun _ -> metadata.Principal)
+                            correlationId = metadata.CorrelationId
+                            appliedDirectoryVersionId = appliedId
+                            conflicts = analyses
                             manualDecisions =
                                 (manualDecisions
                                  |> Option.defaultValue []
@@ -2262,6 +2629,20 @@ module PromotionSet =
                                          accepted = decision.Accepted
                                          overrideContentArtifactId = decision.OverrideContentArtifactId
                                          selectedVersion = decision.SelectedVersion
+                                         resultFile =
+                                             if appliedId.IsNone || String.IsNullOrWhiteSpace decision.FilePath then
+                                                 Option.None
+                                             else
+                                                 match merged.TryGetValue(normalizeFilePath decision.FilePath) with
+                                                 | true, file ->
+                                                     Some
+                                                         {
+                                                             Path = file.RelativePath
+                                                             Sha256 = file.Sha256Hash
+                                                             Blake3 = file.Blake3Hash
+                                                             Binary = file.IsBinary
+                                                         }
+                                                 | _ -> Option.None
                                      |}))
                         |}
 
@@ -2279,7 +2660,7 @@ module PromotionSet =
                             RepositoryId = promotionSetDto.RepositoryId
                             ArtifactType = ArtifactType.ConflictReport
                             MimeType = "application/json"
-                            Size = int64 reportJson.Length
+                            Size = int64 (Encoding.UTF8.GetByteCount reportJson)
                             BlobPath = blobPath
                             CreatedAt = getCurrentInstant ()
                             CreatedBy = UserId metadata.Principal
@@ -2339,6 +2720,7 @@ module PromotionSet =
 
             // Replay the same stored events used by the live projection.
             promotionSetDto <- state.State |> Seq.fold projectEvent promotionSetDto
+            interrupted <- state.State |> Seq.tryLast |> Option.bind captureStart
 
             committedTerminal <- appliedReference state.State
             Task.CompletedTask
@@ -2381,7 +2763,7 @@ module PromotionSet =
         member private this.RetireActivation() = this.DeactivateOnIdle()
 
         /// Persists a PromotionSet event before updating the projection and publishing it.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails) =
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails, ?identity: RecomputeIdentity) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
                 let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
@@ -2396,6 +2778,7 @@ module PromotionSet =
                             Event = normalizedEvent.Event
                             Metadata = normalizedMetadata
                             BlockedDetails = System.Text.Json.Serialization.Skippable.ofOption details
+                            RecomputeIdentity = System.Text.Json.Serialization.Skippable.ofOption identity
                         }
                     )
 
@@ -2409,6 +2792,7 @@ module PromotionSet =
                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
 
                     promotionSetDto <- projectEvent promotionSetDto events[index]
+                    interrupted <- captureStart events[index]
 
                     match normalizedEvent.Event with
                     | PromotionSetEventType.Applied id -> committedTerminal <- Some id
@@ -2508,10 +2892,26 @@ module PromotionSet =
                                     Ok())
             }
 
-        /// Coordinates recompute steps logic for the PromotionSet actor.
+        /// Keep admission until every coordinator continuation, including failure handling, returns.
         member private this.RecomputeSteps
             (metadata: EventMetadata, reason: string option, manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option)
             =
+            task {
+                match RecomputeCompletion.registry.TryEnter() with
+                | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, metadata.CorrelationId)
+                | Some reservation ->
+                    use admission = reservation
+                    return! this.RunRecompute(metadata, reason, manualResolution, admission.Identity)
+            }
+
+        /// Compute under the reservation shared by all four entry points.
+        member private this.RunRecompute
+            (
+                metadata: EventMetadata,
+                reason: string option,
+                manualResolution: (PromotionSetStepId * ConflictResolutionDecision list) option,
+                identity: RecomputeIdentity
+            ) =
             task {
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
@@ -2521,10 +2921,35 @@ module PromotionSet =
                     | Some(currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
                         // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
+                        let inspectedBlock = latestBlock state.State
+
+                        let savedReport =
+                            lazy
+                                (task {
+                                    match inspectedBlock with
+                                    | Some(item, _, Some id) ->
+                                        match System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails with
+                                        | Some details ->
+                                            use deadline = new Threading.CancellationTokenSource(min 30000 maxStepTimeMilliseconds)
+
+                                            return!
+                                                this.TryReadReport(
+                                                    id,
+                                                    details,
+                                                    item.Metadata.CorrelationId,
+                                                    (fun _ -> true),
+                                                    false,
+                                                    this.DownloadReport,
+                                                    deadline.Token
+                                                )
+                                        | _ -> return Option.None
+                                    | _ -> return Option.None
+                                })
+
                         let inspectedInputs =
                             match manualResolution with
                             | Some(stepId, _) when promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some currentTerminalReferenceId ->
-                                latestBlock state.State
+                                inspectedBlock
                                 |> Option.bind (fun (item, _, _) -> System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails)
                                 |> Option.filter (fun details -> details.StepId = stepId)
                                 |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
@@ -2556,11 +2981,32 @@ module PromotionSet =
                                             this.CheckVersionChoices(inspectedInputs, decisions, inspectedTrees)
                                         | _ -> Task.FromResult(Ok())
 
+                                    // A named report that cannot be read should remain available for retry.
+                                    // With no report, let recomputation check the current inputs and classify binary or text conflicts.
+                                    let! validation =
+                                        match validation, manualResolution, inspectedBlock with
+                                        | Ok(), Some(stepId, decisions), Some(_, _, Some _) when
+                                            inspectedInputs.IsSome
+                                            && (decisions
+                                                |> List.exists (fun d ->
+                                                    d.Accepted
+                                                    && d.OverrideContentArtifactId.IsNone
+                                                    && (System.Text.Json.Serialization.Skippable.toOption d.SelectedVersion).IsNone))
+                                            ->
+                                            task {
+                                                let! entries = savedReport.Value
+                                                return if entries.IsSome then Ok() else Error (SavedProposalUnavailable stepId).Message
+                                            }
+                                        | _ -> Task.FromResult validation
+
                                     match validation with
                                     | Error message -> return this.BuildError(message, metadata.CorrelationId)
                                     | Ok() ->
                                         return!
-                                            this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata }
+                                            this.ApplyEvent(
+                                                { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata },
+                                                identity = identity
+                                            )
                                 }
 
                             match! beginRecompute with
@@ -2590,17 +3036,17 @@ module PromotionSet =
                                             Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
 
                                     while index < orderedSteps.Length && recomputeFailure.IsNone do
-                                        if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
-                                            recomputeFailure <-
-                                                Option.Some(
-                                                    Failed(
-                                                        $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
-                                                    )
-                                                )
+                                        let struct (limitMilliseconds, elapsedMilliseconds) =
+                                            match this.RecomputeBudgetOverride with
+                                            | Some(limit, elapsed) -> struct (limit, elapsed ())
+                                            | Option.None -> struct (maxTotalTimeMilliseconds, recomputeStopwatch.ElapsedMilliseconds)
 
                                         let currentStep = orderedSteps[index]
                                         let stepStopwatch = Stopwatch.StartNew()
-                                        let! hydratedStepResult = this.HydrateStepProvenance currentStep
+
+                                        let! hydratedStepResult =
+                                            hydrateWithinRecomputeBudget elapsedMilliseconds limitMilliseconds metadata.CorrelationId (fun () ->
+                                                this.HydrateStepProvenance currentStep)
 
                                         match hydratedStepResult with
                                         | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
@@ -2642,6 +3088,7 @@ module PromotionSet =
                                                         computedAgainstBaseDirectoryVersionId,
                                                         conflictResolutionPolicy,
                                                         manualDecisionsForStep,
+                                                        savedReport,
                                                         repositoryDto,
                                                         metadata
                                                     )
@@ -2704,6 +3151,24 @@ module PromotionSet =
                                             )
                                     | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
                                     | Error graceError -> return Error graceError
+                                | Some ReviewNotSaved ->
+                                    // Keep the inspected input identities and report. A retry gets a fresh block ID.
+                                    match inspectedBlock with
+                                    | Some(previous, reason, report) ->
+                                        match!
+                                            this.ApplyEvent(
+                                                { Event = PromotionSetEventType.Blocked(reason, report); Metadata = metadata },
+                                                ?details = System.Text.Json.Serialization.Skippable.toOption previous.BlockedDetails
+                                            )
+                                        with
+                                        | Ok _ ->
+                                            return
+                                                this.BuildError(
+                                                    "Grace could not save the review. Inspect the blocked step and retry your decisions.",
+                                                    metadata.CorrelationId
+                                                )
+                                        | Error error -> return Error error
+                                    | _ -> return this.BuildError("Grace could not save the review.", metadata.CorrelationId)
                                 | Option.Some(Failed reasonText) ->
                                     match!
                                         this.ApplyEvent
@@ -2894,7 +3359,7 @@ module PromotionSet =
                                 (GraceError.Create
                                     "Approval policy is invalid for apply because RequiredResponder is blank or policy identity is invalid."
                                     metadata.CorrelationId)
-                                    .enhance("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Error(MultipleMatchingApprovalPolicies matchingPolicies) ->
                         let summary =
@@ -2912,7 +3377,7 @@ module PromotionSet =
                                     "Multiple enabled approval policies match promotion apply scope; apply requires exactly one."
                                     metadata.CorrelationId)
                                     .enhance("ApprovalPolicyCount", matchingPolicies.Length))
-                                    .enhance("ApprovalSummary", summary)
+                                |> withApprovalSummary summary
                             )
                     | Ok Option.None ->
                         return
@@ -2957,7 +3422,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval request is not valid for the current apply attempt." metadata.CorrelationId)
-                                        .enhance("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request when request.Status = ApprovalRequestStatus.Approved && expirationIsValid now request ->
                             return Ok(approvalSummary promotionSetDto policy (Option.Some request) PromotionSetApprovalState.Approved Option.None)
@@ -2973,7 +3438,7 @@ module PromotionSet =
                             return
                                 Error(
                                     (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                        .enhance("ApprovalSummary", summary)
+                                    |> withApprovalSummary summary
                                 )
                         | Option.Some request ->
                             /// Coordinates state logic for the PromotionSet actor.
@@ -2988,7 +3453,11 @@ module PromotionSet =
 
                             let summary = approvalSummary promotionSetDto policy (Option.Some request) state (Option.Some message)
 
-                            return Error((GraceError.Create message metadata.CorrelationId).enhance("ApprovalSummary", summary))
+                            return
+                                Error(
+                                    (GraceError.Create message metadata.CorrelationId)
+                                    |> withApprovalSummary summary
+                                )
                         | Option.None ->
                             match! this.CreatePendingApprovalRequest({ requestTemplate with ApprovalRequestId = approvalRequestId }, metadata) with
                             | Error graceError -> return Error graceError
@@ -3004,7 +3473,7 @@ module PromotionSet =
                                 return
                                     Error(
                                         (GraceError.Create "Approval is required before apply can continue." metadata.CorrelationId)
-                                            .enhance("ApprovalSummary", summary)
+                                        |> withApprovalSummary summary
                                     )
             }
 
@@ -3227,7 +3696,32 @@ module PromotionSet =
                         | _ -> ()
             }
 
+        /// Never expose the process identity or an uncommitted attempt.
+        member private _.InspectRecovery() =
+            task {
+                if promotionSetDto.StepsComputationStatus <> StepsComputationStatus.Computing then
+                    return { RecomputeStatus = RecomputeStatus.NotComputing; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+                else
+                    let snapshot = interrupted
+                    let! result = RecomputeCompletion.inspect RecomputeCompletion.registry RecomputeCompletion.confirmed (snapshot |> Option.map fst)
+
+                    if outcomeUnknown || snapshot <> interrupted then
+                        return { RecomputeStatus = RecomputeStatus.Unconfirmed; RestartAttemptId = System.Text.Json.Serialization.Skippable.Skip }
+                    else
+                        return result
+            }
+
         interface IPromotionSetActor with
+            member this.RecomputeStatus() = this.InspectRecovery()
+
+            /// Input replacement and conflict resolution can own a live reservation outside Admit.
+            /// Refuse before queuing a self-call behind a coordinator whose final save may retire this activation.
+            member this.RestartRecompute expected metadata =
+                match interrupted with
+                | Some(identity, _) when RecomputeCompletion.registry.Running identity ->
+                    Task.FromResult(Error(GraceError.Create OperationInProgress metadata.CorrelationId))
+                | _ -> this.Admit(PromotionSetCommand.RestartRecompute expected, metadata)
+
             /// Only the projection changes after a successful write. Leave the active correlation alone.
             member _.GetForOperation() = Task.FromResult promotionSetDto
 
@@ -3496,6 +3990,32 @@ module PromotionSet =
                                     result
                                     |> Result.map (fun returnValue -> returnValue.enhance (nameof ReferenceId, referenceId))
                             | _ -> return result
+                        | PromotionSetCommand.RestartRecompute expected ->
+                            match interrupted with
+                            | Some(identity, terminal) when identity.AttemptId = expected && not outcomeUnknown && committedTerminal.IsNone ->
+                                let! evidence = this.InspectRecovery()
+
+                                if
+                                    System.Text.Json.Serialization.Skippable.toOption evidence.RestartAttemptId
+                                    <> Some expected
+                                then
+                                    return this.BuildError("Recompute termination is unconfirmed.", eventMetadata.CorrelationId)
+                                else
+                                    match RecomputeCompletion.registry.TryEnter() with
+                                    | Option.None -> return this.BuildError(RecomputeCompletion.Stopping, eventMetadata.CorrelationId)
+                                    | Some reservation ->
+                                        use admission = reservation
+
+                                        match!
+                                            this.ApplyEvent
+                                                {
+                                                    Event = PromotionSetEventType.RecomputeFailed("Interrupted before completion.", terminal)
+                                                    Metadata = eventMetadata
+                                                }
+                                        with
+                                        | Error e -> return Error e
+                                        | Ok _ -> return! this.RunRecompute(eventMetadata, Option.None, Option.None, admission.Identity)
+                            | _ -> return this.BuildError("The interrupted Recompute attempt is no longer current.", eventMetadata.CorrelationId)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts(stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))

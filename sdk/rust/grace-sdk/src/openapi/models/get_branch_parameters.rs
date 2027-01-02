@@ -44,6 +44,9 @@ pub struct GetBranchParameters {
     /// Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
     #[serde(rename = "IncludeDeleted", skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
+    /// Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.
+    #[serde(rename = "IncludeSwitchSaveProtection", skip_serializing_if = "Option::is_none")]
+    pub include_switch_save_protection: Option<bool>,
 }
 
 impl GetBranchParameters {
@@ -63,6 +66,7 @@ impl GetBranchParameters {
             sha256_hash: None,
             reference_id: None,
             include_deleted: None,
+            include_switch_save_protection: None,
         }
     }
 }

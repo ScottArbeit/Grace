@@ -36,18 +36,6 @@ module Organization =
         with ex ->
             raise (ConfigurationWriteFailure ex)
 
-    /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type CommonParameters() =
-        inherit ParameterBase()
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OwnerName: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationId: string = String.Empty with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public OrganizationName: string = String.Empty with get, set
-
     /// Defines the options parsed by the organization command handlers.
     module private Options =
         let ownerId =
@@ -153,9 +141,10 @@ module Organization =
         if doNotSwitch then
             Ok()
         else
-            match Grace.CLI.Command.Owner.getReturnedId (nameof OwnerId) request.OwnerId returnValue,
-                  Grace.CLI.Command.Owner.getReturnedId (nameof OrganizationId) request.OrganizationId returnValue
-                with
+            match
+                Grace.CLI.Command.Owner.getReturnedId (nameof OwnerId) request.OwnerId returnValue,
+                Grace.CLI.Command.Owner.getReturnedId (nameof OrganizationId) request.OrganizationId returnValue
+            with
             | Error message, _
             | _, Error message -> Error message
             | Ok ownerId, Ok organizationId ->
@@ -216,7 +205,7 @@ module Organization =
                             let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
                             match saveCreatedOrganization doNotSwitch Current updateConfigurationForCommand parameters returnValue with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
                         | Error _ -> ()
 
@@ -235,8 +224,13 @@ module Organization =
 
     // Get subcommand
     /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-    type Get() =
+    type Get
+        internal (send: Parameters.Organization.GetOrganizationParameters -> System.Threading.Tasks.Task<GraceResult<Grace.Types.Organization.OrganizationDto>>)
+        =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = Get(fun parameters -> Grace.SDK.Organization.Get(parameters))
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -267,7 +261,7 @@ module Organization =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! result = Organization.Get(parameters)
+                                            let! result = send parameters
                                             t0.Increment(100.0)
                                             return result
                                         })
@@ -280,7 +274,7 @@ module Organization =
                                 return Ok graceReturnValue |> renderOutput parseResult
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                         else
-                            let! result = Organization.Get(parameters)
+                            let! result = send parameters
 
                             match result with
                             | Ok graceReturnValue ->

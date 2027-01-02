@@ -45,15 +45,7 @@ type PermissionUnavailableTests() =
         let context = DefaultHttpContext()
         context.Response.Body <- new MemoryStream()
 
-        context.User <-
-            ClaimsPrincipal(
-                ClaimsIdentity(
-                    [
-                        Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId)
-                    ],
-                    "test"
-                )
-            )
+        context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, principal.PrincipalId) ], "test"))
 
         match body with
         | Some json ->
@@ -100,9 +92,7 @@ type PermissionUnavailableTests() =
         }
 
     /// Marks that the protected handler ran.
-    let reached: HttpHandler =
-        setStatusCode StatusCodes.Status200OK
-        >=> text "reached"
+    let reached: HttpHandler = setStatusCode StatusCodes.Status200OK >=> text "reached"
 
     /// A repository resource, as a route would resolve it from the request.
     let repository repositoryId = Resource.Repository(ownerId, organizationId, repositoryId)
@@ -111,21 +101,11 @@ type PermissionUnavailableTests() =
     let errorText (body: string) =
         use document = JsonDocument.Parse body
 
-        document
-            .RootElement
-            .GetProperty("Error")
-            .GetString()
+        document.RootElement.GetProperty("Error").GetString()
 
     /// Drops the one field that differs between two otherwise identical answers: when the error was created.
     let withoutEventTime (body: string) =
-        let node =
-            System
-                .Text
-                .Json
-                .Nodes
-                .JsonNode
-                .Parse(body)
-                .AsObject()
+        let node = System.Text.Json.Nodes.JsonNode.Parse(body).AsObject()
 
         node.Remove("EventTime") |> ignore
         node.ToJsonString()
@@ -143,13 +123,7 @@ type PermissionUnavailableTests() =
 
         match helper with
         | "requiresPermission" -> AuthorizationMiddleware.requiresPermission Operation.RepositoryRead fromContext
-        | "requiresAnyPermission" ->
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.RepositoryRead
-                    Operation.RepositoryWrite
-                ]
-                fromContext
+        | "requiresAnyPermission" -> AuthorizationMiddleware.requiresAnyPermission [ Operation.RepositoryRead; Operation.RepositoryWrite ] fromContext
         | "requiresPermissions" -> AuthorizationMiddleware.requiresPermissions Operation.RepositoryRead (fun _ -> Task.FromResult [ resource; resource ])
         | "requiresPermissionResolved" -> AuthorizationMiddleware.requiresPermissionResolved (fun _ -> Task.FromResult(Ok(Operation.RepositoryRead, resource)))
         | "requiresPermissionResolvedOptional" ->
@@ -177,9 +151,7 @@ type PermissionUnavailableTests() =
     [<TestCase("requiresPermissionResolvedOptional")>]
     member _.``a route answers 503 when its permission check cannot run and not-found when it is denied``(helper: string) =
         task {
-            let route =
-                middleware helper (repository hiddenRepositoryId)
-                >=> reached
+            let route = middleware helper (repository hiddenRepositoryId) >=> reached
 
             let! unavailable = run route (createContext true None)
             assertUnavailable unavailable
@@ -195,7 +167,7 @@ type PermissionUnavailableTests() =
     member _.TreeReadReportsPermissionStoreFailure() =
         task {
             let context = createContext false None
-            context.Items[ Constants.CorrelationId ] <- "tree-policy-test"
+            context.Items[Constants.CorrelationId] <- "tree-policy-test"
             let unavailable _ = Task.FromException<Grace.Types.Common.PathPermission list>(TimeoutException privateDetail)
             let! result = run (CompleteTree.withRules unavailable (fun _ -> reached)) context
             assertUnavailable result
@@ -206,17 +178,9 @@ type PermissionUnavailableTests() =
     [<Test>]
     member _.``a route guard answers every repository alike when the check cannot run``() =
         task {
-            let! firstStatus, firstBody =
-                run
-                    (middleware "requiresPermission" (repository hiddenRepositoryId)
-                     >=> reached)
-                    (createContext true None)
+            let! firstStatus, firstBody = run (middleware "requiresPermission" (repository hiddenRepositoryId) >=> reached) (createContext true None)
 
-            let! secondStatus, secondBody =
-                run
-                    (middleware "requiresPermission" (repository missingRepositoryId)
-                     >=> reached)
-                    (createContext true None)
+            let! secondStatus, secondBody = run (middleware "requiresPermission" (repository missingRepositoryId) >=> reached) (createContext true None)
 
             assertUnavailable (firstStatus, firstBody)
             Assert.That(secondStatus, Is.EqualTo firstStatus)
@@ -270,7 +234,7 @@ type PermissionUnavailableTests() =
             let! unavailable = Branch.buildEffectiveHistory (createContext true None) reader "file.txt" referenceDto.ReferenceId [| referenceDto |]
 
             match unavailable with
-            | Error (Branch.AnnotationPermissionUnavailable (resource, ex)) ->
+            | Error(Branch.AnnotationPermissionUnavailable(resource, ex)) ->
                 Assert.That(resource, Is.EqualTo(Resource.Branch(ownerId, organizationId, hiddenRepositoryId, referenceDto.BranchId)))
                 Assert.That(ex, Is.TypeOf<TimeoutException>())
             | other -> Assert.Fail($"Expected the history to fail as unavailable, but got {other}.")
@@ -344,8 +308,7 @@ type PermissionUnavailableTests() =
                 try
                     let! data = decide context
                     return! text $"data:{data}" next context
-                with
-                | ex ->
+                with ex ->
                     return!
                         AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
                             ex
@@ -468,12 +431,7 @@ type PermissionUnavailableTests() =
                 task {
                     let! visible = Branch.filterVisibleReferenceWindowForBranch context branchDto -1 [| referenceDto |]
 
-                    return
-                        String.Join(
-                            ",",
-                            visible
-                            |> Array.map (fun reference -> $"{reference.ReferenceId}")
-                        )
+                    return String.Join(",", visible |> Array.map (fun reference -> $"{reference.ReferenceId}"))
                 }
 
             let! unavailable = run (this.CatchingHandler decide) (createContext true None)
@@ -502,6 +460,19 @@ type PermissionUnavailableTests() =
 
             let! decided = run (this.CatchingHandler decide) (createContext false None)
             this.AssertDecided "hidden" decided
+        }
+
+    /// A matching Repository still requires visibility. The contributor can see their own private PromotionSet.
+    [<Test>]
+    member this.RepositoryScopePreservesPrivatePromotionSetVisibility() =
+        task {
+            let context = createContext false None
+            let dto = this.ContributorPromotionSet()
+            let own = { dto with CreatorUserId = Some principal.PrincipalId }
+            let! hidden = PromotionSet.observableRequestedPromotionSet context dto.RepositoryId dto
+            let! visible = PromotionSet.observableRequestedPromotionSet context own.RepositoryId own
+            Assert.That(hidden.IsNone, Is.True)
+            Assert.That(visible |> Option.map (fun value -> value.PromotionSetId), Is.EqualTo(Some own.PromotionSetId))
         }
 
     /// PromotionSet visibility, whose handlers let failures escape: the pipeline answers 503 with no PromotionSet.
@@ -555,8 +526,7 @@ type PermissionUnavailableTests() =
 
             let escaping () = this.RunEscaping failing (createContext true None) :> Task
 
-            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
-            |> ignore
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ()) |> ignore
         }
 
     /// A visibility failure a handler handled itself does not turn a later, different failure into a 503: that failure
@@ -571,8 +541,8 @@ type PermissionUnavailableTests() =
                     try
                         let! _ = BranchAudience.canObserveBranch context branchDto
                         ()
-                    with
-                    | :? TimeoutException -> ()
+                    with :? TimeoutException ->
+                        ()
 
                     return! Task.FromException<string>(InvalidOperationException "a later failure")
                 }
@@ -583,8 +553,7 @@ type PermissionUnavailableTests() =
 
             let escaping () = this.RunEscaping failLater (createContext true None) :> Task
 
-            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ())
-            |> ignore
+            Assert.ThrowsAsync<InvalidOperationException>(fun () -> escaping ()) |> ignore
         }
 
     /// The recorded failure is answered once: taking it removes it, so a second error path for the same failure gets
@@ -599,32 +568,20 @@ type PermissionUnavailableTests() =
             try
                 let! _ = BranchAudience.canObserveBranch context branchDto
                 Assert.Fail("The check should not have answered.")
-            with
-            | ex -> recorded <- ex
+            with ex ->
+                recorded <- ex
 
             Assert.That(recorded, Is.TypeOf<TimeoutException>())
 
             let unrelated = InvalidOperationException "not the recorded failure"
 
-            Assert.That(
-                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context unrelated)
-                    .IsNone,
-                Is.True
-            )
+            Assert.That((AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context unrelated).IsNone, Is.True)
 
             let wrapped = AggregateException(InvalidOperationException("outer", recorded))
 
-            Assert.That(
-                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context wrapped)
-                    .IsSome,
-                Is.True
-            )
+            Assert.That((AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context wrapped).IsSome, Is.True)
 
-            Assert.That(
-                (AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context recorded)
-                    .IsNone,
-                Is.True
-            )
+            Assert.That((AuthorizationMiddleware.tryTakeUnavailableVisibilityCheck context recorded).IsNone, Is.True)
         }
 
     /// Startup registers the 503 step once, after the request is routed and its ids validated and before the endpoints
@@ -649,12 +606,7 @@ type PermissionUnavailableTests() =
         Assert.That(registrationIndex, Is.GreaterThan validateIds)
         Assert.That(endpoints, Is.GreaterThan registrationIndex)
 
-        Assert.That(
-            startup
-                .Substring(registrationIndex, endpoints - registrationIndex)
-                .Trim(),
-            Is.EqualTo registration
-        )
+        Assert.That(startup.Substring(registrationIndex, endpoints - registrationIndex).Trim(), Is.EqualTo registration)
 
     /// Fail before any actor call and check the actual file entry, including any request scopes the logger appends.
     [<TestCase("/diff/getDiff", false, "aB3dE6gH9jK0")>]
@@ -696,12 +648,12 @@ type PermissionUnavailableTests() =
             context.Request.Method <- "POST"
             context.Request.Path <- PathString("/private-path")
             context.Request.ContentType <- "application/json"
-            context.Request.Headers[ "Authorization" ] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
+            context.Request.Headers["Authorization"] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
             context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes """{"private-body":""")
-            context.Items[ Constants.CorrelationId ] <- id
+            context.Items[Constants.CorrelationId] <- id
 
             if route <> "/diff/getDiff" then
-                context.Request.Headers[ Constants.CorrelationIdHeaderKey ] <- Microsoft.Extensions.Primitives.StringValues(id)
+                context.Request.Headers[Constants.CorrelationIdHeaderKey] <- Microsoft.Extensions.Primitives.StringValues(id)
 
             /// Stop inside the shared Owner query processor before it creates an actor proxy.
             let failValidation (_: Grace.Shared.Parameters.Owner.GetOwnerParameters) =
@@ -724,30 +676,19 @@ type PermissionUnavailableTests() =
             Assert.That(status, Is.EqualTo 500)
             use response = JsonDocument.Parse body
 
-            Assert.That(
-                response
-                    .RootElement
-                    .GetProperty("CorrelationId")
-                    .GetString(),
-                Is.EqualTo id
-            )
+            Assert.That(response.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo id)
 
             let entry = Encoding.UTF8.GetString(output.ToArray())
 
-            Assert.That(
-                entry
-                    .Split(
-                        Environment.NewLine,
-                        StringSplitOptions.RemoveEmptyEntries
-                    )
-                    .Length,
-                Is.EqualTo 1
-            )
+            Assert.That(entry.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo 1)
 
             Assert.That(entry, Does.Contain "[Error]")
             Assert.That(entry, Does.Contain route)
             Assert.That(entry, Does.Not.Contain "private-")
-            if inner then Assert.That(entry, Does.Contain "InvalidOperationException")
+
+            if inner then
+                Assert.That(entry, Does.Contain "InvalidOperationException")
+
             let expectedId = if id = "Bearer private-token" then "[redacted]" else id
             Assert.That(entry, Does.Contain $"CorrelationId: {expectedId}")
             Assert.That(loggedActivity.Value, Is.Not.Null)
@@ -784,7 +725,7 @@ type EscapedExceptionWordingTests() =
 
             let context = DefaultHttpContext()
             context.Request.Path <- PathString $"/{placeholder}"
-            context.Items[ Constants.CorrelationId ] <- placeholder
+            context.Items[Constants.CorrelationId] <- placeholder
             use body = new MemoryStream()
             context.Response.Body <- body
             let previous = ApplicationContext.loggerFactory
@@ -797,12 +738,7 @@ type EscapedExceptionWordingTests() =
                         member _.Dispose() = ()
                     }
 
-                do!
-                    Grace
-                        .Server
-                        .Middleware
-                        .ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure))
-                        .Invoke context
+                do! Grace.Server.Middleware.ValidateIdsMiddleware(RequestDelegate(fun _ -> Task.FromException failure)).Invoke context
             finally
                 ApplicationContext.loggerFactory <- previous
 
@@ -819,3 +755,164 @@ type EscapedExceptionWordingTests() =
             Assert.That(response, Does.Match @"^\S+: An unhandled exception occurred while handling the request\.$")
             Assert.That(response, Does.Not.Contain placeholder)
         }
+
+open Grace.Actors.Interfaces
+open Grace.Server.Tests
+open Grace.Types.Artifact
+open Grace.Types.Common
+open Grace.Types.Repository
+open Grace.Types.Validation
+open Grace.Types.WorkItem
+
+/// A successful command followed by a missing or unchanged result must produce one correlated error.
+[<NonParallelizable>]
+type MissingWriteResultTests() =
+    let correlationId = "missing-write-result"
+
+    let ids = { GraceIds.Default with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); RepositoryId = Guid.NewGuid() }
+
+    /// Acknowledge the command without changing the actor's answer to Get.
+    let acknowledge () =
+        let result: GraceResult<string> = Ok(GraceReturnValue.Create "ok" correlationId)
+        box (Task.FromResult result)
+
+    /// Run the handler with fake actors and collect only the diagnostic's three fixed fields.
+    let check (handler: HttpHandler) parameters resolve (route: string) (failure: string) =
+        ActorTestHarness.withActorContext (ActorTestHarness.grainFactory resolve) (fun () ->
+            task {
+                let errors = Collections.Concurrent.ConcurrentQueue<string * string * string>()
+
+                let logger =
+                    { new ILogger with
+                        member _.IsEnabled _ = true
+                        member _.BeginScope _ = null
+
+                        member _.Log(level, _, state, _, _) =
+                            if level >= LogLevel.Error then
+                                let fields =
+                                    match box state with
+                                    | :? seq<Collections.Generic.KeyValuePair<string, obj>> as properties -> properties
+                                    | _ -> Seq.empty
+
+                                /// Read one named property without rendering the message or enumerating scopes.
+                                let field name =
+                                    fields
+                                    |> Seq.tryPick (fun pair -> if pair.Key = name then Some(string pair.Value) else None)
+                                    |> Option.defaultValue String.Empty
+
+                                errors.Enqueue((field "Route", field "Failure", field "CorrelationId"))
+                    }
+
+                use factory =
+                    { new ILoggerFactory with
+                        member _.AddProvider _ = ()
+                        member _.CreateLogger _ = logger
+                        member _.Dispose() = ()
+                    }
+
+                use services =
+                    ServiceCollection()
+                        .AddGiraffe()
+                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                        .AddSingleton<ILoggerFactory>(factory)
+                        .BuildServiceProvider()
+
+                use activity = new System.Diagnostics.Activity("missing-write-result")
+                activity.Start() |> ignore
+                use request = new MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+                use response = new MemoryStream()
+                let context = DefaultHttpContext()
+                context.RequestServices <- services
+                context.Request.Method <- "POST"
+                context.Request.ContentType <- "application/json"
+                context.Request.Body <- request
+                context.Response.Body <- response
+                context.Items[Constants.CorrelationId] <- correlationId
+                context.Items[nameof GraceIds] <- ids
+                let! _ = handler earlyReturn context
+                Assert.That(context.Response.StatusCode, Is.EqualTo 500)
+                Assert.That(errors.Count, Is.EqualTo 1)
+                Assert.That(Seq.exactlyOne errors, Is.EqualTo((route, failure, correlationId)))
+            })
+
+    /// Record succeeds but the ValidationResult actor cannot return the saved result.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.MissingValidationResultLogsOnce() =
+        let id = Guid.NewGuid()
+        let mutable recorded = false
+
+        let parameters =
+            Grace.Shared.Parameters.Validation.RecordValidationResultParameters(
+                ValidationResultId = string id,
+                ValidationName = "build",
+                ValidationVersion = "1",
+                Status = "Pass"
+            )
+
+        /// Only the recorded ValidationResult may be read back.
+        let resolve (kind: Type) key =
+            if kind <> typeof<IValidationResultActor> || key <> box id then
+                failwith "Unexpected actor."
+
+            ActorTestHarness.dispatchProxy<IValidationResultActor>(fun methodInfo _ ->
+                match methodInfo.Name with
+                | "Handle" ->
+                    recorded <- true
+                    acknowledge ()
+                | "Get" when recorded -> box (Task.FromResult(None: ValidationResultDto option))
+                | name -> failwith $"Unexpected ValidationResult call {name}.")
+            |> box
+
+        check ValidationResult.Record parameters resolve "/validation-result/record" "Saved validation result was missing"
+
+    /// The linked Artifact still has no deletion timestamp after DeleteLogical succeeds.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UnchangedAttachmentLogsOnce() =
+        let workItemId = Guid.NewGuid()
+        let artifactId = Guid.NewGuid()
+        let workItem = { WorkItemDto.Default with WorkItemId = workItemId; ArtifactIds = [ artifactId ] }
+
+        let artifact =
+            { ArtifactMetadata.Default with
+                ArtifactId = artifactId
+                OwnerId = ids.OwnerId
+                OrganizationId = ids.OrganizationId
+                RepositoryId = ids.RepositoryId
+                WorkItemId = Some workItemId
+                ArtifactType = ArtifactType.AgentSummary
+            }
+
+        let parameters =
+            Grace.Shared.Parameters.WorkItem.DeleteWorkItemAttachmentParameters(
+                WorkItemId = string workItemId,
+                ArtifactId = string artifactId,
+                DeleteReason = "test"
+            )
+
+        /// Return the same attachment before and after the delete command.
+        let resolve (kind: Type) key =
+            if kind = typeof<IWorkItemActor> && key = box workItemId then
+                ActorTestHarness.dispatchProxy<IWorkItemActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult true)
+                    | "Get" -> box (Task.FromResult workItem)
+                    | name -> failwith $"Unexpected WorkItem call {name}.")
+                |> box
+            elif kind = typeof<IArtifactActor> && key = box artifactId then
+                ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult(Some artifact))
+                    | "GetEvents" -> box (Task.FromResult(Array.empty<ArtifactEvent> :> Collections.Generic.IReadOnlyList<ArtifactEvent>))
+                    | "Handle" -> acknowledge ()
+                    | name -> failwith $"Unexpected Artifact call {name}.")
+                |> box
+            elif kind = typeof<IRepositoryActor> && key = box ids.RepositoryId then
+                ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" -> box (Task.FromResult RepositoryDto.Default)
+                    | name -> failwith $"Unexpected Repository call {name}.")
+                |> box
+            else
+                failwith "Unexpected actor."
+
+        check WorkItem.DeleteAttachment parameters resolve "/work/attachments/delete" "Attachment deletion state was not persisted"

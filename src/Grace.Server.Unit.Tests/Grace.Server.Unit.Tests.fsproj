@@ -89,6 +89,7 @@
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="OrganizationDailyUsage.Server.Tests.fs" />
     <Compile Include="PermissionUnavailable.Server.Tests.fs" />
+    <Compile Include="PersistenceFailure.Server.Tests.fs" />
     <Compile Include="EntityNotFound.Server.Tests.fs" />
     <Compile Include="EntityNotFound.Wiring.Tests.fs" />
     <Compile Include="OrganizationOwnerBinding.Unit.Tests.fs" />
@@ -118,7 +119,7 @@
     <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
-    <Compile Include="Policy.Validation.Derived.Tests.fs" />
+    <Compile Include="ValidationResult.Recording.Tests.fs" />
     <Compile Include="Evidence.Determinism.Tests.fs" />
     <Compile Include="ReviewNotes.Determinism.Tests.fs" />
     <Compile Include="AnnotationLineCore.Tests.fs" />
@@ -129,6 +130,7 @@
     <Compile Include="OrleansFilters.Server.Tests.fs" />
     <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
+    <Compile Include="RecursiveSizeSelection.Tests.fs" />
     <Compile Include="StoppedReferenceReplay.Tests.fs" />
     <Compile Include="ReferenceBinding.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
@@ -164,14 +166,17 @@
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
     <Compile Include="ManifestContributionWorkflow.Silo.Tests.fs" />
     <Compile Include="RetireOnFailedSave.Silo.Tests.fs" />
+    <Compile Include="ReminderScheduling.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="WebhookRules.Actor.Tests.fs" />
     <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
+    <Compile Include="RequiredInputs.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="ServerContract.Unit.Tests.fs" />
     <Compile Include="RepositoryGet.Server.Tests.fs" />
     <Compile Include="DeletedStateGeneration.Tests.fs" />
+    <Compile Include="RequestFailurePipeline.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -180,6 +185,7 @@
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="11.0.1" />
     <PackageReference Include="NUnit" Version="5.0.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
     <PackageReference Include="NUnit.Analyzers" Version="4.15.0">

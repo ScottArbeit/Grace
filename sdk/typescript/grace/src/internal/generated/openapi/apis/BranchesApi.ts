@@ -1019,7 +1019,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
      * Get a branch.
      */
     async getBranchRaw(requestParameters: GetBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<BranchReturnValue>> {
@@ -1030,7 +1030,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+     * Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
      * Get a branch.
      */
     async getBranch(requestParameters: GetBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchReturnValue> {

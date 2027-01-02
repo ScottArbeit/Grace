@@ -77,10 +77,28 @@ export interface ReferenceDto {
     ReferenceText: string;
     /**
      *
+     * @type {Array<{ [key: string]: string; }>}
+     * @memberof ReferenceDto
+     */
+    Links?: Array<{ [key: string]: string; }>;
+    /**
+     *
      * @type {string}
      * @memberof ReferenceDto
      */
-    CreatedBy?: string;
+    CreatedBy?: string | null;
+    /**
+     *
+     * @type {Date}
+     * @memberof ReferenceDto
+     */
+    UpdatedAt?: Date | null;
+    /**
+     *
+     * @type {Date}
+     * @memberof ReferenceDto
+     */
+    DeletedAt?: Date | null;
     /**
      *
      * @type {Date}
@@ -125,7 +143,10 @@ export function ReferenceDtoFromJSONTyped(json: any, ignoreDiscriminator: boolea
         'Blake3Hash': json['Blake3Hash'],
         'ReferenceType': ReferenceTypeFromJSON(json['ReferenceType']),
         'ReferenceText': json['ReferenceText'],
+        'Links': json['Links'] == null ? undefined : json['Links'],
         'CreatedBy': json['CreatedBy'] == null ? undefined : json['CreatedBy'],
+        'UpdatedAt': json['UpdatedAt'] == null ? undefined : (new Date(json['UpdatedAt'])),
+        'DeletedAt': json['DeletedAt'] == null ? undefined : (new Date(json['DeletedAt'])),
         'CreatedAt': (new Date(json['CreatedAt'])),
     };
 }
@@ -149,7 +170,10 @@ export function ReferenceDtoToJSONTyped(value?: ReferenceDto | null, ignoreDiscr
         'Blake3Hash': value['Blake3Hash'],
         'ReferenceType': ReferenceTypeToJSON(value['ReferenceType']),
         'ReferenceText': value['ReferenceText'],
+        'Links': value['Links'],
         'CreatedBy': value['CreatedBy'],
+        'UpdatedAt': value['UpdatedAt'] == null ? value['UpdatedAt'] : value['UpdatedAt'].toISOString(),
+        'DeletedAt': value['DeletedAt'] == null ? value['DeletedAt'] : value['DeletedAt'].toISOString(),
         'CreatedAt': value['CreatedAt'].toISOString(),
     };
 }

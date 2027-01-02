@@ -36,7 +36,6 @@
         <Compile Include="Evidence.Shared.fs" />
         <Compile Include="ReviewNotes.Shared.fs" />
         <Compile Include="AnnotationLineCore.Shared.fs" />
-        <Compile Include="BaselineDrift.Shared.fs" />
         <Compile Include="Client\Theme.Shared.fs" />
         <Compile Include="Client\RepositorySearch.Shared.fs" />
         <Compile Include="Client\UserConfiguration.Shared.fs" />
@@ -58,7 +57,6 @@
         
         <Compile Include="Parameters\Reminder.Parameters.fs" />
         <Compile Include="Parameters\WorkItem.Parameters.fs" />
-        <Compile Include="Parameters\Policy.Parameters.fs" />
         <Compile Include="Parameters\PromotionSet.Parameters.fs" />
         <Compile Include="Parameters\Approval.Parameters.fs" />
         <Compile Include="Parameters\Webhook.Parameters.fs" />
@@ -76,7 +74,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="Blake3" Version="3.0.2" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
@@ -92,7 +89,6 @@
         <PackageReference Include="Microsoft.Orleans.Serialization.FSharp" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.4.2" />
         <PackageReference Include="MimeTypeMapOfficial" Version="1.0.17" />
-        <PackageReference Include="MimeTypes" Version="2.5.2" />
         <PackageReference Include="Nanoid" Version="3.1.0" />
         <PackageReference Include="NodaTime" Version="3.3.7" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
@@ -106,6 +102,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.CLI.Tests" />
+        <InternalsVisibleTo Include="Grace.Actors" />
         <InternalsVisibleTo Include="Grace.Server.Tests" />
     </ItemGroup>
 

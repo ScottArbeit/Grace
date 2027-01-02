@@ -3,6 +3,9 @@ namespace Grace.CLI.Tests
 open FsUnit
 open Grace.CLI
 open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Common
+open Grace.Types.Automation
+open Grace.Types.Common
 open NUnit.Framework
 open Spectre.Console
 open System
@@ -208,6 +211,88 @@ module AgentCommandTests =
         use document = JsonDocument.Parse(output)
 
         document.RootElement.GetProperty("ReturnValue").Clone()
+
+    /// Checks the source on disk before and after a successful start, capturing the request without contacting a server.
+    [<TestCase("codex", "", "codex")>]
+    [<TestCase("codex", "cli", "cli")>]
+    [<TestCase("", "", "cli")>]
+    let ``bootstrap source persists through work start`` (bootstrapSource: string) (startSource: string) (expected: string) =
+        withTempDir (fun root ->
+            writeConnectedConfiguration root
+            let agentId = Guid.NewGuid().ToString()
+            let path = Path.Combine(root, ".grace", "agent-session-state.json")
+
+            /// Reads a fresh copy so the assertions reflect what a later command would load.
+            let readState () =
+                use document = JsonDocument.Parse(File.ReadAllText(path))
+                document.RootElement.Clone()
+
+            bootstrapJson
+                [|
+                    "--agent-id"
+                    agentId
+                    "--display-name"
+                    "Codex"
+                    if bootstrapSource <> "" then
+                        "--source"
+                        bootstrapSource
+                |]
+            |> ignore
+
+            (readState ()).GetProperty("Source").GetString()
+            |> should equal (if bootstrapSource = "" then "cli" else bootstrapSource)
+
+            resetConfiguration ()
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "agent"
+                        "work"
+                        "start"
+                        "--work-item-id"
+                        "42"
+                        "--output"
+                        "Silent"
+                        if startSource <> "" then
+                            "--source"
+                            startSource
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let requests = ResizeArray<StartAgentSessionParameters>()
+
+            /// Return a successful local response with the source the CLI actually sent.
+            let captureStart (request: StartAgentSessionParameters) =
+                requests.Add(request)
+
+                let result =
+                    { AgentSessionOperationResult.Default with
+                        Session =
+                            { AgentSessionInfo.Default with
+                                SessionId = "test-session"
+                                Source = request.Source
+                                WorkItemIdOrNumber = request.WorkItemIdOrNumber
+                            }
+                    }
+
+                System.Threading.Tasks.Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+            let result = Grace.CLI.Command.AgentCommand.workStartWith captureStart parsed
+
+            match result.GetAwaiter().GetResult() with
+            | Error error -> Assert.Fail(error.Error)
+            | Ok _ -> ()
+
+            requests.Count |> should equal 1
+            requests[0].RepositoryId |> should equal (repositoryId.ToString())
+            requests[0].AgentId |> should equal agentId
+            requests[0].WorkItemIdOrNumber |> should equal "42"
+            requests[0].Source |> should equal expected
+            let saved = readState ()
+            saved.GetProperty("ActiveWorkItemIdOrNumber").GetString() |> should equal "42"
+            saved.GetProperty("Source").GetString() |> should equal expected)
 
     /// Splits a guide into its command lines and its prose.
     let private commandsAndProse (guide: string) =

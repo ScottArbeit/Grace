@@ -11,26 +11,19 @@ open Grace.Shared.Resources.Utilities
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation
-open Microsoft.Extensions.Logging
 open NodaTime
-open NodaTime.Text
 open Spectre.Console
 open System
-open System.Collections
 open System.Collections.Generic
 open System.CommandLine
 open System.CommandLine.Help
 open System.CommandLine.Parsing
 open System.Diagnostics
-open System.Globalization
 open System.IO
 open System.Linq
 open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading.Tasks
-open Microsoft.Extensions.Caching.Memory
-open System.CommandLine.Help
-open FSharpPlus.Control
 open System.CommandLine.Invocation
 
 /// Groups the program command parser, handlers, and output helpers.
@@ -173,17 +166,6 @@ module GraceCommand =
                         Some token
 
             loop 0
-
-    /// Gathers the available options for the current command and all its parents, which are applied hierarchically.
-    [<TailCall>]
-    let rec gatherAllOptions (command: Command) (allOptions: List<Option>) =
-        allOptions.AddRange(command.Options)
-        let parentCommand = command.Parents.OfType<Command>().FirstOrDefault()
-
-        if not <| isNull parentCommand then
-            gatherAllOptions parentCommand allOptions
-        else
-            allOptions
 
     /// Defines root parser command identity from command result behavior for Grace CLI startup and help output.
     let private commandIdentityFromCommandResult (commandResult: CommandResult) =
@@ -732,7 +714,7 @@ module GraceCommand =
 
     let internal rootHelpSections =
         [
-            { Heading = "Getting started"; CommandNames = [ "authenticate"; "connect"; "config" ] }
+            { Heading = "Getting started"; CommandNames = [ "authenticate"; "connect"; "config"; "doctor" ] }
             { Heading = "Day-to-day development"; CommandNames = [ "branch"; "diff"; "directory-version"; "library"; "watch" ] }
             {
                 Heading = "Review and promotion"
@@ -751,7 +733,7 @@ module GraceCommand =
                     ]
             }
             { Heading = "Administration and authorization"; CommandNames = [ "owner"; "organization"; "repository"; "authorize"; "admin" ] }
-            { Heading = "Local utilities"; CommandNames = [ "doctor"; "history"; "maintenance"; "alias"; "update" ] }
+            { Heading = "Local utilities"; CommandNames = [ "history"; "maintenance"; "alias"; "update" ] }
         ]
 
     let private repositoryHelpSections =
@@ -1701,6 +1683,11 @@ module GraceCommand =
                         if not (parseResult |> isGraceDoctor) then
                             LocalStateDb.setVerbose (parseResult |> verbose)
 
+                    use _catalog =
+                        Services.beginLibraryCatalog (fun parameters ->
+                            parameters.CorrelationId <- getCorrelationId parseResult
+                            Services.readLibraryCatalog parameters)
+
                     let helpAction =
                         match parseResult.Action with
                         | :? HelpAction as action -> Some action
@@ -1772,9 +1759,6 @@ module GraceCommand =
                         //            not
                         //            <| section.Method.Name.Contains("Synopsis", StringComparison.InvariantCultureIgnoreCase))
                         //        .Append(feedbackSection))
-
-                        // We're passing a new List<Option> here, because we're going to be adding to it recursively in gatherAllOptions.
-                        let allOptions = gatherAllOptions helpCommand (List<Option>())
 
                         // This section sets the display of the default value for these options in all commands in Grace CLI.
                         // Without setting the display values here, by default, we'd get something like

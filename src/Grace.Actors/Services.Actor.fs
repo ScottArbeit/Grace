@@ -5373,8 +5373,8 @@ module StateWriteOutcome =
         /// A conditional rewrite lost. Keep the original ETag across lagging or missing reads.
         | AwaitingRead of originalEtag: string
 
-    /// Both callers append one event per write. A different ETag alone could be an older replica.
-    /// Require a stored list that advanced past the pre-write count, whether this activation or another won.
+    /// A different ETag alone could be an older replica. A concurrent DirectoryVersion group completion can shorten
+    /// the list. In that case keep deferring writes until a sufficient read or a fresh activation.
     let private refreshAsync (state: IPersistentState<List<'Event>>) originalEtag =
         task {
             let intended = List<'Event>(state.State)

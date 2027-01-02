@@ -34,6 +34,8 @@ module Synthetic =
     let recordedRootId = Guid.NewGuid()
     let commitId, checkpointId, promotionId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
     let mutable statusRoot = recordedRootId
+    let mutable currentLibraries: string array = Array.empty
+    let mutable filteredSource: (Guid * string * string array) option = None
     let mutable latestSave = Some recordedRootId
     let mutable rejectLookup = false
     let mutable rejectCapture = false
@@ -75,6 +77,8 @@ module Synthetic =
                         List
                             [
                                 FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt"
+                                if currentLibraries.Length > 0 then
+                                    FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "vendor/old.txt"
                             ]
                 }
 
@@ -171,6 +175,14 @@ open System.Threading.Tasks
 
 /// Provide a clean root without reading a working tree, Watch, or configuration.
 module Services =
+    /// Supply the original visible root without a network or disk lookup.
+    let workingTreeDiffSource id hash = Task.FromResult(defaultArg filteredSource (id, hash, currentLibraries))
+
+    /// Match a fabricated Library path or a descendant.
+    let libraryOwnsRelativePath comparison (libraries: string array) (path: string) =
+        libraries
+        |> Array.exists (fun library -> path.Equals(library, comparison) || path.StartsWith(library + "/", comparison))
+
     /// Use synthetic scope for all requests.
     let getNormalizedIdsAndNames _ = { GraceIds.Default with CorrelationId = "selectors" }
 
@@ -182,19 +194,17 @@ module Services =
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
 
-    let mutable private fileErrors: System.Collections.Concurrent.ConcurrentQueue<string> option = None
-
-    /// Route synthetic read errors to the current comparison until it finishes.
-    let collectFileErrors errors =
-        let previous = fileErrors
-        fileErrors <- Some errors
-
+    /// Scan failures fault the task directly. This comparison has no other file diagnostics.
+    let collectFileErrors (_: System.Collections.Concurrent.ConcurrentQueue<string>) =
         { new System.IDisposable with
-            member _.Dispose() = fileErrors <- previous
+            member _.Dispose() = ()
         }
 
+    /// Let a failed step's own error reach the handler, because this comparison gathers no file errors to report instead.
+    let stopOnFailedRead (_: unit -> unit) (step: unit -> Task<'T>) = step ()
+
     /// Supply the current root only when the synthetic Watch is running.
-    let getGraceWatchStatus () =
+    let watchStatusForPublication () =
         recordWorkingTreeAccess ()
 
         Task.FromResult(
@@ -217,14 +227,14 @@ module Services =
         Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
     /// Report one pending edit until Grace Status records the new root.
-    let scanForDifferences _ =
+    let scanForStatusUpdate _ =
         if watchRunning then
             unexpected ()
 
         if rejectRead then
-            fileErrors |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
-
-        Task.FromResult(Option.defaultWith unexpected editPending)
+            Task.FromException<bool>(System.IO.IOException("Unreadable edit"))
+        else
+            Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
     let copyUpdatedFilesToObjectCache _ _ changed =

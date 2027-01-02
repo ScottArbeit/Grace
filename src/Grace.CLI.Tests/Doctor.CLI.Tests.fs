@@ -41,7 +41,22 @@ module DoctorCliTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = TestUserDirectory.runMain args
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+            // Local-check cases without a readable Repository still need a URI for the fake health client.
+            let originalUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+
+            let exitCode =
+                try
+                    if
+                        String.IsNullOrWhiteSpace originalUri
+                        && Result.isError (Configuration.tryInspectCurrentDirectoryConfiguration ())
+                    then
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, "https://example.test")
+
+                    TestUserDirectory.runMain args
+                finally
+                    Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalUri)
+
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
@@ -805,8 +820,6 @@ module DoctorCliTests =
         File.WriteAllText(unchangedPath, "same content")
         File.SetLastWriteTimeUtc(unchangedPath, indexedWriteTime.AddMinutes(10.0))
 
-        dbPath
-
     /// Builds open raw connection test data used to exercise CLI doctor behavior.
     let private openRawConnection (dbPath: string) =
         let connection = new SqliteConnection($"Data Source={dbPath}")
@@ -917,24 +930,6 @@ module DoctorCliTests =
             "server.auth-principal.available"
         |]
 
-    /// Runs the supplied action with doctor server probe factory applied.
-    let private withDoctorServerProbeFactory factory action =
-        Doctor.setServerProbeFactoryForTests factory
-
-        try
-            action ()
-        finally
-            Doctor.resetServerProbeFactoryForTests ()
-
-    /// Runs the supplied action with working tree scanner applied.
-    let private withWorkingTreeScanner scanner action =
-        Doctor.setWorkingTreeScannerForTests scanner
-
-        try
-            action ()
-        finally
-            Doctor.resetWorkingTreeScannerForTests ()
-
     /// Builds successful probe with lifecycle test data used to exercise CLI doctor behavior.
     let private successfulProbeWithLifecycle diagnostics =
         Doctor.ServerProbeSucceeded
@@ -946,6 +941,32 @@ module DoctorCliTests =
             }
 
     let private noLifecycleProbe = successfulProbeWithLifecycle None
+
+    /// Keep the ordinary diagnostic tests independent of the configured server.
+    [<SetUp>]
+    let useConnectedServer () = Doctor.setServerProbeFactoryForTests (fun _ -> Task.FromResult noLifecycleProbe)
+
+    /// Restore the production client after each isolated case.
+    [<TearDown>]
+    let restoreServer () = Doctor.resetServerProbeFactoryForTests ()
+
+    /// Runs the supplied action with doctor server probe factory applied.
+    let private withDoctorServerProbeFactory factory action =
+        Doctor.setServerProbeFactoryForTests factory
+
+        try
+            action ()
+        finally
+            Doctor.setServerProbeFactoryForTests (fun _ -> Task.FromResult noLifecycleProbe)
+
+    /// Runs the supplied action with working tree scanner applied.
+    let private withWorkingTreeScanner scanner action =
+        Doctor.setWorkingTreeScannerForTests scanner
+
+        try
+            action ()
+        finally
+            Doctor.resetWorkingTreeScannerForTests ()
 
     /// Builds lifecycle diagnostics test data used to exercise CLI doctor behavior.
     let private lifecycleDiagnostics status unsupportedAfter minimumVersion recommendedVersion updateUrl updateUrlIsHttps unsupportedAfterIsMalformed =
@@ -972,7 +993,7 @@ module DoctorCliTests =
             exitCode |> should equal 0
             standardError |> should equal String.Empty
             standardOut |> should contain "--full"
-            standardOut |> should contain "--offline"
+            standardOut |> should not' (contain "--offline")
             standardOut |> should contain "--list-checks"
             standardOut |> should contain "--check"
             standardOut |> should contain "--strict"
@@ -1061,9 +1082,9 @@ module DoctorCliTests =
 
             Directory.Exists(Path.Combine(root, ".grace")) |> should equal false)
 
-    /// Verifies that doctor list checks offline keeps full catalog without probing.
+    /// Verifies that doctor list checks keeps full catalog without probing.
     [<Test>]
-    let ``doctor list checks offline keeps full catalog without probing`` () =
+    let ``doctor list checks keeps full catalog without probing`` () =
         withTempDir (fun _ ->
             let requestCount = ref 0
 
@@ -1073,7 +1094,7 @@ module DoctorCliTests =
                     Task.FromResult noLifecycleProbe)
                 (fun () ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--list-checks"; "--offline" |]
+                    let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--list-checks" |]
 
                     exitCode |> should equal 0
 
@@ -1210,8 +1231,7 @@ module DoctorCliTests =
 
                         lifecycle.GetProperty("Status").GetString() |> should equal "Failed"
 
-                        lifecycle.GetProperty("Summary").GetString()
-                        |> should contain "HTTP 500 Internal Server Error"
+                        lifecycle.GetProperty("Summary").GetString() |> should contain "HTTP 500"
 
                         requests.Count |> should equal 1
 
@@ -1390,50 +1410,68 @@ module DoctorCliTests =
 
                     summary |> should not' (contain "http://example.test/update"))))
 
-    /// Verifies that doctor server explicit checks offline skip without network calls.
-    [<Test>]
-    let ``doctor server explicit checks offline skip without network calls`` () =
+    /// Exercise discovery directly so no test helper supplies a fallback server address.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``connected Doctor explains why it cannot locate the server`` malformed =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                writeGraceConfig root "http://example.test" |> ignore
+                if malformed then
+                    let path = writeGraceConfig root "https://example.test"
+                    File.WriteAllText(path, "{")
 
-                let requestCount = ref 0
+                let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "config.file.parse")
+                let report = Doctor.createReportForChecks false false checks
+                report.ExitCode |> should equal 1
+                let failure = Array.exactlyOne report.Checks
+                failure.Id |> should equal "server.healthz.reachable"
+                failure.Summary |> should contain Constants.GraceConfigFileName
+
+                failure.Summary
+                |> should contain (if malformed then "could not read or parse" else "not found")
+
+                failure.Summary |> should not' (contain root)))
+
+    /// Even a local selection must verify connectivity once. Listing checks never runs diagnostics.
+    [<TestCase(false, false)>]
+    [<TestCase(false, true)>]
+    [<TestCase(true, false)>]
+    let ``connected Doctor verifies reachability for local checks only during diagnostics`` listOnly reachable =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                writeGraceConfig root "https://example.test" |> ignore
+                let calls = ResizeArray<string>()
 
                 withDoctorServerProbeFactory
-                    (fun _ ->
-                        incr requestCount
-                        Task.FromResult noLifecycleProbe)
+                    (fun request ->
+                        calls.Add(request.RelativePath)
+
+                        Task.FromResult(
+                            if reachable then
+                                noLifecycleProbe
+                            else
+                                Doctor.ServerProbeConnectionFailed "Could not connect to https://example.test/healthz."
+                        ))
                     (fun () ->
-                        /// Verifies that the CLI doctor scenario exits with the expected process status.
-                        let exitCode, standardOut, standardError =
-                            runWithCapturedStdoutAndStderr
-                                [|
-                                    "--output"
-                                    "Json"
-                                    "doctor"
-                                    "--offline"
-                                    "--check"
-                                    "server.healthz.reachable"
-                                    "--check"
-                                    "server.lifecycle.headers"
-                                    "--check"
-                                    "server.auth-principal.available"
-                                |]
+                        let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "config.file.discover")
+                        let report = Doctor.createReportForChecks false listOnly checks
 
-                        exitCode |> should equal 0
+                        calls.ToArray()
+                        |> should equal (if listOnly then Array.empty else [| "healthz" |])
 
-                        use document = assertCleanJsonOutput standardOut standardError
+                        if listOnly || reachable then
+                            report.ExitCode |> should equal 0
 
-                        let checks = document.RootElement.GetProperty("ReturnValue").GetProperty("Checks")
+                            if reachable then
+                                report.Checks[0].Status |> should equal "Ok"
+                        else
+                            report.ExitCode |> should equal 1
+                            report.Status |> should equal "Failed"
+                            report.Checks[0].Summary |> should not' (contain "example.test")
 
-                        checks.GetArrayLength() |> should equal 3
-
-                        for check in checks.EnumerateArray() do
-                            check.GetProperty("Status").GetString() |> should equal "Skipped"
-
-                            check.GetProperty("Summary").GetString() |> should contain "--offline"
-
-                        !requestCount |> should equal 0)))
+                            report.Checks
+                            |> Array.exists (fun check -> check.Summary.Contains("Could not connect"))
+                            |> should equal true)))
 
     /// Verifies that doctor server principal skips without valid pat and runs with non refreshing pat only.
     [<Test>]
@@ -1464,7 +1502,7 @@ module DoctorCliTests =
                         check.GetProperty("Summary").GetString()
                         |> should contain "no valid non-refreshing"
 
-                        !requestCount |> should equal 0)
+                        !requestCount |> should equal 1)
 
                 withEnv Constants.EnvironmentVariables.GraceToken (Some "not-a-pat") (fun () ->
                     withDoctorServerProbeFactory
@@ -1483,7 +1521,7 @@ module DoctorCliTests =
 
                             check.GetProperty("Status").GetString() |> should equal "Skipped"
 
-                            !requestCount |> should equal 0))
+                            !requestCount |> should equal 2))
 
                 let token = validPat ()
                 let principalRequests = ResizeArray<Doctor.ServerProbeRequest>()
@@ -1507,11 +1545,11 @@ module DoctorCliTests =
 
                             check.GetProperty("Status").GetString() |> should equal "Ok"
 
-                            principalRequests.Count |> should equal 1
+                            principalRequests.Count |> should equal 2
 
-                            principalRequests[0].RelativePath |> should equal "authenticate/me"
+                            principalRequests[1].RelativePath |> should equal "authenticate/me"
 
-                            principalRequests[0].BearerToken |> should equal (Some token)))))
+                            principalRequests[1].BearerToken |> should equal (Some token)))))
 
     /// Verifies that doctor server output modes and select stay clean.
     [<Test>]
@@ -1551,9 +1589,9 @@ module DoctorCliTests =
 
                     standardOut |> should not' (contain "healthz"))))
 
-    /// Verifies that doctor server selected output is clean for failure warning offline and principal cases.
+    /// Verifies that doctor server selected output is clean for failure warning and principal cases.
     [<Test>]
-    let ``doctor server selected output is clean for failure warning offline and principal cases`` () =
+    let ``doctor server selected output is clean for failure warning and principal cases`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
                 writeGraceConfig root "http://example.test" |> ignore
@@ -1579,8 +1617,7 @@ module DoctorCliTests =
 
                                 standardOut |> should not' (contain "EventTime")
 
-                                if Array.contains "--offline" args then
-                                    !requestCount |> should equal 0))
+                                !requestCount |> should be (greaterThan 0)))
 
                 assertSelectedStatus
                     1
@@ -1622,7 +1659,6 @@ module DoctorCliTests =
                         "--output"
                         "Verbose"
                         "doctor"
-                        "--offline"
                         "--check"
                         "server.healthz.reachable"
                         "--select"
@@ -1693,16 +1729,7 @@ module DoctorCliTests =
     let ``doctor explicit check includes non-default catalog entry without full`` () =
         withTempDir (fun _ ->
             /// Verifies that the CLI doctor scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr
-                    [|
-                        "--output"
-                        "Json"
-                        "doctor"
-                        "--offline"
-                        "--check"
-                        "server.healthz.reachable"
-                    |]
+            let exitCode, standardOut, standardError = runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--check"; "server.healthz.reachable" |]
 
             exitCode |> should equal 0
 
@@ -2051,7 +2078,7 @@ module DoctorCliTests =
     let ``doctor default working-tree scan is skipped without traversing changed files`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                let dbPath = seedWorkingTreeSnapshot root
+                seedWorkingTreeSnapshot root
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
@@ -2074,17 +2101,95 @@ module DoctorCliTests =
 
                 snapshotFiles root |> should equal beforeRoot))
 
+    /// Release the synthetic snapshot before the temporary Repository is removed on Windows.
+    let private withScanSnapshot action =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                try
+                    seedWorkingTreeSnapshot root |> ignore
+                    action root
+                finally
+                    SqliteConnection.ClearAllPools()))
+
+    /// A connected scan must read the inspected Repository's catalog and leave Library edits out of the result.
+    [<Test>]
+    let ``connected Doctor excludes nested Library edits from the scan`` () =
+        withScanSnapshot (fun root ->
+            let directory = Directory.CreateDirectory(Path.Combine(root, "assets", "library"))
+            File.WriteAllText(Path.Combine(directory.FullName, "local.txt"), "local")
+
+            let inspection =
+                Configuration.tryInspectCurrentDirectoryConfiguration ()
+                |> Result.defaultWith (fun error -> failwithf "%A" error)
+
+            let requests = ResizeArray<string>()
+
+            use _catalog =
+                Services.beginLibraryCatalog (fun parameters ->
+                    requests.Add(parameters.RepositoryId)
+                    Task.FromResult [| "assets/library" |])
+
+            let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "working-tree.scan")
+            let report = Doctor.createReportForChecks true false checks
+
+            requests.ToArray()
+            |> should equal [| string inspection.Configuration.RepositoryId |]
+
+            let scan = report.Checks |> Array.exactlyOne
+            scan.Summary |> should contain "3 total"
+            scan.Summary |> should contain "1 added")
+
+    /// A catalog failure must stop traversal while independent local checks remain available.
+    [<Test>]
+    let ``connected Doctor fails the scan when the catalog cannot be read`` () =
+        withScanSnapshot (fun _ ->
+            let mutable scans = 0
+            use _catalog = Services.beginLibraryCatalog (fun _ -> invalidOp "catalog unavailable")
+
+            let checks =
+                Doctor.catalog
+                |> Array.filter (fun check -> check.Id = "working-tree.scan" || check.Id = "config.file.discover")
+
+            withWorkingTreeScanner
+                (fun _ _ ->
+                    scans <- scans + 1
+                    Task.FromResult(Ok(List<FileSystemDifference>())))
+                (fun () ->
+                    let report = Doctor.createReportForChecks true false checks
+                    let scan = report.Checks |> Array.find (fun check -> check.Id = "working-tree.scan")
+                    scan.Status |> should equal "Failed"
+                    scan.Summary |> should contain "Library catalog"
+                    scan.Summary |> should contain "did not scan"
+                    scan.Summary |> should not' (contain "catalog unavailable")
+                    report.ExitCode |> should equal 1
+
+                    report.Checks
+                    |> Array.exists (fun check -> check.Id = "config.file.discover" && check.Status = "Ok")
+                    |> should equal true
+
+                    scans |> should equal 0))
+
     /// Verifies that doctor full working tree scan reports drift warning without mutation.
     [<Test>]
     let ``doctor full working-tree scan reports drift warning without mutation`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr [| "--output"; "Json"; "doctor"; "--full"; "--offline"; "--select"; "Checks" |]
+                    runWithCapturedStdoutAndStderr
+                        [|
+                            "--output"
+                            "Json"
+                            "doctor"
+                            "--full"
+                            "--check"
+                            "working-tree.scan"
+                            "--select"
+                            "Checks"
+                        |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -2114,8 +2219,12 @@ module DoctorCliTests =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 File.WriteAllText(Path.Combine(root, "ignored.txt"), "ignored content")
+
+                Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+
+                File.WriteAllText(Path.Combine(root, "library", "edit.txt"), "Library edit")
                 File.WriteAllText(Path.Combine(root, Constants.GraceConfigDirectory, "grace-local.db-wal.extra"), "sidecar-ish content")
                 let beforeRoot = snapshotFiles root
 
@@ -2157,7 +2266,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), String.Join(Environment.NewLine, [| "bin/"; "obj/"; "home/cache/" |]))
 
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 let ignoredPaths =
                     [|
@@ -2212,7 +2321,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "build")
 
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 let buildOutput = Path.Combine(root, "build", "generated.txt")
 
@@ -2259,7 +2368,7 @@ module DoctorCliTests =
     let ``doctor strict exact working-tree scan fails when read-only scan execution fails`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 withWorkingTreeScanner (fun _ _ -> Task.FromResult(Error "simulated read-only scan failure")) (fun () ->
                     /// Verifies that the CLI doctor scenario exits with the expected process status.
@@ -2289,14 +2398,14 @@ module DoctorCliTests =
                     workingTree.GetProperty("Severity").GetString() |> should equal "Error"
 
                     workingTree.GetProperty("Summary").GetString()
-                    |> should contain "Working-tree scan failed without updating local state: simulated read-only scan failure")))
+                    |> should contain "Working-tree scan failed without updating local state")))
 
     /// Verifies that doctor working tree category selector runs scan.
     [<Test>]
     let ``doctor working-tree category selector runs scan`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
@@ -2327,7 +2436,7 @@ module DoctorCliTests =
     let ``doctor working-tree default quiet modes emit no successful diagnostic output`` output =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 let indexedWriteTime = DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                 File.WriteAllText(Path.Combine(root, "changed.txt"), "old content")
                 File.SetLastWriteTimeUtc(Path.Combine(root, "changed.txt"), indexedWriteTime)
@@ -2347,20 +2456,11 @@ module DoctorCliTests =
     let ``doctor working-tree verbose select emits clean scalar without progress text`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
-                    runWithCapturedStdoutAndStderr
-                        [|
-                            "--output"
-                            "Verbose"
-                            "doctor"
-                            "--full"
-                            "--offline"
-                            "--select"
-                            "Status"
-                        |]
+                    runWithCapturedStdoutAndStderr [| "--output"; "Verbose"; "doctor"; "--full"; "--select"; "Status" |]
 
                 exitCode |> should equal 0
                 standardError |> should equal String.Empty
@@ -3317,7 +3417,7 @@ notes.txt # inline comment
                 checks[0].GetProperty("Status").GetString() |> should equal "Ok"
 
                 checks[0].GetProperty("Summary").GetString()
-                |> should contain "parsing is reported"
+                |> should contain "config.file.parse"
 
                 checks[1].GetProperty("Id").GetString() |> should equal "config.file.parse"
 
@@ -3389,7 +3489,8 @@ notes.txt # inline comment
 
                 check.GetProperty("Status").GetString() |> should equal "Warning"
 
-                check.GetProperty("Summary").GetString() |> should contain "no file was created"
+                check.GetProperty("Summary").GetString()
+                |> should contain "Doctor did not create it."
 
                 snapshotFiles home |> should equal beforeHome
 
@@ -3545,7 +3646,7 @@ notes.txt # inline comment
     [<Test>]
     let ``doctor diagnostic exit codes map warning and failure reports`` () =
         let warningReport =
-            Doctor.createReportForChecks false true false Doctor.catalog
+            Doctor.createReportForChecks false true Doctor.catalog
             |> Doctor.withStatus "Warning"
 
         Doctor.diagnosticExitCode false warningReport |> should equal 0
