@@ -150,8 +150,7 @@ module Owner =
                     log.LogError("Exception details: {exception}", serialize exceptionResponse)
                     let graceError = GraceError.Create (getErrorMessage OwnerError.FailedWhileApplyingEvent) ownerEvent.Metadata.CorrelationId
 
-                    graceError
-                        .enhance("Exception details", exceptionResponse.``exception`` + exceptionResponse.innerException)
+                    (withExceptionDetails exceptionResponse graceError)
                         .enhance(nameof OwnerId, ownerDto.OwnerId)
                         .enhance(nameof OwnerName, ownerDto.OwnerName)
                         .enhance(nameof OwnerEventType, getDiscriminatedUnionFullName ownerEvent.Event)

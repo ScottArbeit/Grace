@@ -2059,7 +2059,10 @@ module Branch =
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
-    /// Coordinates process query processing for Grace Server.
+    /// Record the matched route only for a 500. An unavailable visibility check already has its own 503 log.
+    let private answerQueryFailure (context: HttpContext) (ex: exn) (error: GraceError) = QueryFailure.answer "/branch" ex error context
+
+    /// Validate and execute a Branch query, returning its result or a correlated error.
     let processQuery<'T, 'U when 'T :> BranchParameters>
         (context: HttpContext)
         (parameters: 'T)
@@ -2127,9 +2130,7 @@ module Branch =
                         .enhance(nameof BranchId, graceIds.BranchId)
                         .enhance("Path", context.Request.Path.Value)
 
-                return!
-                    context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                return! answerQueryFailure context ex graceError
         }
 
     /// Runs the normal branch query pipeline only after the target branch is observable to the caller.
@@ -4066,9 +4067,7 @@ module Branch =
                                     return! context |> result400BadRequest error
                             | None -> return! noOrderedBoundary ()
                 with ex ->
-                    return!
-                        context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
+                    return! answerQueryFailure context ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Returns the stored root and cursor for existing clients.
@@ -4160,9 +4159,7 @@ module Branch =
 
                             return! context |> result400BadRequest error
                 with ex ->
-                    return!
-                        context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
+                    return! answerQueryFailure context ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Replays the branch's eligible References created after a branch-scoped opaque cursor: one Branch Get for its
@@ -4237,9 +4234,7 @@ module Branch =
                                 return! context |> result200Ok returnValue
                             | Error _ -> return! invalidCursor ()
                 with ex ->
-                    return!
-                        context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
+                    return! answerQueryFailure context ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can

@@ -843,9 +843,7 @@ module DirectoryVersion =
             with ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                        ex
-                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                    |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
 
     /// Run a single-ID query after its validations pass.
@@ -1179,9 +1177,7 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Coordinates add grace ids processing for Grace Server.
@@ -1268,9 +1264,7 @@ module DirectoryVersion =
                 | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Get the Uri of the zip file for a directory version.

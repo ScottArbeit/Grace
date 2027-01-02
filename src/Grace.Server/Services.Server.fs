@@ -45,11 +45,7 @@ module Services =
     /// Gets try get header data needed by the server flow.
     let private tryGetHeader (context: HttpContext) headerName =
         match context.Request.Headers.TryGetValue headerName with
-        | true, values when
-            values.Count > 0
-            && not (String.IsNullOrWhiteSpace values[0])
-            ->
-            Some(values[ 0 ].ToString())
+        | true, values when values.Count > 0 && not (String.IsNullOrWhiteSpace values[0]) -> Some(values[0].ToString())
         | _ -> None
 
     /// Derives CLI client metadata from request headers so emitted Grace events can identify their caller.
@@ -60,8 +56,10 @@ module Services =
 
     /// Extracts the authenticated principal for event metadata, using `http` when no identity is attached.
     let private getPrincipalName (context: HttpContext) =
-        if isNull context.User.Identity
-           || String.IsNullOrWhiteSpace context.User.Identity.Name then
+        if
+            isNull context.User.Identity
+            || String.IsNullOrWhiteSpace context.User.Identity.Name
+        then
             "http"
         else
             context.User.Identity.Name
@@ -71,10 +69,7 @@ module Services =
         let metadata =
             {
                 Timestamp = getCurrentInstant ()
-                CorrelationId =
-                    context
-                        .Items[ Constants.CorrelationId ]
-                        .ToString()
+                CorrelationId = context.Items[Constants.CorrelationId].ToString()
                 Principal = getPrincipalName context
                 ClientType = tryCreateClientType context
                 Properties = new Dictionary<string, string>()
@@ -83,7 +78,7 @@ module Services =
         let graceIds = getGraceIds context
 
         if graceIds.RepositoryId <> RepositoryId.Empty then
-            metadata.Properties[ nameof RepositoryId ] <- $"{graceIds.RepositoryId}"
+            metadata.Properties[nameof RepositoryId] <- $"{graceIds.RepositoryId}"
 
         metadata
 
@@ -105,35 +100,29 @@ module Services =
                 let! parameters = JsonSerializer.DeserializeAsync(context.Request.Body, requestBodyType, Constants.JsonSerializerOptions)
 
                 if not <| isNull parameters then return Some parameters else return None
-            with
-            | ex -> return None
+            with ex ->
+                return None
         }
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result.
     let returnResult<'T> (statusCode: int) (result: 'T) (context: HttpContext) =
         task {
             try
-                Activity
-                    .Current
-                    .AddTag("correlation_id", getCorrelationId context)
-                    .AddTag("http.status_code", statusCode)
+                Activity.Current.AddTag("correlation_id", getCorrelationId context).AddTag("http.status_code", statusCode)
                 |> ignore
 
                 context.SetStatusCode(statusCode)
 
                 //log.LogDebug("{CurrentInstant}: In returnResult: StatusCode: {statusCode}; result: {result}", getCurrentInstantExtended(), statusCode, serialize result)
                 return! context.WriteJsonAsync(result) // .WriteJsonAsync() uses Grace's JsonSerializerOptions.
-            with
-            | ex -> return! context.WriteJsonAsync(GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+            with ex ->
+                return! context.WriteJsonAsync(GraceError.CreateWithException ex String.Empty (getCorrelationId context))
         }
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns a 404 Not found status.
     let result404NotFound (context: HttpContext) =
         task {
-            Activity
-                .Current
-                .AddTag("correlation_id", getCorrelationId context)
-                .AddTag("http.status_code", StatusCodes.Status404NotFound)
+            Activity.Current.AddTag("correlation_id", getCorrelationId context).AddTag("http.status_code", StatusCodes.Status404NotFound)
             |> ignore
 
             context.SetStatusCode(StatusCodes.Status404NotFound)
@@ -152,26 +141,24 @@ module Services =
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
 
-    /// Log a previously unreported 500 using the handler's fixed route and failure description.
     /// Keep ordinary correlation IDs searchable while excluding unrestricted header text from the log.
+    let internal correlationForLog (id: string) =
+        if
+            not (String.IsNullOrEmpty id)
+            && id.Length <= 64
+            && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id
+        then
+            id
+        else
+            "[redacted]"
+
+    /// Log a previously unreported 500 using the handler's fixed route and failure description.
     let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
         task {
             try
-                let logger =
-                    context
-                        .RequestServices
-                        .GetRequiredService<ILoggerFactory>()
-                        .CreateLogger("Grace.Server")
+                let logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Grace.Server")
 
-                let id = getCorrelationId context
-
-                let correlation =
-                    if not (String.IsNullOrEmpty id)
-                       && id.Length <= 64
-                       && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id then
-                        id
-                    else
-                        "[redacted]"
+                let correlation = correlationForLog (getCorrelationId context)
 
                 // Keep the original span for logging providers without forwarding scopes containing the raw request path.
                 let activity = Activity.Current
@@ -179,7 +166,7 @@ module Services =
                 let write =
                     use _flow = System.Threading.ExecutionContext.SuppressFlow()
 
-                    Task.Run (fun () ->
+                    Task.Run(fun () ->
                         let previous = Activity.Current
 
                         try
@@ -189,8 +176,8 @@ module Services =
                             Activity.Current <- previous)
 
                 do! write
-            with
-            | _ -> () // A logging failure must not change the response or trigger an outer handler's error log.
+            with _ ->
+                () // A logging failure must not change the response or trigger an outer handler's error log.
         }
 
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
@@ -221,9 +208,10 @@ module Services =
     /// request, and every request outside GRACE_TESTING, passes through at no cost beyond reading two values.
     let enterRequestTestGate (context: HttpContext) (headerName: string) (readyMessage: string) =
         task {
-            match Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
-                  context.Request.Headers.TryGetValue(headerName)
-                with
+            match
+                Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTestDescriptionClearPreAppendPort),
+                context.Request.Headers.TryGetValue(headerName)
+            with
             | configuredPort, (true, requestedPort) when
                 String.Equals(Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceTesting), "1", StringComparison.Ordinal)
                 && not (String.IsNullOrWhiteSpace configuredPort)

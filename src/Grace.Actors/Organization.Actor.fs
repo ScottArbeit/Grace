@@ -133,8 +133,7 @@ module Organization =
                             (OrganizationError.getErrorMessage OrganizationError.FailedWhileApplyingEvent)
                             organizationEvent.Metadata.CorrelationId
 
-                    graceError
-                        .enhance("Exception details", exceptionResponse.``exception`` + exceptionResponse.innerException)
+                    (withExceptionDetails exceptionResponse graceError)
                         .enhance(nameof OrganizationId, organizationDto.OrganizationId)
                         .enhance(nameof OrganizationName, organizationDto.OrganizationName)
                         .enhance(nameof OrganizationEventType, getDiscriminatedUnionFullName organizationEvent.Event)
