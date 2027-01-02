@@ -3480,12 +3480,25 @@ module Watch =
     /// Restores the evidence-retirement interleaving probe after deterministic Watch resync transition tests.
     let internal resetBeforeGraceWatchResyncEvidenceRetirementProbeForWatchTests () = beforeGraceWatchResyncEvidenceRetirementProbe <- fun () -> ()
 
+    /// Capture deletion generations before reading the working tree.
+    let private snapshotStatusTriggers () =
+        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+
+    /// A later deletion at the same path must survive the completed scan.
+    let private retireStatusTriggers (snapshot: StatusUpdateTriggerSnapshot array) =
+        for trigger in snapshot do
+            let pair = KeyValuePair(trigger.RelativePath, trigger.Generation)
+
+            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
+            |> ignore
+
     /// Atomically retires recovery evidence and resumes incremental mode only while this exact attempt still owns recovery.
-    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths =
+    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths scannedTriggers =
         lock graceWatchResyncTransitionLock (fun () ->
             if isGraceWatchResyncAttemptActive attempt then
                 retireFileRecoveryEvidenceForPaths recoveredEvidencePaths
                 removeUploadedFileVersionsForPaths recoveredEvidencePaths
+                retireStatusTriggers scannedTriggers
                 setGraceWatchRuntimeMode GraceWatchRuntimeMode.HealthyIncremental
                 true
             else
@@ -5300,9 +5313,7 @@ module Watch =
         |> Seq.toArray
 
     /// Coordinates status only trigger snapshot behavior for this CLI command path.
-    let private statusOnlyTriggerSnapshot () =
-        directoriesToProcess.Keys.ToArray(),
-        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+    let private statusOnlyTriggerSnapshot () = directoriesToProcess.Keys.ToArray(), snapshotStatusTriggers ()
 
     /// Coordinates drain status only triggers behavior for this CLI command path.
     let private drainStatusOnlyTriggers (directorySnapshot: string array) (statusTriggerSnapshot: StatusUpdateTriggerSnapshot array) =
@@ -5311,11 +5322,7 @@ module Watch =
         for directory in directorySnapshot do
             directoriesToProcess.TryRemove(directory, &removedPendingDirectory) |> ignore
 
-        for statusTrigger in statusTriggerSnapshot do
-            let pair = KeyValuePair(statusTrigger.RelativePath, statusTrigger.Generation)
-
-            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
-            |> ignore
+        retireStatusTriggers statusTriggerSnapshot
 
     /// Drains the watch work proven by either a scan-derived update or the matched pre-derived differences.
     let private drainAppliedStatusWork
@@ -9607,6 +9614,7 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
+                            let scannedTriggers = snapshotStatusTriggers ()
                             let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
@@ -9636,7 +9644,7 @@ module Watch =
 
                                 beforeGraceWatchResyncEvidenceRetirementProbe ()
 
-                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths then
+                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths scannedTriggers then
                                     let materializationPendingLatchOwned = hasManualPendingWatchWorkStatusFlag ()
 
                                     if materializationPendingLatchOwned then
