@@ -1589,17 +1589,26 @@ type BranchMarkForRecomputeSiloTests() =
         | Ok response -> response.ReturnValue
         | Error error -> failwith (serialize error)
 
-    /// Send real SDK requests over loopback. Only bearer validation and scope resolution are local substitutes.
+    /// Send SDK requests over loopback with a test caller who can read this Repository and write its receiving Branch.
     let serve (fixture: Fixture) (body: unit -> Task) =
         task {
             let builder = WebApplication.CreateBuilder(Array.empty<string>)
 
+            let repository = Resource.Repository(ownerId, organizationId, fixture.RepositoryId)
+            let branch = Resource.Branch(ownerId, organizationId, fixture.RepositoryId, fixture.BranchId)
+
             let permissions =
-                ActorTestHarness.dispatchProxy<Grace.Server.Security.IGracePermissionEvaluator>(fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Server.Security.IGracePermissionEvaluator>(fun methodInfo args ->
                     if methodInfo.Name <> "CheckAsync" then
                         failwith methodInfo.Name
 
-                    box (Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "No repository administration"))))
+                    let decision =
+                        match unbox<Operation> args[2], unbox<Resource> args[3] with
+                        | Operation.RepositoryRead, scope when scope = repository -> Grace.Types.Authorization.Allowed "Repository reader"
+                        | Operation.BranchWrite, scope when scope = branch -> Grace.Types.Authorization.Allowed "Branch writer"
+                        | _ -> Grace.Types.Authorization.Denied "No matching test permission"
+
+                    box (Task.FromResult(Grace.Server.Security.Decided decision)))
 
             builder.Services.AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(permissions)
             |> ignore

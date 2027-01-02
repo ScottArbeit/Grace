@@ -320,6 +320,395 @@ type IStoppingPromotionSet =
 /// Exercises the PromotionSet Get response from event replay through Orleans and API serialization.
 type PromotionSetSerializationTests() =
 
+    /// Capture permitted writes at the actor interface. No command runs and the reply exists only in this test.
+    let checkWriteDispatch manualApply =
+        let owner, organization, repo, receiving, id = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let pointer = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+
+        let stored =
+            { PromotionSetDto.Default with
+                OwnerId = owner
+                OrganizationId = organization
+                RepositoryId = repo
+                TargetBranchId = receiving
+                PromotionSetId = id
+                Status = if manualApply then PromotionSetStatus.Ready else PromotionSetStatus.Blocked
+            }
+
+        let promotion =
+            { ReferenceDto.Default with
+                RepositoryId = repo
+                BranchId = pointer.BranchId
+                ReferenceId = pointer.ReferenceId
+                DirectoryId = pointer.DirectoryVersionId
+                ReferenceType = ReferenceType.Promotion
+                Visibility = ResourceVisibility.Public
+            }
+
+        let source = { Grace.Types.Branch.BranchDto.Default with RepositoryId = repo; BranchId = pointer.BranchId; Visibility = ResourceVisibility.Public }
+        let calls = ResizeArray<string>()
+        let dispatched = ResizeArray<PromotionSetCommand * EventMetadata>()
+        let reply = Guid.NewGuid().ToString()
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                let key = unbox<Guid> key
+                let grainId = GrainId.Create(kind.Name, string key)
+                let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.)
+
+                if kind = typeof<IPromotionSetActor> && key = id then
+                    box (
+                        ActorTestHarness.turnGated<IStoppingPromotionSet> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo args ->
+                            calls.Add methodInfo.Name
+
+                            match methodInfo.Name with
+                            | "Get"
+                            | "GetForOperation" -> box (Task.FromResult stored)
+                            | "Handle"
+                            | "Apply"
+                            | "Recompute" ->
+                                let command =
+                                    match methodInfo.Name with
+                                    | "Apply" -> PromotionSetCommand.Apply([], unbox<UserId option> args[0])
+                                    | "Recompute" -> PromotionSetCommand.RecomputeStepsIfStale(unbox args[0])
+                                    | _ -> unbox args[0]
+
+                                let metadata = unbox<EventMetadata> args[1]
+                                dispatched.Add((command, metadata))
+                                box (Task.FromResult<GraceResult<string>>(Ok(GraceReturnValue.Create reply metadata.CorrelationId)))
+                            | name -> failwith name)
+                    )
+                elif kind = typeof<IReferenceActor> && key = pointer.ReferenceId then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IReferenceActor>(fun methodInfo _ ->
+                            if methodInfo.Name <> "Get" then
+                                failwith methodInfo.Name
+
+                            calls.Add "Promotion"
+                            box (Task.FromResult promotion))
+                    )
+                elif kind = typeof<IBranchActor> && key = pointer.BranchId then
+                    box (
+                        ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
+                        <| ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                            if methodInfo.Name <> "Get" then
+                                failwith methodInfo.Name
+
+                            calls.Add "Source"
+                            box (Task.FromResult source))
+                    )
+                else
+                    failwith $"Unexpected grain {kind.Name} {key}")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let branch = Grace.Types.Authorization.Resource.Branch(owner, organization, repo, receiving)
+
+                let evaluator =
+                    ActorTestHarness.dispatchProxy<IGracePermissionEvaluator>(fun methodInfo args ->
+                        if methodInfo.Name <> "CheckAsync" then
+                            failwith methodInfo.Name
+
+                        let decision =
+                            match unbox<Grace.Types.Authorization.Operation> args[2], unbox<Grace.Types.Authorization.Resource> args[3] with
+                            | Grace.Types.Authorization.Operation.BranchWrite, resource when resource = branch ->
+                                calls.Add "BranchWrite"
+                                Grace.Types.Authorization.Allowed "receiving Branch"
+                            | _ -> Grace.Types.Authorization.Denied "no other permission"
+
+                        box (Task.FromResult(Decided decision)))
+
+                use services =
+                    ServiceCollection()
+                        .AddGiraffe()
+                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                        .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                        .BuildServiceProvider()
+
+                let step = Guid.NewGuid()
+                let decision = { FilePath = "file"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Serialization.Skippable.Skip }
+
+                let cases: (string * HttpHandler * Parameters.PromotionSet.PromotionSetParameters * PromotionSetCommand * string list) list =
+                    [
+                        "update-input-promotions",
+                        Grace.Server.PromotionSet.UpdateInputPromotions,
+                        Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(PromotionPointers = [ pointer ]),
+                        PromotionSetCommand.UpdateInputPromotions [ pointer ],
+                        [ "Get"; "BranchWrite"; "Promotion"; "Source"; "Handle" ]
+                        "recompute",
+                        Grace.Server.PromotionSet.Recompute,
+                        Parameters.PromotionSet.RecomputePromotionSetParameters(Reason = "review"),
+                        PromotionSetCommand.RecomputeStepsIfStale(Some "review"),
+                        [ "GetForOperation"; "BranchWrite"; "Recompute" ]
+                        $"{id}/resolve-conflicts",
+                        Grace.Server.PromotionSet.ResolveConflicts id,
+                        Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                            StepId = string step,
+                            BlockedCorrelationId = "blocked",
+                            Decisions = [ decision ]
+                        ),
+                        PromotionSetCommand.ResolveConflicts(step, "blocked", [ decision ]),
+                        [ "Get"; "BranchWrite"; "Handle" ]
+                        "delete",
+                        Grace.Server.PromotionSet.Delete,
+                        Parameters.PromotionSet.DeletePromotionSetParameters(DeleteReason = "obsolete"),
+                        PromotionSetCommand.DeleteLogical(false, DeleteReason "obsolete"),
+                        [ "Get"; "BranchWrite"; "Handle" ]
+                    ]
+
+                let selected =
+                    if manualApply then
+                        [
+                            "apply",
+                            Grace.Server.PromotionSet.Apply,
+                            (Parameters.PromotionSet.ApplyPromotionSetParameters() :> Parameters.PromotionSet.PromotionSetParameters),
+                            PromotionSetCommand.Apply([], Some(UserId "reviewer")),
+                            [ "GetForOperation"; "BranchWrite"; "Apply" ]
+                        ]
+                    else
+                        cases
+
+                for path, handler, parameters, expected, order in selected do
+                    calls.Clear()
+                    dispatched.Clear()
+                    use activity = new Diagnostics.Activity("write")
+                    activity.Start() |> ignore
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+
+                    context.User <-
+                        Security.Claims.ClaimsPrincipal(Security.Claims.ClaimsIdentity([ Security.Claims.Claim("grace_user_id", "reviewer") ], "test"))
+
+                    context.Request.Method <- "POST"
+                    context.Request.Path <- PathString("/promotion-set/" + path)
+                    context.Request.ContentType <- "application/json"
+                    let correlation = if manualApply then Guid.NewGuid().ToString("N") else path
+                    context.Items[Constants.CorrelationId] <- correlation
+
+                    context.Items[nameof GraceIds] <-
+                        { GraceIds.Default with
+                            OwnerId = owner
+                            OrganizationId = organization
+                            RepositoryId = repo
+                            BranchId = pointer.BranchId
+                            OwnerIdString = string owner
+                            OrganizationIdString = string organization
+                            RepositoryIdString = string repo
+                            BranchIdString = string pointer.BranchId
+                            CorrelationId = correlation
+                        }
+
+                    parameters.PromotionSetId <- string id
+                    use input = new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, parameters.GetType(), Constants.JsonSerializerOptions))
+                    use output = new IO.MemoryStream()
+                    context.Request.Body <- input
+                    context.Response.Body <- output
+                    let! _ = handler earlyReturn context
+                    Assert.That(context.Response.StatusCode, Is.EqualTo 200, path)
+                    Assert.That(List.ofSeq calls, Is.EqualTo order, $"{path} called {List.ofSeq calls}, expected {order}")
+                    let command, metadata = Seq.exactlyOne dispatched
+                    Assert.That(command, Is.EqualTo expected, path)
+                    Assert.That(metadata.CorrelationId, Is.EqualTo correlation)
+                    let result = JsonSerializer.Deserialize<GraceReturnValue<string>>(output.ToArray(), Constants.JsonSerializerOptions)
+                    Assert.That(result.ReturnValue, Is.EqualTo reply, path)
+                    Assert.That(result.CorrelationId, Is.EqualTo correlation)
+            })
+
+    /// Check input updates, recomputation, conflict resolution and deletion.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReceivingBranchWriterDispatchesPromotionSetCommands() = checkWriteDispatch false
+
+    /// Manual Apply must forward the caller to the dedicated actor method exactly once.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReceivingBranchWriterDispatchesManualApply() = checkWriteDispatch true
+
+    /// Exercise the HTTP handlers against a replayed creation event. The actor double has no command implementation.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PromotionSetHandlersCheckStoredScopeAfterVisibility() =
+        let owner, organization, repo, receiving, id = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let otherRepo, otherBranch = Guid.NewGuid(), Guid.NewGuid()
+
+        let created: PromotionSetEvent =
+            {
+                Event = Created(id, owner, organization, repo, receiving, ResourceVisibility.Public, ResourceOwnership.RepositoryOwned, Option.None)
+                Metadata = EventMetadata.New "stored" "author"
+            }
+
+        let stored = PromotionSetDto.UpdateDto created PromotionSetDto.Default
+
+        let hidden =
+            { stored with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned; CreatorUserId = Some(UserId "author") }
+
+        let mutable current = stored
+        let calls = ResizeArray<string>()
+
+        let actor =
+            ActorTestHarness.turnGated<IStoppingPromotionSet>
+                (SimulatedGrainTurns("permissions", TimeSpan.FromSeconds 5.))
+                (GrainId.Create("promotionset", string id))
+            <| ActorTestHarness.dispatchProxy<IPromotionSetActor>(fun methodInfo _ ->
+                calls.Add methodInfo.Name
+
+                match methodInfo.Name with
+                | "Get"
+                | "GetForOperation" -> box (Task.FromResult current)
+                | "GetEvents" -> box (Task.FromResult([| created |] :> Collections.Generic.IReadOnlyList<PromotionSetEvent>))
+                | name -> failwith $"Unexpected command or inspection: {name}")
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind <> typeof<IPromotionSetActor> || unbox<Guid> key <> id then
+                    failwith $"Unexpected grain {kind.Name} {key}"
+
+                box actor)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let repository = Grace.Types.Authorization.Resource.Repository(owner, organization, repo)
+                let branch = Grace.Types.Authorization.Resource.Branch(owner, organization, repo, receiving)
+                let read = Grace.Types.Authorization.Operation.RepositoryRead, repository
+                let write = Grace.Types.Authorization.Operation.BranchWrite, branch
+                let admin = Grace.Types.Authorization.Operation.RepositoryAdmin, repository
+                let checks = ResizeArray<Grace.Types.Authorization.Operation * Grace.Types.Authorization.Resource>()
+                let mutable reader = false
+
+                let evaluator =
+                    ActorTestHarness.dispatchProxy<IGracePermissionEvaluator>(fun methodInfo args ->
+                        if methodInfo.Name <> "CheckAsync" then
+                            failwith methodInfo.Name
+
+                        let check = unbox args[2], unbox args[3]
+                        checks.Add check
+
+                        let decision =
+                            if reader && check = read then
+                                Grace.Types.Authorization.Allowed "reader"
+                            else
+                                Grace.Types.Authorization.Denied "no grant"
+
+                        box (Task.FromResult(Decided decision)))
+
+                use services =
+                    ServiceCollection()
+                        .AddGiraffe()
+                        .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                        .AddSingleton<IGracePermissionEvaluator>(evaluator)
+                        .BuildServiceProvider()
+
+                /// Supply different request identifiers so a permission check on request data cannot pass unnoticed.
+                let invoke path (handler: HttpHandler) (parameters: Parameters.PromotionSet.PromotionSetParameters) requestedRepo expected =
+                    task {
+                        calls.Clear()
+                        checks.Clear()
+                        use activity = new Diagnostics.Activity("permissions")
+                        activity.Start() |> ignore
+                        let context = DefaultHttpContext()
+                        context.RequestServices <- services
+
+                        context.User <-
+                            Security.Claims.ClaimsPrincipal(Security.Claims.ClaimsIdentity([ Security.Claims.Claim("grace_user_id", "reviewer") ], "test"))
+
+                        context.Request.Method <- "POST"
+                        context.Request.Path <- PathString("/promotion-set/" + path)
+                        context.Request.ContentType <- "application/json"
+                        context.Items[Constants.CorrelationId] <- "permissions"
+
+                        context.Items[nameof GraceIds] <-
+                            { GraceIds.Default with
+                                OwnerId = owner
+                                OrganizationId = organization
+                                RepositoryId = requestedRepo
+                                BranchId = otherBranch
+                                OwnerIdString = string owner
+                                OrganizationIdString = string organization
+                                RepositoryIdString = string requestedRepo
+                                BranchIdString = string otherBranch
+                                CorrelationId = "permissions"
+                            }
+
+                        parameters.PromotionSetId <- string id
+                        parameters.RepositoryId <- string otherRepo
+                        use input = new IO.MemoryStream(JsonSerializer.SerializeToUtf8Bytes(parameters, parameters.GetType(), Constants.JsonSerializerOptions))
+                        use output = new IO.MemoryStream()
+                        context.Request.Body <- input
+                        context.Response.Body <- output
+                        let! _ = handler earlyReturn context
+                        Assert.That(context.Response.StatusCode, Is.EqualTo(expected: int), path)
+                        return Text.Encoding.UTF8.GetString(output.ToArray())
+                    }
+
+                /// Compare the whole response except for the time each request completed.
+                let stableBody (body: string) =
+                    let json = Nodes.JsonNode.Parse(body).AsObject()
+                    json.Remove("EventTime") |> ignore
+                    json.ToJsonString()
+
+                let pointer = { BranchId = otherBranch; ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+                let decision = { FilePath = "file"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Serialization.Skippable.Skip }
+
+                let routes: (string * HttpHandler * Parameters.PromotionSet.PromotionSetParameters) list =
+                    [
+                        "get", Grace.Server.PromotionSet.Get, Parameters.PromotionSet.GetPromotionSetParameters()
+                        "get-events", Grace.Server.PromotionSet.GetEvents, Parameters.PromotionSet.GetPromotionSetEventsParameters()
+                        "update-input-promotions",
+                        Grace.Server.PromotionSet.UpdateInputPromotions,
+                        Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(PromotionPointers = [ pointer ])
+                        "recompute", Grace.Server.PromotionSet.Recompute, Parameters.PromotionSet.RecomputePromotionSetParameters()
+                        "apply", Grace.Server.PromotionSet.Apply, Parameters.PromotionSet.ApplyPromotionSetParameters()
+                        $"{id}/resolve-conflicts",
+                        Grace.Server.PromotionSet.ResolveConflicts id,
+                        Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                            StepId = string (Guid.NewGuid()),
+                            BlockedCorrelationId = "blocked",
+                            Decisions = [ decision ]
+                        )
+                        "delete", Grace.Server.PromotionSet.Delete, Parameters.PromotionSet.DeletePromotionSetParameters()
+                    ]
+
+                for path, handler, parameters in routes do
+                    let isRead = path = "get" || path = "get-events"
+                    let lookup = if path = "apply" || path = "recompute" then "GetForOperation" else "Get"
+                    let missingStatus = if isRead then 200 else 400
+                    let request = invoke path handler parameters
+                    current <- stored
+                    reader <- false
+                    let! refused = request repo 403
+                    Assert.That(JsonSerializer.Deserialize<string>(refused), Is.EqualTo "Forbidden.", path)
+                    Assert.That(checks.ToArray(), Is.EqualTo [| admin; (if isRead then read else write) |], path)
+                    Assert.That(calls.ToArray(), Is.EqualTo [| lookup |], path)
+
+                    reader <- true
+                    current <- PromotionSetDto.Default
+                    let! missing = request repo missingStatus
+                    Assert.That(checks, Is.Empty, path)
+                    let! missingElsewhere = request otherRepo missingStatus
+                    current <- hidden
+                    let! invisible = request repo missingStatus
+                    Assert.That(stableBody invisible, Is.EqualTo(stableBody missing), path)
+                    Assert.That(checks.ToArray(), Is.EqualTo [| admin |], path)
+                    Assert.That(calls.ToArray(), Is.EqualTo [| lookup |], path)
+                    current <- stored
+                    let! mismatch = request otherRepo missingStatus
+                    Assert.That(stableBody mismatch, Is.EqualTo(stableBody missingElsewhere), path)
+                    Assert.That(checks, Is.Empty, path)
+                    Assert.That(calls.ToArray(), Is.EqualTo [| lookup |], path)
+
+                    if isRead then
+                        let! body = request repo 200
+                        Assert.That(checks.ToArray(), Is.EqualTo [| admin; read |], path)
+
+                        if path = "get" then
+                            let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(body, Constants.JsonSerializerOptions)
+                            Assert.That(result.ReturnValue.PromotionSetId, Is.EqualTo id)
+                            Assert.That(result.ReturnValue.TargetBranchId, Is.EqualTo receiving)
+                        else
+                            let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetEvent array>>(body, Constants.JsonSerializerOptions)
+                            Assert.That(result.ReturnValue |> Array.map _.Event, Is.EqualTo [| created.Event |])
+                            Assert.That(calls.ToArray(), Is.EqualTo [| "Get"; "GetEvents" |])
+            })
+
     /// A remote silo can stop accepting work while this subscriber still processes deliveries.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -1433,18 +1822,20 @@ type PromotionSetSerializationTests() =
                         let before = document.Document.Value
 
                         reads <- 0
-                        let! ordinary = invoke 200 false Option.None
-                        Assert.That(ordinary, Does.Contain(string id))
+                        let! ordinary = invoke 403 false Option.None
+                        Assert.That(ordinary, Does.Not.Contain(string id))
                         Assert.That(ordinary, Does.Not.Contain("ConflictInspection"))
-                        let! denied = invoke 200 false (Some request)
+                        let! denied = invoke 403 false (Some request)
                         Assert.That(denied, Does.Not.Contain(string id))
                         Assert.That(denied, Does.Not.Contain("private."))
                         Assert.That(reads, Is.Zero)
                         let summaryRequest = { request with BlockedCorrelationId = ""; PageSize = 0 }
-                        let! limited = invoke 200 false (Some summaryRequest)
-                        Assert.That(limited, Does.Contain(string id))
+                        let! limited = invoke 403 false (Some summaryRequest)
+                        Assert.That(limited, Does.Not.Contain(string id))
                         Assert.That(limited, Does.Not.Contain("ConflictInspection"))
                         Assert.That(limited, Does.Not.Contain("private."))
+                        Assert.That(reads, Is.Zero)
+                        Assert.That(document.Document.Value, Is.EqualTo before)
                         let! _ = invoke 400 true (Some { request with BlockedCorrelationId = "stale" })
                         let! _ = invoke 400 true (Some { request with PageSize = 1001 })
                         let! _ = invoke 400 true (Some { request with BlockedCorrelationId = ""; Offset = 1 })
