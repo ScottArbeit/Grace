@@ -80,6 +80,9 @@ module Branch =
     /// Preserves duplicate-correlation rejection except when a durable exact Reference retry proves idempotency.
     let internal shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition = hasDuplicateCorrelation && disposition <> MatchingRetry
 
+    /// A mode change cannot undo a Promotion that was already saved.
+    let internal requiresPromotionSet mode disposition = mode = BranchPromotionMode.GroupOnly && disposition <> Some MatchingRetry
+
     /// Emits a Branch Reference transition only when the caller-owned Reference does not already exist.
     let internal shouldApplyReferenceEvent disposition = disposition = NewReference
 
@@ -1560,6 +1563,9 @@ module Branch =
                                 return Ok command
                             | Some _ -> return Error(GraceError.Create (BranchError.getErrorMessage BranchAlreadyExists) metadata.CorrelationId)
                             | None -> return Ok command
+                        | BranchCommand.Assign _
+                        | BranchCommand.Promote _ when requiresPromotionSet branchDto.PromotionMode referenceDisposition ->
+                            return Error(GraceError.Create "This Branch accepts Promotions only through a PromotionSet." metadata.CorrelationId)
                         | BranchCommand.Promote(_, _, _, _, _, _, basedOn) when basedOn <> ReferenceId.Empty && branchDto.UpdatedAt.IsSome ->
                             match referenceDisposition with
                             | Some ConflictingReference ->
