@@ -4,7 +4,7 @@ open Grace.Operations.Data.StorageByteTime
 open NUnit.Framework
 open System
 
-/// Covers daily byte-time when a counter's stored times go backward. All data is synthetic and no database is used.
+/// Covers daily byte-time with clock reversals and late deliveries. All data is synthetic and no database is used.
 ///
 /// Ways the calculation can fail:
 /// - It compares a change with the stored time before it, so a second consecutive reversal keeps a time that is too early.
@@ -12,6 +12,7 @@ open System
 /// - It moves usage to the wrong side of midnight, or rounds away nanoseconds.
 /// - It drops the changes before an opening, so a reversal just after the opening isn't adjusted.
 /// - It keeps old adjusted times after a late change arrives.
+/// - It revises the day of a late addition but leaves the following day's opening unchanged.
 /// - It treats a clock reversal as missing coverage, or hides missing coverage.
 /// - It overflows `int64`, in the usage or in the size of a correction.
 [<TestFixture>]
@@ -42,6 +43,21 @@ type StorageByteTimeTests() =
         Assert.That(calculateDay day true [ idle ], Is.EqualTo(byteSeconds 8_640_000L))
         Assert.That(calculateDay day true [ idle; tenSeconds ], Is.EqualTo(byteSeconds 8_640_400L))
         Assert.That(calculateDay nextDay true [ tenSeconds ], Is.EqualTo(byteSeconds 0L))
+
+    /// A previously unseen addition revises both provisional days. The second day has no changes of its own.
+    [<Test>]
+    member _.LateAdditionChangesTheNextDaysOpening() =
+        let before = [ fromZero [] ]
+        Assert.That(calculateDay day true before, Is.EqualTo(byteSeconds 0L))
+        Assert.That(calculateDay nextDay true before, Is.EqualTo(byteSeconds 0L))
+
+        let after =
+            [
+                fromZero [ change 1L 40L day 23 59 55 ]
+            ]
+
+        Assert.That(calculateDay day true after, Is.EqualTo(byteSeconds 200L))
+        Assert.That(calculateDay nextDay true after, Is.EqualTo(byteSeconds 3_456_000L))
 
     /// Verifies that two reversals in a row both use the last adjusted time. Stored times alone give 200 byte-seconds, and
     /// comparing each change only with the stored time before it gives 600.
