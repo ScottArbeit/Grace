@@ -128,6 +128,11 @@ module Interfaces =
             setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
                 Task<bool>
 
+        /// Reveals a Promotion on this Branch in one Branch turn. Revealing a private PromotionSet's applied terminal
+        /// publishes it, so that Reveal first reserves the terminal in the Branch's publication record (Decision 34R2A).
+        abstract member RevealPromotion:
+            referenceId: ReferenceId * operationId: string * reason: string * metadata: EventMetadata -> Task<GraceResult<ReferenceDto>>
+
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 

@@ -213,9 +213,73 @@ type IGatedDirectoryVersionActor =
 
 /// Drives real Grace grains in process: grain identity, a grain factory, grain storage documents, and the Cosmos SDK
 /// serializer that Grace's grain storage uses.
+/// Keeps the records a directly constructed grain reads and writes by key, such as a Branch's publication record, in
+/// memory. A write must present the stored ETag, as Cosmos storage requires. Each test sees only its own records, so
+/// tests that reuse fixed IDs don't share them.
+type ActorTestRecordStorage() =
+    let records = Dictionary<string, obj * string>()
+
+    /// The current test's ID, or empty outside a test, as in a child process.
+    static let testScope () =
+        try
+            TestContext.CurrentContext.Test.ID
+        with _ ->
+            String.Empty
+
+    interface Orleans.Storage.IGrainStorage with
+        member _.ReadStateAsync<'T>(name: string, grainId: GrainId, state: IGrainState<'T>) =
+            lock records (fun () ->
+                match records.TryGetValue $"{testScope ()}/{name}/{grainId}" with
+                | true, (value, etag) ->
+                    state.State <- unbox<'T> value
+                    state.ETag <- etag
+                    state.RecordExists <- true
+                | _ -> state.RecordExists <- false)
+
+            Task.CompletedTask
+
+        member _.WriteStateAsync<'T>(name: string, grainId: GrainId, state: IGrainState<'T>) =
+            lock records (fun () ->
+                let key = $"{testScope ()}/{name}/{grainId}"
+
+                let stored =
+                    match records.TryGetValue key with
+                    | true, (_, etag) -> etag
+                    | _ -> null
+
+                if stored <> state.ETag then
+                    raise (Orleans.Storage.InconsistentStateException("The record changed.", stored, state.ETag))
+
+                let etag = string (Guid.NewGuid())
+                records[key] <- (box state.State, etag)
+                state.ETag <- etag
+                state.RecordExists <- true)
+
+            Task.CompletedTask
+
+        member _.ClearStateAsync<'T>(name: string, grainId: GrainId, state: IGrainState<'T>) =
+            lock records (fun () ->
+                records.Remove $"{testScope ()}/{name}/{grainId}" |> ignore
+                state.RecordExists <- false)
+
+            Task.CompletedTask
+
 module ActorTestHarness =
 
     let private instanceMembers = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+
+    /// The services every grain constructed in a test shares, with its keyed records kept in memory. Record keys carry
+    /// each test's own IDs, so tests don't see each other's records.
+    let recordServices: IServiceProvider =
+        Microsoft.Extensions.DependencyInjection.ServiceCollection()
+        |> fun collection ->
+            Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddKeyedSingleton<Orleans.Storage.IGrainStorage>(
+                collection,
+                Grace.Shared.Constants.GraceActorStorage,
+                ActorTestRecordStorage() :> Orleans.Storage.IGrainStorage
+            )
+        |> Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider
+        :> IServiceProvider
 
     /// Creates an interface double whose calls all go to `handler`.
     let dispatchProxy<'T> (handler: MethodInfo -> obj array -> obj) =
@@ -270,6 +334,7 @@ module ActorTestHarness =
             dispatchProxy<IGrainContext>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "get_GrainId" -> box grainId
+                | "get_ActivationServices" -> box recordServices
                 | name -> failwith $"Unexpected grain context call {name}.")
 
         let runtime =

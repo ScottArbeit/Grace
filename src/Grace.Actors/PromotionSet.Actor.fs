@@ -219,7 +219,9 @@ module PromotionSet =
             branchDto.LatestReference.DirectoryId
 
     /// Reads the Promotion this PromotionSet must be computed against, with its root and creation time. None means the
-    /// installed Promotion can't be used by this set.
+    /// installed Promotion can't be used by this set. A public set builds only on the Branch's current Promotion, which
+    /// its publication record decides (Decision 34R2A). A private contributor-owned set can also build on its creator's
+    /// newer private Promotions, which only the query finds.
     let private readCurrentTerminalPromotion (promotionSetDto: PromotionSetDto) correlationId =
         task {
             let repositoryId = promotionSetDto.RepositoryId
@@ -235,7 +237,12 @@ module PromotionSet =
                 else
                     Task.FromResult false
 
-            let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+            let! queried =
+                if promotionSetDto.Visibility = ResourceVisibility.Public then
+                    Task.FromResult Option.None
+                else
+                    findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+
             let branch = Branch.CreateActorProxy branchId repositoryId correlationId
             let! slot = branch.GetLatestPromotion correlationId
 

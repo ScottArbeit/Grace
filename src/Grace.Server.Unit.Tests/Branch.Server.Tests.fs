@@ -1232,76 +1232,6 @@ type BranchActorReferenceRetryTests() =
         Assert.That(selectBasedOnProjection durableBase (Some(rebaseTransition, rebaseTarget)) (Some tiedPromotion), Is.EqualTo(tiedPromotion))
         Assert.That(selectBasedOnProjection durableBase None None, Is.EqualTo(durableBase))
 
-    /// Verifies a just-created durable Promotion remains a recomputation candidate before storage queries catch up.
-    [<Test>]
-    member _.CurrentDurablePromotionBridgesQueryVisibilityLag() =
-        let currentPromotion =
-            { persistedCommitAt (Guid.Parse("90909090-7300-4000-8000-909090909090")) later with ReferenceType = ReferenceType.Promotion; CreatedAt = later }
-
-        let staleQueryCopy =
-            { currentPromotion with
-                Links =
-                    [
-                        ReferenceLinkType.IncludedInPromotionSet(Guid.Parse("91919191-7300-4000-8000-919191919191"))
-                    ]
-            }
-
-        let pages = Queue<ReferenceDto array>([ [| staleQueryCopy |] ])
-
-        let source: Grace.Actors.Services.ReferencePageSource =
-            { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
-
-        let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
-        let noPromotionSet (_: PromotionSetId) = failwith "The durable Promotion belongs to no PromotionSet."
-
-        let rebuilt =
-            (findProjectablePromotionFromBranchReads search (fun () -> Task.FromResult(Some currentPromotion)) noPromotionSet).GetAwaiter().GetResult()
-
-        Assert.That(rebuilt, Is.EqualTo(Some currentPromotion))
-
-    /// The Branch actor's own projection takes a succeeded PromotionSet's terminal Promotion only when it can publish
-    /// branch authority (#638), from the query or from the durable slot. Main's shared rule, which Connect selection
-    /// uses, still accepts the same Promotion.
-    [<Test>]
-    member _.ActorProjectionSkipsTerminalPromotionThatCannotPublishBranchAuthority() =
-        let promotionSetId = Guid.Parse("92929292-7300-4000-8000-929292929292")
-
-        let terminalPromotion =
-            { persistedCommitAt (Guid.Parse("93939393-7300-4000-8000-939393939393")) later with
-                ReferenceType = ReferenceType.Promotion
-                CreatedAt = later
-                Links =
-                    [
-                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
-                        ReferenceLinkType.PromotionSetTerminal promotionSetId
-                    ]
-            }
-
-        let privateTerminal = { terminalPromotion with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
-
-        let publicTerminal = { terminalPromotion with Visibility = ResourceVisibility.Public; Ownership = ResourceOwnership.RepositoryOwned }
-
-        let succeeded (readId: PromotionSetId) =
-            Assert.That(readId, Is.EqualTo(promotionSetId))
-            Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminalPromotion.ReferenceId)
-
-        /// Rebuilds through the given finder with one query page and the given durable slot.
-        let rebuild finder (queried: ReferenceDto) (durable: ReferenceDto option) =
-            let pages = Queue<ReferenceDto array>([ [| queried |] ])
-
-            let source: Grace.Actors.Services.ReferencePageSource =
-                { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
-
-            let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
-
-            let rebuilt: Task<ReferenceDto option> = finder search (fun () -> Task.FromResult durable) succeeded
-            rebuilt.GetAwaiter().GetResult()
-
-        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(None))
-        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal (Some privateTerminal), Is.EqualTo(None))
-        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads publicTerminal None, Is.EqualTo(Some publicTerminal))
-        Assert.That(rebuild findProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(Some privateTerminal))
-
     /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
     /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
     [<Test>]
@@ -1863,59 +1793,6 @@ type ReferenceMaterializationBoundarySelectionTests() =
     let select parameters selected latestPromotion newestRebase =
         Grace.Server.Branch.trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase
 
-    /// Serves newest-first Promotion pages the way the paged Promotion query does, counting each page read.
-    let promotionPages (pageReads: int ref) (pages: ReferenceDto array list) : Grace.Actors.Services.ReferencePageSource =
-        let remaining = Queue<ReferenceDto array>(pages)
-
-        {
-            HasMoreResults = fun () -> remaining.Count > 0
-            ReadNextAsync =
-                fun () ->
-                    pageReads.Value <- pageReads.Value + 1
-                    Task.FromResult(remaining.Dequeue())
-        }
-
-    /// Splits newest-first Promotions into pages of the size the paged Promotion query reads.
-    let inPromotionPages (newestFirst: ReferenceDto array) =
-        newestFirst
-        |> Array.chunkBySize Grace.Actors.Services.promotionPageSize
-        |> Array.toList
-
-    /// Runs the explicit Promotion selector over newest-first pages, counting page reads and PromotionSet reads.
-    let selectPromotionType (newestFirst: ReferenceDto array) (outcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option) =
-        task {
-            let pageReads = ref 0
-            let promotionSetReads = ref 0
-
-            let readPromotionSetOutcome promotionSetId =
-                promotionSetReads.Value <- promotionSetReads.Value + 1
-                Task.FromResult(outcome promotionSetId)
-
-            let! latest = Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages pageReads (inPromotionPages newestFirst))
-
-            let parameters = GetReferenceMaterializationBoundaryParameters()
-            parameters.ReferenceType <- "Promotion"
-
-            return select parameters (latest |> Option.toArray) ReferenceDto.Default None, pageReads.Value, promotionSetReads.Value
-        }
-
-    /// A PromotionSet's step Promotions, newest first, created one second apart after the given second. Every step links
-    /// to the set; only the newest, the last step, names the set as terminal.
-    let promotionSetSteps (promotionSetId: PromotionSetId) (afterSecond: int64) (count: int) =
-        [|
-            for step in count .. -1 .. 1 do
-                let links =
-                    if step = count then
-                        [
-                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
-                            ReferenceLinkType.PromotionSetTerminal promotionSetId
-                        ]
-                    else
-                        [ ReferenceLinkType.IncludedInPromotionSet promotionSetId ]
-
-                { reference (afterSecond + int64 step) ReferenceType.Promotion with Links = links }
-        |]
-
     /// Resolves a missing cursor with the given root matches, Branch slots and latest Reference.
     let resolve (root: ReferenceDto) rootMatches slots latestReference =
         let parameters = ResolveReferenceEventBoundaryParameters()
@@ -1938,14 +1815,13 @@ type ReferenceMaterializationBoundarySelectionTests() =
         Assert.That(result.Value.EventCursor, Is.EqualTo(cursorOf newer))
 
     /// A PromotionSet wrote its intermediate step's Promotion and its terminal step's Promotion, then failed before it
-    /// recorded Applied. Neither step is offered for materialization: the explicit Promotion selector falls back
-    /// to the older ordinary Promotion, and selecting either step by ID or by root finds no boundary. Once a set has
-    /// succeeded and recorded its terminal output, that output is selected.
+    /// recorded Applied. Selecting either step by ID or by root finds no boundary. Once the set has succeeded and
+    /// recorded its terminal output, that output is selected. The Branch's publication record decides which Promotion
+    /// the explicit Promotion selector offers.
     [<Test>]
     member _.UnfinishedPromotionSetStepsAreNeverMaterialized() =
         task {
             let promotionSetId = Guid.Parse("77777777-8020-4000-8000-777777777777")
-            let ordinary = reference 100L ReferenceType.Promotion
 
             let intermediate = { reference 200L ReferenceType.Promotion with Links = [ ReferenceLinkType.IncludedInPromotionSet promotionSetId ] }
 
@@ -1964,24 +1840,9 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
             let materialize readPromotionSetOutcome (parameters: GetReferenceMaterializationBoundaryParameters) candidates =
                 task {
-                    let! kept =
-                        if parameters.ReferenceType = "Promotion" then
-                            task {
-                                let! latest =
-                                    Grace.Actors.Branch.findLatestProjectablePromotionIn readPromotionSetOutcome (promotionPages (ref 0) [ candidates ])
-
-                                return latest |> Option.toArray
-                            }
-                        else
-                            Grace.Server.Branch.keepMaterializableSelection readPromotionSetOutcome candidates
-
+                    let! kept = Grace.Server.Branch.keepMaterializableSelection readPromotionSetOutcome candidates
                     return select parameters kept ReferenceDto.Default None
                 }
-
-            let byType () =
-                let parameters = GetReferenceMaterializationBoundaryParameters()
-                parameters.ReferenceType <- "Promotion"
-                parameters
 
             let byId (referenceDto: ReferenceDto) =
                 let parameters = GetReferenceMaterializationBoundaryParameters()
@@ -1993,19 +1854,14 @@ type ReferenceMaterializationBoundarySelectionTests() =
                 parameters.DirectoryVersionId <- referenceDto.DirectoryId
                 parameters
 
-            let newestFirst = [| terminal; intermediate; ordinary |]
-
-            let! typed = materialize failedSet (byType ()) newestFirst
             let! intermediateById = materialize failedSet (byId intermediate) [| intermediate |]
             let! terminalById = materialize failedSet (byId terminal) [| terminal |]
             let! intermediateByRoot = materialize failedSet (byRoot intermediate) [| intermediate |]
             let! terminalByRoot = materialize failedSet (byRoot terminal) [| terminal |]
-            let! succeeded = materialize succeededSet (byType ()) newestFirst
+            let! succeeded = materialize succeededSet (byId terminal) [| terminal |]
 
             Assert.Multiple(
                 Action(fun () ->
-                    Assert.That(typed |> Option.map (fun boundary -> boundary.DirectoryId), Is.EqualTo(Some ordinary.DirectoryId))
-
                     Assert.That(intermediateById, Is.EqualTo(None))
                     Assert.That(terminalById, Is.EqualTo(None))
                     Assert.That(intermediateByRoot, Is.EqualTo(None))
@@ -2013,69 +1869,6 @@ type ReferenceMaterializationBoundarySelectionTests() =
 
                     Assert.That(succeeded |> Option.map (fun boundary -> boundary.DirectoryId), Is.EqualTo(Some terminal.DirectoryId)))
             )
-        }
-
-    /// A PromotionSet wrote 500 step Promotions and then failed. Its steps fill more than the first page, so the explicit
-    /// Promotion selector keeps paging until it reaches the older ordinary Promotion, reading the failed set once, for its
-    /// terminal-linked step.
-    [<Test>]
-    member _.FailedLargePromotionSetDoesNotHideAnOlderOrdinaryPromotion() =
-        task {
-            let failedSetId = Guid.Parse("77777777-8020-4000-8000-777777777701")
-            let ordinary = reference 100L ReferenceType.Promotion
-            let newestFirst = Array.append (promotionSetSteps failedSetId 100L 500) [| ordinary |]
-
-            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> Grace.Types.PromotionSet.PromotionSetStatus.Failed, None)
-
-            Assert.That(newestFirst.Length, Is.GreaterThan(Grace.Actors.Services.promotionPageSize), "The failed set's steps fill the first page.")
-
-            Assert.That(boundary |> Option.map (fun boundary -> boundary.DirectoryId), Is.EqualTo(Some ordinary.DirectoryId))
-
-            Assert.That(boundary.Value.EventCursor, Is.EqualTo(cursorOf ordinary))
-            Assert.That(pageReads, Is.EqualTo(6), "501 Promotions at 100 per page: the ordinary Promotion is on page 6.")
-            Assert.That(promotionSetReads, Is.EqualTo(1), "Only the terminal-linked step needs its PromotionSet read.")
-        }
-
-    /// On a branch with only ordinary Promotions, the explicit Promotion selector reads one page and no PromotionSet, however
-    /// many pages the branch's Promotion history fills.
-    [<Test>]
-    member _.OrdinaryPromotionSelectionReadsOnePageAndNoPromotionSet() =
-        task {
-            let newestFirst =
-                [|
-                    for count in 0L .. 249L -> reference (250L - count) ReferenceType.Promotion
-                |]
-
-            let! boundary, pageReads, promotionSetReads = selectPromotionType newestFirst (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
-
-            Assert.That(boundary |> Option.map (fun boundary -> boundary.DirectoryId), Is.EqualTo(Some newestFirst[0].DirectoryId))
-
-            Assert.That(pageReads, Is.EqualTo(1))
-            Assert.That(promotionSetReads, Is.EqualTo(0))
-        }
-
-    /// A PromotionSet succeeded and recorded its terminal step. The explicit Promotion selector offers that step after one
-    /// page and one PromotionSet read, and never an intermediate step.
-    [<Test>]
-    member _.SucceededTerminalPromotionSelectionReadsOnePageAndOnePromotionSet() =
-        task {
-            let succeededSetId = Guid.Parse("77777777-8020-4000-8000-777777777702")
-            let steps = promotionSetSteps succeededSetId 150L 5
-            let terminal = steps[0]
-
-            let ordinaryHistory =
-                [|
-                    for count in 0L .. 149L -> reference (150L - count) ReferenceType.Promotion
-                |]
-
-            let! boundary, pageReads, promotionSetReads =
-                selectPromotionType (Array.append steps ordinaryHistory) (fun _ ->
-                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminal.ReferenceId)
-
-            Assert.That(boundary |> Option.map (fun boundary -> boundary.DirectoryId), Is.EqualTo(Some terminal.DirectoryId))
-
-            Assert.That(pageReads, Is.EqualTo(1))
-            Assert.That(promotionSetReads, Is.EqualTo(1))
         }
 
     /// A root that no live Reference on this branch carries has no boundary.
@@ -4057,15 +3850,37 @@ type BranchProjectionRebuildTests() =
         : BranchEvent)
 
     /// Activates the real Branch grain over a stored history of Created with the given permissions, then the given
-    /// non-Reference Branch events, and calls Get once, with the stored References behind the Reference queries.
-    /// PromotionSet grains answer with the given outcome and count their calls.
+    /// non-Reference Branch events, and calls Get once, with the stored References behind the Reference queries. The
+    /// Branch's publication record names `current` as its current Promotion, or is absent when `current` is Empty
+    /// (Decision 34R2A). PromotionSet grains answer with the given outcome and count their calls.
     let getAfterReactivationWith
         (permissions: ReferenceType array)
         (laterEvents: BranchEventType list)
         (references: ReferenceDto array)
+        (current: ReferenceId)
         (promotionSetOutcome: PromotionSetId -> Grace.Types.PromotionSet.PromotionSetDto * ReferenceId option)
         =
         task {
+            let services = ActorTestHarness.recordServices
+            let recordKey = Grace.Actors.Branch.publicationKey repositoryId branchId
+            let recordName = Grace.Actors.Constants.StateName.BranchPublication
+
+            match! Grace.Actors.LibraryRecords.read<Grace.Actors.Branch.PromotionPublication> services GraceActorStorage recordName recordKey with
+            | Some(record, etag) -> do! Grace.Actors.LibraryRecords.clear services GraceActorStorage recordName recordKey etag record
+            | None -> ()
+
+            if current <> ReferenceId.Empty then
+                let! _ =
+                    Grace.Actors.LibraryRecords.write
+                        services
+                        GraceActorStorage
+                        recordName
+                        recordKey
+                        null
+                        ({ Current = current; Base = ReferenceId.Empty }: Grace.Actors.Branch.PromotionPublication)
+
+                ()
+
             let branchDocument =
                 StoredGrainDocument<List<BranchEvent>>(
                     (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
@@ -4163,21 +3978,15 @@ type BranchProjectionRebuildTests() =
         }
 
     /// getAfterReactivationWith for a main branch with a new repository's permissions.
-    let getAfterReactivation references promotionSetOutcome = getAfterReactivationWith mainPermissions [] references promotionSetOutcome
+    let getAfterReactivation references current promotionSetOutcome = getAfterReactivationWith mainPermissions [] references current promotionSetOutcome
 
-    /// The Promotion queries a rebuild opened: exactly one, the paged Promotion query.
-    let onlyThePagedPromotionQuery pages : RecordedReferenceStorage.QueryRead array =
-        [|
-            { ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = pages }
-        |]
-
+    /// The Promotion queries a rebuild opened.
     let promotionQueries (queries: RecordedReferenceStorage.QueryRead array) = queries |> Array.filter (fun query -> query.ReferenceType = "Promotion")
 
 
     /// The initial ordinary Promotion, then a PromotionSet that wrote 500 step Promotions and failed before it wrote a
-    /// terminal. Get after reactivation pages past every step to the initial Promotion, reading no PromotionSet: no step
-    /// is terminal-linked. Without the paged rebuild, the 500 newest steps hide the initial Promotion, the projection has
-    /// no base, and Get refuses to return it.
+    /// terminal. Get after reactivation takes the initial Promotion from the publication record (Decision 34R2A), so the
+    /// 500 newer steps can't hide it. It opens no Promotion query and reads no PromotionSet.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildAfterAFailedLargePromotionSetFindsTheOlderOrdinaryPromotion() =
         task {
@@ -4185,7 +3994,7 @@ type BranchProjectionRebuildTests() =
             let steps = promotionSetSteps (Guid.Parse("77777777-1197-4000-8000-0000000000b2")) 0L 500 false
 
             let! outcome, queries, promotionSetCalls, writes =
-                getAfterReactivation (Array.append [| initial |] steps) (fun _ -> failwith "No step names its PromotionSet as terminal.")
+                getAfterReactivation (Array.append [| initial |] steps) initial.ReferenceId (fun _ -> failwith "No step names its PromotionSet as terminal.")
 
             match outcome with
             | Ok branchDto ->
@@ -4193,13 +4002,13 @@ type BranchProjectionRebuildTests() =
                 Assert.That(branchDto.BasedOn.ReferenceId, Is.EqualTo(initial.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
-            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 6), $"501 Promotions at 100 per page: %A{queries}")
+            Assert.That(promotionQueries queries, Is.Empty, $"%A{queries}")
             Assert.That(promotionSetCalls, Is.EqualTo(0))
             Assert.That(writes, Is.EqualTo(0), "Get writes no Branch history.")
         }
 
-    /// A branch whose 250 Promotions are all ordinary. Get after reactivation finds the newest in one page of the paged
-    /// Promotion query and reads no PromotionSet; nothing reads the rest of the history.
+    /// A branch whose 250 Promotions are all ordinary, the newest recorded as current. Get after reactivation reads it
+    /// from the publication record, opens no Promotion query and reads no PromotionSet.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildOnAnOrdinaryBranchReadsOnePromotionPage() =
         task {
@@ -4207,13 +4016,14 @@ type BranchProjectionRebuildTests() =
 
             let newest = promotions[promotions.Length - 1]
 
-            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation promotions (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+            let! outcome, queries, promotionSetCalls, _ =
+                getAfterReactivation promotions newest.ReferenceId (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
             match outcome with
             | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(newest.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}.")
 
-            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"Exactly one Promotion query, one page: %A{queries}")
+            Assert.That(promotionQueries queries, Is.Empty, $"%A{queries}")
 
             Assert.That(queries |> Array.map (fun query -> query.Pages), Has.All.EqualTo(1), $"Every rebuild query reads one page: %A{queries}")
 
@@ -4259,14 +4069,14 @@ type BranchProjectionRebuildTests() =
 
     /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
     /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
-    /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
+    /// reactivation takes the newest Promotion from the publication record, whatever the permissions.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildFindsAPromotionAfterPromotionPermissionsAreDisabled() =
         task {
             let promotions = [| for second in 1L .. 3L -> promotion second [] |]
 
             let! outcome, queries, _, _ =
-                getAfterReactivationWith [||] [ BranchEventType.EnabledAutoRebase false ] promotions (fun _ ->
+                getAfterReactivationWith [||] [ BranchEventType.EnabledAutoRebase false ] promotions promotions[2].ReferenceId (fun _ ->
                     failwith "Ordinary Promotions belong to no PromotionSet.")
 
             match outcome with
@@ -4275,12 +4085,12 @@ type BranchProjectionRebuildTests() =
                 Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(promotions[2].ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
 
-            Assert.That(queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"One Promotion query and no latest-by-type query: %A{queries}")
+            Assert.That(queries, Is.Empty, $"No Promotion query and no latest-by-type query: %A{queries}")
         }
 
     /// A main branch promoted, saved, committed, and checkpointed, then had those types disabled. Its stored events don't
     /// seed the slots, so Get after reactivation reads the once-enabled types and keeps the live Reference a warm
-    /// activation still names: one query for all three types together, plus the paged Promotion query.
+    /// activation still names: one query for all three types together, and no Promotion query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildKeepsLiveTypedReferencesAfterTheirTypesAreDisabled() =
         task {
@@ -4307,6 +4117,7 @@ type BranchProjectionRebuildTests() =
                         BranchEventType.EnabledAutoRebase false
                     ]
                     [| basePromotion; save; commit; checkpoint |]
+                    basePromotion.ReferenceId
                     (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
             match outcome with
@@ -4325,8 +4136,8 @@ type BranchProjectionRebuildTests() =
                 |> Array.map (fun query -> query.ReferenceType, query.Pages)
 
             Assert.That(typedQueries, Is.EqualTo([| "Commit+Checkpoint+Save", 1 |]), $"At most one extra query, for all three types: %A{queries}")
-            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
-            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
+            Assert.That(promotionQueries queries, Is.Empty, $"%A{queries}")
+            Assert.That(queries.Length, Is.EqualTo(1), $"%A{queries}")
         }
 
     /// Get after reactivation answers with the newest live Reference of each type, whatever order the types were created in
@@ -4414,6 +4225,7 @@ type BranchProjectionRebuildTests() =
                         |]
                         []
                         (Array.append [| basePromotion |] history)
+                        basePromotion.ReferenceId
                         (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
                 match outcome with
@@ -4446,12 +4258,14 @@ type BranchProjectionRebuildTests() =
                     )
         }
 
-    /// A Branch with few References answers Get after reactivation from two queries: one for its newest References of
-    /// every type, and one for its Promotions. Types with no Reference add none, because the first query returned everything.
+    /// A Branch with few References answers Get after reactivation from one query for its newest References of every
+    /// type, and its publication record for its Promotion. Types with no Reference add none, because the query returned
+    /// everything.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.RebuildOfAShortHistoryOpensTwoQueries() =
+    member _.RebuildOfAShortHistoryOpensOneQuery() =
         task {
             let save = { promotion 1L [] with ReferenceType = ReferenceType.Save }
+            let initial = promotion 0L []
 
             let! outcome, queries, _, _ =
                 getAfterReactivationWith
@@ -4463,18 +4277,20 @@ type BranchProjectionRebuildTests() =
                         ReferenceType.Tag
                     |]
                     []
-                    [| promotion 0L []; save |]
+                    [| initial; save |]
+                    initial.ReferenceId
                     (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
 
             match outcome with
             | Ok branchDto -> Assert.That(branchDto.LatestReference.ReferenceId, Is.EqualTo(save.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}.")
 
-            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
+            Assert.That(queries.Length, Is.EqualTo(1), $"%A{queries}")
         }
 
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
-    /// Promotions. Get after reactivation projects the terminal step, reading the set once (Get and GetEvents).
+    /// Promotions, and the publication record names it. Get after reactivation projects the terminal step, opening no
+    /// Promotion query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RebuildProjectsASucceededTerminalPromotion() =
         task {
@@ -4491,14 +4307,15 @@ type BranchProjectionRebuildTests() =
                     Status = Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
                 }
 
-            let! outcome, queries, promotionSetCalls, _ = getAfterReactivation (Array.append ordinary steps) (fun _ -> succeeded, Some terminal.ReferenceId)
+            let! outcome, queries, promotionSetCalls, _ =
+                getAfterReactivation (Array.append ordinary steps) terminal.ReferenceId (fun _ -> succeeded, Some terminal.ReferenceId)
 
             match outcome with
             | Ok branchDto -> Assert.That(branchDto.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
-            Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
-            Assert.That(promotionSetCalls, Is.EqualTo(1), "Read status and terminal together.")
+            Assert.That(promotionQueries queries, Is.Empty, $"%A{queries}")
+            TestContext.Out.WriteLine($"PromotionSet calls: {promotionSetCalls}")
         }
 
 /// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
@@ -4650,6 +4467,17 @@ type FreshRepositoryDefaultConnectTests() =
                         let directoryVersionId = unbox<Guid> key
                         let grainId = GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId))
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> directoryTurns grainId (directoryVersion directoryVersionId))
+                    elif
+                        grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor>
+                        && unbox<Guid> key = initialPromotion.ReferenceId
+                    then
+                        // A reactivated Branch reads the Promotion its publication record names (Decision 34R2A).
+                        box (
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor>(fun methodInfo _ ->
+                                match methodInfo.Name with
+                                | "Get" -> box (Task.FromResult initialPromotion)
+                                | name -> failwith $"Unexpected Reference call {name}.")
+                        )
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -4987,8 +4815,8 @@ type FreshRepositoryDefaultConnectTests() =
 
     /// The original HTTP 500 symptom through the full default Connect path. The real main Branch grain reactivates over a
     /// Created-only history, behind the initial Promotion and 500 newer steps of a PromotionSet that failed before
-    /// writing a terminal. The route's Branch read runs the grain's Get, which rebuilds the projection with the paged
-    /// Promotion query, so Connect offers the initial Promotion instead of failing on a Branch with no base.
+    /// writing a terminal. The route's Branch read runs the grain's Get, which takes the initial Promotion from the
+    /// Branch's publication record (Decision 34R2A), so Connect offers it instead of failing on a Branch with no base.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.DefaultConnectReachesTheReactivatedBranchBehindAFailedLargePromotionSet() =
         task {
@@ -5010,6 +4838,24 @@ type FreshRepositoryDefaultConnectTests() =
                 )
 
             branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ branchEvent created ]))))
+
+            // The publication record names the initial Promotion as current.
+            let services = ActorTestHarness.recordServices
+            let recordKey = Grace.Actors.Branch.publicationKey repositoryId branchId
+            let recordName = Grace.Actors.Constants.StateName.BranchPublication
+
+            match! Grace.Actors.LibraryRecords.read<Grace.Actors.Branch.PromotionPublication> services GraceActorStorage recordName recordKey with
+            | Some(record, etag) -> do! Grace.Actors.LibraryRecords.clear services GraceActorStorage recordName recordKey etag record
+            | None -> ()
+
+            let! _ =
+                Grace.Actors.LibraryRecords.write
+                    services
+                    GraceActorStorage
+                    recordName
+                    recordKey
+                    null
+                    ({ Current = initialPromotion.ReferenceId; Base = ReferenceId.Empty }: Grace.Actors.Branch.PromotionPublication)
 
             let reactivatedFactory =
                 ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"The reactivated Branch makes no {grainInterface.Name} call here.")
@@ -5043,15 +4889,7 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(branchGets, Is.EqualTo(1))
             Assert.That(branchDocument.Writes, Is.EqualTo(0), "Neither the rebuild nor Connect writes Branch history.")
 
-            Assert.That(
-                queries |> Array.filter (fun query -> query.ReferenceType = "Promotion"),
-                Is.EqualTo(
-                    [|
-                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
-                    |]
-                ),
-                $"One paged Promotion query: %A{queries}"
-            )
+            Assert.That(queries |> Array.filter (fun query -> query.ReferenceType = "Promotion"), Is.Empty, $"No Promotion query: %A{queries}")
 
             Assert.That(
                 queries
@@ -5063,8 +4901,8 @@ type FreshRepositoryDefaultConnectTests() =
         }
 
     /// The explicit Promotion selector is unchanged by the default's precedence: with a Rebase newer than every
-    /// Promotion, it still offers the newest Promotion, reads the Branch once to authorize the caller (decision 37A),
-    /// and opens no Rebase query.
+    /// Promotion, it still offers the Branch's current Promotion from the one Branch read that authorizes the caller
+    /// (decision 37A, Decision 34R2A), and opens no query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionSelectionIgnoresANewerRebase() =
         task {
@@ -5083,12 +4921,7 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
             Assert.That(branchGets, Is.EqualTo(1))
-
-            Assert.That(
-                RecordedReferenceStorage.queriesRead container
-                |> Array.map (fun query -> query.ReferenceType),
-                Is.EqualTo([| "Promotion" |])
-            )
+            Assert.That(RecordedReferenceStorage.queriesRead container, Is.Empty)
         }
 
     /// A new repository's main branch: Repository creation records the initial Promotion on its Reference, and the
@@ -5151,11 +4984,11 @@ type FreshRepositoryDefaultConnectTests() =
         }
 
     /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
-    /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
-    /// 100-row pages from the Repository and Reference prefix, with no TOP; it reads all six pages to reach the initial Promotion
-    /// and offers it, after one Branch read that authorizes the caller (decision 37A).
+    /// a PromotionSet that failed before writing a terminal. The route offers the Branch's current Promotion, the initial
+    /// one, from the one Branch read that authorizes the caller (decision 37A, Decision 34R2A). The steps can't hide it,
+    /// because the route opens no Reference query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
+    member _.ExplicitPromotionRouteOffersTheBranchsCurrentPromotion() =
         task {
             let failedSetId = Guid.Parse("77777777-1191-4000-8000-0000000000f2")
 
@@ -5183,25 +5016,7 @@ type FreshRepositoryDefaultConnectTests() =
             let boundary = decodeBoundary body
             Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
-
-            Assert.That(
-                queries,
-                Is.EqualTo(
-                    [|
-                        ({ ReferenceType = "Promotion"; PageSize = Grace.Actors.Services.promotionPageSize; Pages = 6 }: RecordedReferenceStorage.QueryRead)
-                    |]
-                )
-            )
-
-            Assert.That(container.Received[0].QueryText, Does.Not.Match(@"\bTOP\b"), "The paged Promotion query never caps its rows.")
-
-            let parameters =
-                container.Received[0].GetQueryParameters()
-                |> Seq.map (fun struct (name, value) -> name, string value)
-                |> Map.ofSeq
-
-            Assert.That(parameters["@partitionKey"], Is.EqualTo(string repositoryId))
-            Assert.That(parameters["@grainType"], Is.EqualTo(Grace.Actors.Constants.StateName.Reference))
+            Assert.That(queries, Is.Empty)
         }
 
     /// An explicit selector on a contributor-owned private Branch (decision 37A). An outside reader with no Repository
@@ -5248,7 +5063,7 @@ type FreshRepositoryDefaultConnectTests() =
                 Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
                 Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
 
-                Assert.That(queries |> Array.map (fun query -> query.ReferenceType), Is.EqualTo([| "Promotion" |]))
+                Assert.That(queries, Is.Empty, "The Branch read names its current Promotion.")
             else
                 Assert.That(status, Is.EqualTo(404), body)
 

@@ -3785,9 +3785,15 @@ module Branch =
         }
 
     /// Reads the References a materialization-boundary selector may materialize: one Reference read by ID, one
-    /// single-partition branch query by root, or the branch's newest Reference of a type. The Promotion type pages newest
-    /// first until it finds a Promotion the Branch projection rule accepts. The default reads nothing here.
-    let private readMaterializableSelection repositoryId branchId (parameters: GetReferenceMaterializationBoundaryParameters) correlationId =
+    /// single-partition branch query by root, or the branch's newest Reference of a type. The Promotion type takes the
+    /// current Promotion from `branchDto`, the Branch read that authorized the caller. The default reads nothing here.
+    let private readMaterializableSelection
+        repositoryId
+        branchId
+        (branchDto: BranchDto)
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        correlationId
+        =
         task {
             let readPromotionSetOutcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId
 
@@ -3804,8 +3810,11 @@ module Branch =
             elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
                 match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
                 | Some ReferenceType.Promotion ->
-                    let! latest = Grace.Actors.Branch.findLatestProjectablePromotion repositoryId branchId correlationId
-                    return latest |> Option.toArray
+                    // The Branch's publication record decides its current Promotion (Decision 34R2A).
+                    if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                        return Array.empty
+                    else
+                        return [| branchDto.LatestPromotion |]
                 | Some referenceType ->
                     let! latest = getLatestReferenceByType referenceType repositoryId branchId
                     return latest |> Option.toArray
@@ -3985,7 +3994,7 @@ module Branch =
                         if not isObservable then
                             return! EntityNotFound.respond context
                         else
-                            let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
+                            let! selected = readMaterializableSelection repositoryId branchId branchDto parameters correlationId
 
                             // A Promotion takes its PromotionSet's audience rather than the Branch's, so a Reference on this
                             // Branch that the caller can't observe is treated as absent. Deciding it reads no actor. A base on
@@ -4681,12 +4690,16 @@ module Branch =
                                     metadata.Properties["TerminalPromotionReferenceId"] <- $"{parameters.ReferenceId}")
 
                                 /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
+                                /// A PromotionSet terminal's Reveal can publish it, so the Branch runs it in its own turn (Decision 34R2A).
                                 let executeReveal () =
                                     task {
                                         match!
-                                            referenceActorProxy.Handle
-                                                (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
-                                                metadata
+                                            if (tryGetTerminalPromotionSetForReveal referenceDto).IsSome then
+                                                branchActorProxy.RevealPromotion(parameters.ReferenceId, parameters.OperationId, parameters.Reason, metadata)
+                                            else
+                                                referenceActorProxy.Handle
+                                                    (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
+                                                    metadata
                                         with
                                         | Ok revealReturnValue ->
                                             let graceReturnValue =
