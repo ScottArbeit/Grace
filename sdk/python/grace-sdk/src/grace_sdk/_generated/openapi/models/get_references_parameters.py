@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from typing_extensions import Annotated
 from uuid import UUID
@@ -40,10 +40,9 @@ class GetReferencesParameters(BaseModel):
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
-    full_sha: Optional[StrictBool] = Field(default=None, alias="FullSha")
     max_count: Optional[Annotated[int, Field(strict=True, ge=1)]] = Field(default=None, alias="MaxCount")
     tag_name: Optional[StrictStr] = Field(default=None, description="Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.", alias="TagName")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "FullSha", "MaxCount", "TagName"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "MaxCount", "TagName"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -106,7 +105,6 @@ class GetReferencesParameters(BaseModel):
             "RepositoryName": obj.get("RepositoryName"),
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
-            "FullSha": obj.get("FullSha"),
             "MaxCount": obj.get("MaxCount"),
             "TagName": obj.get("TagName")
         })

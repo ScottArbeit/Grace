@@ -24,12 +24,12 @@ module Branch =
     /// Base class for parameters for branch queries.
     type BranchQueryParameters() =
         inherit BranchParameters()
-        member val public Sha256Hash: Sha256Hash = String.Empty with get, set
         member val public ReferenceId = String.Empty with get, set
 
     /// Base class for branch query endpoints that support both SHA-256 and BLAKE3 locators.
     type BranchHashQueryParameters() =
         inherit BranchQueryParameters()
+        member val public Sha256Hash: Sha256Hash = String.Empty with get, set
         member val public Blake3Hash: Blake3Hash = String.Empty with get, set
 
     /// Parameters for the /branch/create endpoint.
@@ -142,7 +142,6 @@ module Branch =
     /// Parameters for the /branch/getReferences and /branch/get[reference] endpoints.
     type GetReferencesParameters() =
         inherit BranchParameters()
-        member val public FullSha = false with get, set
         member val public MaxCount = 50 with get, set
 
         /// GetTags matches the whole name ignoring case and returns the newest visible Tag with its stored spelling.

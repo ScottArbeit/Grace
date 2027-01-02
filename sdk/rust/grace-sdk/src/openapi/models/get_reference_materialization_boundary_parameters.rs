@@ -11,7 +11,7 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// GetReferenceMaterializationBoundaryParameters : Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+/// GetReferenceMaterializationBoundaryParameters : Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetReferenceMaterializationBoundaryParameters {
     /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
@@ -36,9 +36,6 @@ pub struct GetReferenceMaterializationBoundaryParameters {
     pub branch_id: Option<uuid::Uuid>,
     #[serde(rename = "BranchName", skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
-    /// Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-    #[serde(rename = "Sha256Hash", skip_serializing_if = "Option::is_none")]
-    pub sha256_hash: Option<String>,
     #[serde(rename = "ReferenceId", skip_serializing_if = "Option::is_none")]
     pub reference_id: Option<uuid::Uuid>,
     #[serde(rename = "DirectoryVersionId", skip_serializing_if = "Option::is_none")]
@@ -48,7 +45,7 @@ pub struct GetReferenceMaterializationBoundaryParameters {
 }
 
 impl GetReferenceMaterializationBoundaryParameters {
-    /// Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+    /// Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
     pub fn new() -> GetReferenceMaterializationBoundaryParameters {
         GetReferenceMaterializationBoundaryParameters {
             correlation_id: None,
@@ -61,7 +58,6 @@ impl GetReferenceMaterializationBoundaryParameters {
             repository_name: None,
             branch_id: None,
             branch_name: None,
-            sha256_hash: None,
             reference_id: None,
             directory_version_id: None,
             reference_type: None,
