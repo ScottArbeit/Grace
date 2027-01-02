@@ -1125,11 +1125,13 @@ type UploadSessionRestartActorTests() =
 
     /// Exercise the HTTP caller and both real actors with a controlled staging read and conditional final PUT.
     /// "closed" ends the session during the staging read, after the handler saw it active and before the actor decides.
+    /// "empty retry" restarts after the final PUT but before confirmation is saved. Empty staging cannot confirm that PUT.
     /// A committed final PUT outlives the refusal and the retention cleanup, which deletes only this session's staging.
     [<TestCase("closed");
       TestCase("staging");
       TestCase("shared");
       TestCase("interrupted");
+      TestCase("empty retry");
       TestCase("put");
       TestCase("hold");
       TestCase("lost hold");
@@ -1175,6 +1177,7 @@ type UploadSessionRestartActorTests() =
                 let mutable puts = 0
                 let mutable reads = 0
                 let mutable response = String.Empty
+                let mutable stagedPayload = block.Payload
 
                 storage.Read <-
                     fun key ->
@@ -1190,7 +1193,9 @@ type UploadSessionRestartActorTests() =
                                     .GetResult()
                                 |> ignore
 
-                        block.Payload
+                            stagedPayload
+                        else
+                            block.Payload
 
                 storage.Put <-
                     fun key payload ->
@@ -1243,7 +1248,11 @@ type UploadSessionRestartActorTests() =
                         Assert.That(puts, Is.Zero)
                         parameters.BranchId <- String.Empty
 
-                    if scenario = "interrupted" then
+                    let interrupted =
+                        scenario = "interrupted"
+                        || scenario = "empty retry"
+
+                    if interrupted then
                         stored.BeforeCommit <- fun _ -> failwith "confirmation not saved"
 
                     if scenario = "hold" then
@@ -1277,15 +1286,34 @@ type UploadSessionRestartActorTests() =
                         now <- deadline
                         let! retry = invoke ()
                         Assert.That(retry, Is.EqualTo 400)
-                    elif scenario = "interrupted"
+                    elif interrupted
                          || scenario = "shared"
                          || scenario = "abandon" then
                         Assert.That(evidence.UploadHolds.Contains owner, Is.True)
 
-                        if scenario = "interrupted" then
+                        if interrupted then
                             Assert.That(status, Is.Not.EqualTo 200)
                             stored.BeforeCommit <- ignore
-                            let! _ = activate ()
+                            let! restarted = activate ()
+
+                            if scenario = "empty retry" then
+                                Assert.That(storage.Existing.Contains finalKey, Is.True)
+                                storage.Existing.Add placement.ObjectKey |> ignore
+                                stagedPayload <- Array.empty
+                                let! refused = invoke ()
+                                Assert.That(refused, Is.EqualTo 400)
+                                Assert.That(response, Does.Contain "payload length mismatch")
+                                Assert.That(reads, Is.EqualTo 2)
+                                Assert.That(puts, Is.EqualTo 1)
+                                let! pending = restarted.Get "after empty retry"
+                                Assert.That(pending.ConfirmedBlockUploads, Is.Empty)
+                                Assert.That(this.StoredBlock().UploadHolds, Is.EqualTo evidence.UploadHolds)
+
+                                // The refusal removed only staging. Retry the same operation with the original bytes.
+                                Assert.That(storage.Existing.Contains finalKey, Is.True)
+                                Assert.That(storage.Existing.Add placement.ObjectKey, Is.True)
+                                stagedPayload <- block.Payload
+
                             let! retry = invoke ()
                             Assert.That(retry, Is.EqualTo 200)
                         else
