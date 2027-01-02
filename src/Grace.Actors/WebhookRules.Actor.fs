@@ -13,16 +13,14 @@ open System.Threading.Tasks
 module WebhookRules =
 
     /// Every webhook rule of one Repository, including disabled and deleted rules.
-    type WebhookRulesState = { Rules: WebhookRule list }
+    type WebhookRulesState = { Rules: WebhookRule list; EncryptedSecrets: (WebhookRuleId * string) list }
 
     /// Applies a command to the saved rules. Returns the rule as it should be saved, or None when there is no rule with
     /// that ID, and the rules to save, or None when nothing changes.
     let internal applyCommand (rules: WebhookRule list) command =
         /// Replaces the saved rule in place, so every other rule keeps its position and value.
         let change webhookRuleId update =
-            match rules
-                  |> List.tryFind (fun rule -> rule.WebhookRuleId = webhookRuleId)
-                with
+            match rules |> List.tryFind (fun rule -> rule.WebhookRuleId = webhookRuleId) with
             | None -> None, None
             | Some saved ->
                 let updated: WebhookRule = update saved
@@ -33,18 +31,23 @@ module WebhookRules =
                 |> Some
 
         match command with
-        | WebhookRuleCommand.Create rule ->
-            match rules
-                  |> List.tryFind (fun saved -> saved.WebhookRuleId = rule.WebhookRuleId)
-                with
+        | WebhookRuleCommand.Create(rule, _) ->
+            match rules |> List.tryFind (fun saved -> saved.WebhookRuleId = rule.WebhookRuleId) with
             | Some saved -> Some saved, None
             | None -> Some rule, Some(rules @ [ rule ])
+        | WebhookRuleCommand.RotateSecret(id, version, _, updatedAt) ->
+            change id (fun saved -> { saved with SigningSecretVersion = version; UpdatedAt = Some updatedAt })
         | WebhookRuleCommand.Update rule ->
-            // The caller built this from a rule it read earlier. Keeping the saved Status stops it undoing a Disable or
-            // Delete that was saved in between.
+            // An ordinary edit can arrive after a status change or a secret rotation. Keep both saved values.
             change rule.WebhookRuleId (fun saved ->
-                { rule with Status = saved.Status; Scope = saved.Scope; CreatedBy = saved.CreatedBy; CreatedAt = saved.CreatedAt })
-        | WebhookRuleCommand.SetStatus (webhookRuleId, status, updatedAt) ->
+                { rule with
+                    SigningSecretVersion = saved.SigningSecretVersion
+                    Status = saved.Status
+                    Scope = saved.Scope
+                    CreatedBy = saved.CreatedBy
+                    CreatedAt = saved.CreatedAt
+                })
+        | WebhookRuleCommand.SetStatus(webhookRuleId, status, updatedAt) ->
             change webhookRuleId (fun saved -> { saved with Status = status; UpdatedAt = Some updatedAt })
 
     /// Implements the Orleans grain that holds one Repository's webhook rules. Its key is the RepositoryId.
@@ -52,6 +55,7 @@ module WebhookRules =
         inherit Grain()
 
         let mutable rules: WebhookRule list = []
+        let mutable encryptedSecrets: (WebhookRuleId * string) list = []
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
@@ -65,17 +69,34 @@ module WebhookRules =
 
                 rules <- state.State.Rules
 
+                if not (isNull (box state.State.EncryptedSecrets)) then
+                    encryptedSecrets <- state.State.EncryptedSecrets
+
             Task.CompletedTask
 
         interface IWebhookRulesActor with
             /// Returns every saved rule.
             member _.GetAll _ = Task.FromResult(List.toArray rules)
 
+            /// A concurrent rotation makes a stale lookup fail so dispatch can retry with the new rule.
+            member _.GetEncryptedSecret id version _ =
+                let current =
+                    rules
+                    |> List.exists (fun rule -> rule.WebhookRuleId = id && rule.SigningSecretVersion = version)
+
+                Task.FromResult(
+                    if current then
+                        encryptedSecrets
+                        |> List.tryPick (fun (key, value) -> if key = id then Some value else None)
+                    else
+                        None
+                )
+
             /// Saves one change before any later call can see it.
             member this.Handle command _ =
                 task {
                     match command with
-                    | WebhookRuleCommand.Create rule when rule.Scope.RepositoryId <> this.GetPrimaryKey() ->
+                    | WebhookRuleCommand.Create(rule, _) when rule.Scope.RepositoryId <> this.GetPrimaryKey() ->
                         raise (ArgumentException "The webhook rule belongs to another Repository.")
                     | _ -> ()
 
@@ -84,9 +105,17 @@ module WebhookRules =
                     match changedRules with
                     | None -> ()
                     | Some changedRules ->
-                        state.State <- { Rules = changedRules }
+                        let nextSecrets =
+                            match command with
+                            | WebhookRuleCommand.Create(rule, encrypted) -> (rule.WebhookRuleId, encrypted) :: encryptedSecrets
+                            | WebhookRuleCommand.RotateSecret(id, _, encrypted, _) ->
+                                (id, encrypted) :: (encryptedSecrets |> List.filter (fun (key, _) -> key <> id))
+                            | _ -> encryptedSecrets
+
+                        state.State <- { Rules = changedRules; EncryptedSecrets = nextSecrets }
                         do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
                         rules <- changedRules
+                        encryptedSecrets <- nextSecrets
 
                     return result
                 }

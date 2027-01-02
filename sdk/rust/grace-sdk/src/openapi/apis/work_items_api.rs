@@ -61,7 +61,7 @@ pub enum UndeleteWorkItemAttachmentError {
 
 
 /// Appends a new immutable empty description without deleting or exposing prior description history.
-pub async fn clear_work_item_description(configuration: &configuration::Configuration, clear_work_item_description_parameters: models::ClearWorkItemDescriptionParameters) -> Result<models::InlineObject9, Error<ClearWorkItemDescriptionError>> {
+pub async fn clear_work_item_description(configuration: &configuration::Configuration, clear_work_item_description_parameters: models::ClearWorkItemDescriptionParameters) -> Result<models::InlineObject10, Error<ClearWorkItemDescriptionError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_clear_work_item_description_parameters = clear_work_item_description_parameters;
 
@@ -91,8 +91,8 @@ pub async fn clear_work_item_description(configuration: &configuration::Configur
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject9`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject9`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject10`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject10`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -102,7 +102,7 @@ pub async fn clear_work_item_description(configuration: &configuration::Configur
 }
 
 /// Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
-pub async fn delete_work_item_attachment(configuration: &configuration::Configuration, delete_work_item_attachment_parameters: models::DeleteWorkItemAttachmentParameters) -> Result<models::InlineObject8, Error<DeleteWorkItemAttachmentError>> {
+pub async fn delete_work_item_attachment(configuration: &configuration::Configuration, delete_work_item_attachment_parameters: models::DeleteWorkItemAttachmentParameters) -> Result<models::InlineObject9, Error<DeleteWorkItemAttachmentError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_delete_work_item_attachment_parameters = delete_work_item_attachment_parameters;
 
@@ -132,8 +132,8 @@ pub async fn delete_work_item_attachment(configuration: &configuration::Configur
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject8`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject8`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject9`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject9`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -143,7 +143,7 @@ pub async fn delete_work_item_attachment(configuration: &configuration::Configur
 }
 
 /// Stores a new immutable UTF-8 description and makes it the current description in append order.
-pub async fn set_work_item_description(configuration: &configuration::Configuration, set_work_item_description_parameters: models::SetWorkItemDescriptionParameters) -> Result<models::InlineObject9, Error<SetWorkItemDescriptionError>> {
+pub async fn set_work_item_description(configuration: &configuration::Configuration, set_work_item_description_parameters: models::SetWorkItemDescriptionParameters) -> Result<models::InlineObject10, Error<SetWorkItemDescriptionError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_work_item_description_parameters = set_work_item_description_parameters;
 
@@ -173,8 +173,8 @@ pub async fn set_work_item_description(configuration: &configuration::Configurat
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject9`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject9`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject10`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject10`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -184,7 +184,7 @@ pub async fn set_work_item_description(configuration: &configuration::Configurat
 }
 
 /// Restores the attachment before its immutable physical-cleanup deadline.
-pub async fn undelete_work_item_attachment(configuration: &configuration::Configuration, undelete_work_item_attachment_parameters: models::UndeleteWorkItemAttachmentParameters) -> Result<models::InlineObject9, Error<UndeleteWorkItemAttachmentError>> {
+pub async fn undelete_work_item_attachment(configuration: &configuration::Configuration, undelete_work_item_attachment_parameters: models::UndeleteWorkItemAttachmentParameters) -> Result<models::InlineObject10, Error<UndeleteWorkItemAttachmentError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_undelete_work_item_attachment_parameters = undelete_work_item_attachment_parameters;
 
@@ -214,8 +214,8 @@ pub async fn undelete_work_item_attachment(configuration: &configuration::Config
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject9`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject9`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::InlineObject10`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::InlineObject10`")))),
         }
     } else {
         let content = resp.text().await?;

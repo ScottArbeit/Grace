@@ -162,6 +162,7 @@ from grace_sdk._generated.openapi.models.grace_return_value_of_string import Gra
 from grace_sdk._generated.openapi.models.init_parameters import InitParameters
 from grace_sdk._generated.openapi.models.inline_object import InlineObject
 from grace_sdk._generated.openapi.models.inline_object1 import InlineObject1
+from grace_sdk._generated.openapi.models.inline_object10 import InlineObject10
 from grace_sdk._generated.openapi.models.inline_object2 import InlineObject2
 from grace_sdk._generated.openapi.models.inline_object3 import InlineObject3
 from grace_sdk._generated.openapi.models.inline_object4 import InlineObject4
@@ -325,6 +326,7 @@ from grace_sdk._generated.openapi.models.webhook_delivery_status import WebhookD
 from grace_sdk._generated.openapi.models.webhook_retry_policy import WebhookRetryPolicy
 from grace_sdk._generated.openapi.models.webhook_rule import WebhookRule
 from grace_sdk._generated.openapi.models.webhook_rule_parameters import WebhookRuleParameters
+from grace_sdk._generated.openapi.models.webhook_rule_secret import WebhookRuleSecret
 from grace_sdk._generated.openapi.models.webhook_rule_status import WebhookRuleStatus
 from grace_sdk._generated.openapi.models.webhook_scope import WebhookScope
 from grace_sdk._generated.openapi.models.work_item_parameters import WorkItemParameters

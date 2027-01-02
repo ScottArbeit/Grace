@@ -635,6 +635,9 @@ module Interfaces =
         /// caller can't mistake a failed read for a Repository with no rules.
         abstract member GetAll: correlationId: CorrelationId -> Task<WebhookRule array>
 
+        /// Returns ciphertext only for the requested current version. Public rule reads never include it.
+        abstract member GetEncryptedSecret: webhookRuleId: WebhookRuleId -> version: string -> correlationId: CorrelationId -> Task<string option>
+
         /// Saves one change and returns the rule as saved, or None when the Repository has no rule with that ID. Raises
         /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
         /// is applied again, even over a later change.

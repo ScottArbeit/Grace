@@ -26,7 +26,7 @@ open System.Threading.Tasks
 open System.Text.Json
 
 /// Groups server unit test helpers for webhook Dispatch Test Helpers.
-module private WebhookDispatchTestHelpers =
+module internal WebhookDispatchTestHelpers =
 
     /// Inline messages must never touch storage.
     let noBlobs: RetryBlobs =
@@ -48,6 +48,9 @@ module private WebhookDispatchTestHelpers =
             /// Stores the test content Root File Provider value used by validation scenarios.
             member val ContentRootFileProvider = NullFileProvider() :> IFileProvider with get, set
 
+    /// Use only an inert test key, independent of the public version.
+    let signTestMaterial (material: byte array) = Task.FromResult(Some(WebhookSecrets.sign (Encoding.UTF8.GetBytes "fabricated-test-only") material))
+
     /// Covers recording Transport behavior in no-Aspire server unit tests.
     type RecordingTransport(results: OutboundWebhookResult list) =
         let requests = List<OutboundWebhookRequest>()
@@ -57,6 +60,8 @@ module private WebhookDispatchTestHelpers =
         member _.Requests = requests |> Seq.toArray
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(request, _) =
                 task {
@@ -72,6 +77,8 @@ module private WebhookDispatchTestHelpers =
     /// Covers throwing Transport behavior in no-Aspire server unit tests.
     type ThrowingTransport() =
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(_, _) =
                 task {
@@ -92,6 +99,8 @@ module private WebhookDispatchTestHelpers =
         member _.Requests = requests |> Seq.toArray
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(request, cancellationToken) =
                 task {
@@ -112,6 +121,8 @@ module private WebhookDispatchTestHelpers =
         member _.Requests = requests |> Seq.toArray
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(request, cancellationToken) =
                 task {
@@ -128,6 +139,8 @@ module private WebhookDispatchTestHelpers =
         member _.Requests = requests |> Seq.toArray
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(request, _) =
                 task {
@@ -152,6 +165,8 @@ module private WebhookDispatchTestHelpers =
         member _.Release() = release.TrySetResult(()) |> ignore
 
         interface IOutboundWebhookTransport with
+            member _.SignAsync(_, material) = signTestMaterial material
+
             /// Sends an outbound webhook request through the scripted test transport.
             member _.SendAsync(request, _) =
                 task {
@@ -320,6 +335,223 @@ type WebhookDispatchUnitTests() =
     /// Verifies that set Up.
     [<SetUp>]
     member _.SetUp() = WebhookDispatchTestHelpers.clear ()
+
+    /// A preparation failure must leave the next rule and the next due retry runnable.
+    [<TestCase("build")>]
+    [<TestCase("lookup")>]
+    [<TestCase("reject")>]
+    member _.DeliveryContinuation(failure: string) =
+        task {
+            let owner, org, repo, branch = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let scope = { WebhookScope.Default with OwnerId = owner; OrganizationId = org; RepositoryId = repo; TargetBranchId = Some branch }
+
+            let first =
+                { WebhookRule.Default with
+                    WebhookRuleId = Guid.NewGuid()
+                    Scope = scope
+                    EventName = ExternalWebhookEventRegistry.PromotionSetAppliedName
+                    EventVersion = 1
+                    Status = WebhookRuleStatus.Enabled
+                    Url = { Url = "https://receiver.invalid/"; Safety = OutboundUrlSafety.PublicHttps }
+                    RetryPolicy = { MaxAttempts = 2; InitialDelaySeconds = 2; MaxDelaySeconds = 2 }
+                }
+
+            let second = { first with WebhookRuleId = Guid.NewGuid(); RetryPolicy = { first.RetryPolicy with InitialDelaySeconds = 30; MaxDelaySeconds = 30 } }
+            let rules = [| first; second |]
+            let mutable pass = 0
+            let calls = ResizeArray<Guid>()
+
+            /// Simulate the first receiver's failure without preparing any headers or contacting a host.
+            let prepare _ (rule: WebhookRule) (delivery: WebhookDelivery) _ _ =
+                calls.Add rule.WebhookRuleId
+
+                if rule.WebhookRuleId = first.WebhookRuleId && failure = "build" then
+                    invalidOp "private construction detail"
+
+                if rule.WebhookRuleId = first.WebhookRuleId && pass = 0 then
+                    Error ValidationFailure.HostLookupFailed
+                elif rule.WebhookRuleId = first.WebhookRuleId && failure = "reject" then
+                    Error(ValidationFailure.UnsafeHostRejected "blocked")
+                else
+                    Ok
+                        {
+                            DeliveryId = delivery.WebhookDeliveryId
+                            Url = Uri(rule.Url.Url)
+                            UrlSafety = rule.Url.Safety
+                            RedactedUrl = ""
+                            Headers = Dictionary<string, string>()
+                            PayloadJson = ""
+                        }
+                |> Result.map Some
+                |> Task.FromResult
+
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([ TransientFailure(Some 503, "busy") ])
+            let log = WebhookDispatchTestHelpers.logger
+            let event = WebhookDispatchTestHelpers.appliedEvent owner org repo branch (Guid.NewGuid()) (Guid.NewGuid())
+
+            let! initial =
+                dispatchWith prepare Option.None log transport WebhookDispatchTestHelpers.sourceVisible (Some true) rules event CancellationToken.None
+
+            Assert.That(initial.FailedCount, Is.EqualTo(2))
+            /// Inspect the persisted row after each pass.
+            let row () = (WebhookStore.listDeliveries scope first.WebhookRuleId true)[0]
+            let waiting = row ()
+            Assert.That(waiting.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+            Assert.That(waiting.LastError.Value, Does.Not.Contain("private construction detail"))
+            Assert.That(waiting.NextAttemptAt.Value - waiting.LastAttemptAt.Value, Is.GreaterThanOrEqualTo(Duration.FromSeconds(2.0)))
+
+            if failure <> "build" then
+                Assert.That(waiting.LastError.Value, Does.Contain("hostname"))
+
+            pass <- 1
+
+            let! result =
+                processScheduledRetriesWith
+                    prepare
+                    (fun _ _ -> Task.FromResult rules)
+                    log
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    Instant.MaxValue
+                    2
+                    CancellationToken.None
+
+            Assert.That(
+                calls.ToArray(),
+                Is.EqualTo(
+                    [|
+                        first.WebhookRuleId
+                        second.WebhookRuleId
+                        first.WebhookRuleId
+                        second.WebhookRuleId
+                    |]
+                )
+            )
+
+            Assert.That(result.DeliveredCount, Is.EqualTo(if failure = "lookup" then 2 else 1))
+            Assert.That((row ()).AttemptCount, Is.EqualTo(if failure = "reject" then 1 else 2))
+            Assert.That((row ()).NextAttemptAt.IsNone, Is.True)
+
+            Assert.That(
+                (row ()).Status,
+                Is.EqualTo(
+                    if failure <> "lookup" then
+                        WebhookDeliveryStatus.DeadLettered
+                    else
+                        WebhookDeliveryStatus.Succeeded
+                )
+            )
+        }
+
+    /// Only temporary redirects with an allowed destination or unavailable lookup can retry the original URL.
+    [<TestCase(301, "allowed")>]
+    [<TestCase(308, "allowed")>]
+    [<TestCase(302, "allowed")>]
+    [<TestCase(303, "allowed")>]
+    [<TestCase(307, "allowed")>]
+    [<TestCase(301, "lookup")>]
+    [<TestCase(308, "lookup")>]
+    [<TestCase(302, "lookup")>]
+    [<TestCase(303, "lookup")>]
+    [<TestCase(307, "lookup")>]
+    [<TestCase(307, "blocked")>]
+    [<TestCase(302, "invalid")>]
+    member _.DeliveryRedirectAdvice(code: int, destination: string) =
+        task {
+            let id = Guid.NewGuid()
+            let url = Uri("https://original.invalid/")
+
+            let rule =
+                { WebhookRule.Default with
+                    WebhookRuleId = Guid.NewGuid()
+                    Status = WebhookRuleStatus.Enabled
+                    Url = { Url = url.AbsoluteUri; Safety = OutboundUrlSafety.PublicHttps }
+                    RetryPolicy = { MaxAttempts = 3; InitialDelaySeconds = 1; MaxDelaySeconds = 2 }
+                }
+
+            let due =
+                { WebhookDelivery.Default with
+                    WebhookDeliveryId = id
+                    WebhookRuleId = rule.WebhookRuleId
+                    EventName = rule.EventName
+                    EventVersion = rule.EventVersion
+                    Status = WebhookDeliveryStatus.RetryScheduled
+                    NextAttemptAt = Some Instant.MinValue
+                    AttemptCount = 1
+                }
+
+            WebhookStore.addDelivery due |> ignore
+            WebhookStore.addDeliveryRuleSnapshot id rule |> ignore
+            WebhookStore.addDeliveryPayload id "{}" |> ignore
+            /// Capture only the server's abandonment reason.
+            let reasons = ResizeArray<string>()
+
+            let logger =
+                { new Microsoft.Extensions.Logging.ILogger with
+                    member _.BeginScope<'TState>(_: 'TState) = null
+                    member _.IsEnabled _ = true
+                    member _.Log<'TState>(_, _, state: 'TState, error, formatter) = reasons.Add(formatter.Invoke(state, error))
+                }
+
+            /// A synthetic request records which rule URL each attempt used.
+            let prepare _ (current: WebhookRule) _ _ _ =
+                Ok
+                    {
+                        DeliveryId = id
+                        Url = Uri(current.Url.Url)
+                        UrlSafety = current.Url.Safety
+                        RedactedUrl = ""
+                        Headers = Dictionary<string, string>()
+                        PayloadJson = ""
+                    }
+                |> Result.map Some
+                |> Task.FromResult
+
+            let failure =
+                match destination with
+                | "lookup" -> Some ValidationFailure.HostLookupFailed
+                | "blocked" -> Some(ValidationFailure.UnsafeHostRejected "blocked")
+                | "invalid" -> Some ValidationFailure.InvalidUri
+                | _ -> Option.None
+
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([ redirectResult code failure ])
+
+            /// Re-read the original rule for each due retry.
+            let drain () =
+                processScheduledRetriesWith
+                    prepare
+                    (fun _ _ -> Task.FromResult [| rule |])
+                    logger
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    Instant.MaxValue
+                    1
+                    CancellationToken.None
+
+            let! _ = drain ()
+            let saved = (WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true)[0]
+            Assert.That(saved.LastStatusCode, Is.EqualTo(Some code))
+
+            if code = 301 || code = 308 then
+                Assert.That(saved.Status, Is.EqualTo(WebhookDeliveryStatus.Failed))
+                Assert.That(saved.NextAttemptAt.IsNone, Is.True)
+                Assert.That(saved.LastError.Value, Does.Contain("Update"))
+                Assert.That(reasons |> Seq.exists (fun line -> line.Contains("Update the webhook rule")), Is.True)
+            elif destination = "blocked" || destination = "invalid" then
+                Assert.That(saved.Status, Is.EqualTo(WebhookDeliveryStatus.Failed))
+                Assert.That(saved.NextAttemptAt.IsNone, Is.True)
+                Assert.That(saved.LastError.Value, Does.Contain("Redirect rejected"))
+            else
+                Assert.That(saved.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+                Assert.That(saved.LastError.Value, Does.Contain("original URL"))
+
+                if destination = "lookup" then
+                    Assert.That(saved.LastError.Value, Does.Contain("hostname"))
+
+                let! retry = drain ()
+                Assert.That(retry.DeliveredCount, Is.EqualTo(1))
+                Assert.That(transport.Requests[1].Url, Is.EqualTo(url))
+        }
 
     /// A partial route or a shared event topic could lose deliveries or expose retry bodies to event consumers.
     [<Test>]
@@ -657,6 +889,100 @@ type WebhookDispatchUnitTests() =
             Assert.That(transport.Requests, Is.Empty)
         }
 
+    /// A missing key schedules a retry without sending, consuming an attempt or recording exception details.
+    [<Test>]
+    member _.UnavailableSigningSecretDefersWithoutSending() =
+        task {
+            let id (n: int) = Guid.Parse($"00000000-0000-0000-0000-{n:D12}")
+            let rule = WebhookDispatchTestHelpers.rule (id 1) (id 2) (id 3) (id 4) (Some(id 5))
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
+            let mutable sent = false
+
+            let unavailable =
+                { new IOutboundWebhookTransport with
+                    member _.SignAsync(_, _) = Task.FromResult Option.None
+
+                    member _.SendAsync(_, _) =
+                        sent <- true
+                        Task.FromResult(OutboundWebhookResult.Succeeded 200)
+                }
+
+            let! _ = WebhookDispatchTestHelpers.dispatch unavailable (WebhookDispatchTestHelpers.appliedEvent (id 2) (id 3) (id 4) (id 5) (id 6) (id 7))
+            let saved = WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true |> Seq.exactlyOne
+            Assert.That(sent, Is.False)
+            Assert.That(saved.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+            Assert.That(saved.AttemptCount, Is.Zero)
+            Assert.That(saved.NextAttemptAt.IsSome, Is.True)
+            Assert.That(saved.LastError.Value, Does.Contain("signing secret unavailable"))
+        }
+
+    /// A pending signature cannot send. An unavailable result must leave the next attempt for the current rule.
+    [<Test>]
+    member _.PendingSigningDefersThenRereadsRotatedVersion() =
+        task {
+            let id (n: int) = Guid.Parse($"00000000-0000-0000-0000-{n:D12}")
+            let rule = WebhookDispatchTestHelpers.rule (id 11) (id 12) (id 13) (id 14) (Some(id 15))
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
+            let entered = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let answer = TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let versions = ResizeArray<string>()
+            let requests = ResizeArray<OutboundWebhookRequest>()
+
+            let transport =
+                { new IOutboundWebhookTransport with
+                    member _.SignAsync(current, _) =
+                        versions.Add current.SigningSecretVersion
+
+                        if versions.Count = 1 then
+                            entered.SetResult(())
+                            answer.Task
+                        else
+                            Task.FromResult(Some "fabricated-digest")
+
+                    member _.SendAsync(request, _) =
+                        requests.Add request
+                        Task.FromResult(OutboundWebhookResult.Succeeded 200)
+                }
+
+            let pending =
+                WebhookDispatchTestHelpers.dispatch transport (WebhookDispatchTestHelpers.appliedEvent (id 12) (id 13) (id 14) (id 15) (id 16) (id 17))
+
+            do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+            let completedEarly = pending.IsCompleted
+            let premature = requests.Count
+            let rotated = { rule with SigningSecretVersion = "version-two" }
+            WebhookDispatchTestHelpers.saveRule rotated |> ignore
+            answer.SetResult(Option.None)
+            let! _ = pending.WaitAsync(TimeSpan.FromSeconds 5.0)
+            Assert.That(completedEarly, Is.False)
+            Assert.That(premature, Is.Zero)
+            Assert.That(requests, Is.Empty)
+            let saved = WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true |> Seq.exactlyOne
+            Assert.That(saved.AttemptCount, Is.Zero)
+            Assert.That(saved.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
+
+            let! retry =
+                WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    (saved.NextAttemptAt.Value.Plus(Duration.FromSeconds 1.0))
+                    10
+                    CancellationToken.None
+
+            Assert.That(retry.DeliveredCount, Is.EqualTo(1))
+            Assert.That(versions.ToArray(), Is.EqualTo([| rule.SigningSecretVersion; rotated.SigningSecretVersion |]))
+            let request = requests |> Seq.exactlyOne
+            Assert.That(request.Headers["x-grace-webhook-signature-key-id"], Is.EqualTo(rotated.SigningSecretVersion))
+            Assert.That(request.Headers["x-grace-webhook-signature"], Is.EqualTo("sha256=fabricated-digest"))
+            let finished = WebhookStore.listDeliveries rule.Scope rule.WebhookRuleId true |> Seq.exactlyOne
+            Assert.That(finished.AttemptCount, Is.EqualTo(1))
+            Assert.That(finished.NextAttemptAt.IsNone, Is.True)
+        }
+
     /// Verifies that committed Delivery Headers Use Stable Sha256 Payload Digest And Hmac Preimage.
     [<Test>]
     member _.CommittedDeliveryHeadersUseStableSha256PayloadDigestAndHmacPreimage() =
@@ -702,7 +1028,14 @@ type WebhookDispatchUnitTests() =
             let keyId = request.Headers["x-grace-webhook-signature-key-id"]
             let signedMaterial = Encoding.UTF8.GetBytes($"{deliveryId}.{timestamp}.{keyId}.{payloadSha256}")
 
-            use hmac = new HMACSHA256(Encoding.UTF8.GetBytes rule.SigningSecretVersion)
+            use incorrect = new HMACSHA256(Encoding.UTF8.GetBytes keyId)
+
+            Assert.That(
+                request.Headers["x-grace-webhook-signature"],
+                Is.Not.EqualTo("sha256=" + Convert.ToHexStringLower(incorrect.ComputeHash signedMaterial))
+            )
+
+            use hmac = new HMACSHA256(Encoding.UTF8.GetBytes "fabricated-test-only")
 
             let expectedSignature =
                 hmac.ComputeHash signedMaterial
@@ -1302,6 +1635,8 @@ type WebhookDispatchUnitTests() =
 
             let transport =
                 { new IOutboundWebhookTransport with
+                    member _.SignAsync(_, material) = WebhookDispatchTestHelpers.signTestMaterial material
+
                     member _.SendAsync(request, token) =
                         posts <- posts + 1
 

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InlineObject4 {
     #[serde(rename = "ReturnValue", skip_serializing_if = "Option::is_none")]
-    pub return_value: Option<Box<models::WebhookRule>>,
+    pub return_value: Option<Box<models::WebhookRuleSecret>>,
     #[serde(rename = "EventTime", skip_serializing_if = "Option::is_none")]
     pub event_time: Option<chrono::DateTime<chrono::FixedOffset>>,
     #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]

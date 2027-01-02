@@ -135,6 +135,7 @@
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="RecursiveSizeSelection.Tests.fs" />
     <Compile Include="StoppedReferenceReplay.Tests.fs" />
+    <Compile Include="Branch.PromotionMode.Actor.Tests.fs" />
     <Compile Include="ReferenceBinding.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
@@ -146,6 +147,7 @@
     <Compile Include="Branch.AnnotateHistory.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="GroupOnly.Queue.Tests.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
     <Compile Include="PromotionSet.Serialization.Tests.fs" />
     <Compile Include="PromotionSet.InputReplacementRetry.Tests.fs" />
     <Compile Include="Branch.Relationship.Silo.Tests.fs" />

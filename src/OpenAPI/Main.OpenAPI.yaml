@@ -85,6 +85,8 @@ paths:
     $ref: './Webhook.Paths.OpenAPI.yaml#/~1webhook~1rule~1list'
   /webhook/rule/show:
     $ref: './Webhook.Paths.OpenAPI.yaml#/~1webhook~1rule~1show'
+  /webhook/rule/rotateSecret:
+    $ref: './Webhook.Paths.OpenAPI.yaml#/~1webhook~1rule~1rotateSecret'
   /webhook/rule/update:
     $ref: './Webhook.Paths.OpenAPI.yaml#/~1webhook~1rule~1update'
   /webhook/rule/enable:

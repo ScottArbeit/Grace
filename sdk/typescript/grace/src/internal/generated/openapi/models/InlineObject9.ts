@@ -13,6 +13,14 @@
  */
 
 import { mapValues } from '../runtime.js';
+import type { ArtifactDeletionResult } from './ArtifactDeletionResult.js';
+import {
+    ArtifactDeletionResultFromJSON,
+    ArtifactDeletionResultFromJSONTyped,
+    ArtifactDeletionResultToJSON,
+    ArtifactDeletionResultToJSONTyped,
+} from './ArtifactDeletionResult.js';
+
 /**
  *
  * @export
@@ -21,10 +29,10 @@ import { mapValues } from '../runtime.js';
 export interface InlineObject9 {
     /**
      *
-     * @type {string}
+     * @type {ArtifactDeletionResult}
      * @memberof InlineObject9
      */
-    ReturnValue?: string;
+    ReturnValue?: ArtifactDeletionResult;
     /**
      *
      * @type {Date}
@@ -62,7 +70,7 @@ export function InlineObject9FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : json['ReturnValue'],
+        'ReturnValue': json['ReturnValue'] == null ? undefined : ArtifactDeletionResultFromJSON(json['ReturnValue']),
         'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
         'Properties': json['Properties'] == null ? undefined : json['Properties'],
@@ -80,7 +88,7 @@ export function InlineObject9ToJSONTyped(value?: InlineObject9 | null, ignoreDis
 
     return {
 
-        'ReturnValue': value['ReturnValue'],
+        'ReturnValue': ArtifactDeletionResultToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],

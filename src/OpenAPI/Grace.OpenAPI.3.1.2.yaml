@@ -372,7 +372,7 @@ paths:
     post:
       tags:
         - Webhooks
-      summary: Create a webhook rule.
+      summary: Create a webhook rule and return the signing secret once.
       operationId: CreateWebhookRule
       requestBody:
         required: true
@@ -396,13 +396,12 @@ paths:
                   Url: https://hooks.example.net/grace
                   UrlSafety: publicHttps
                   AcknowledgeUnsafeLocalDevelopment: false
-                  SigningSecretVersion: secret-v1
                   MaxAttempts: 8
                   InitialDelaySeconds: 30
                   MaxDelaySeconds: 3600
       responses:
         '200':
-          $ref: '#/components/responses/WebhookRuleResponse'
+          $ref: '#/components/responses/WebhookRuleSecretResponse'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -411,6 +410,12 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
+        '503':
+          description: The signing secret is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceError'
   /webhook/rule/list:
     post:
       tags:
@@ -457,11 +462,40 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
+  /webhook/rule/rotateSecret:
+    post:
+      tags:
+        - Webhooks
+      summary: Replace the signing secret and return it once with the new public version.
+      operationId: RotateWebhookSecret
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookRuleParameters'
+      responses:
+        '200':
+          $ref: '#/components/responses/WebhookRuleSecretResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
+        '500':
+          $ref: '#/components/responses/500'
+        '503':
+          description: The signing secret is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraceError'
   /webhook/rule/update:
     post:
       tags:
         - Webhooks
-      summary: Update a webhook rule.
+      summary: Update a webhook rule without changing its signing secret or version.
       operationId: UpdateWebhookRule
       requestBody:
         required: true
@@ -4570,8 +4604,6 @@ components:
             AcknowledgeUnsafeLocalDevelopment:
               type: boolean
               default: false
-            SigningSecretVersion:
-              type: string
             MaxAttempts:
               type: integer
               default: 8
@@ -4665,6 +4697,7 @@ components:
           $ref: '#/components/schemas/ScopedOutboundUrl'
         SigningSecretVersion:
           type: string
+          description: Public key identifier for this version. Never use it as the HMAC key.
         RetryPolicy:
           $ref: '#/components/schemas/WebhookRetryPolicy'
         Status:
@@ -7140,6 +7173,17 @@ components:
         - enabled
         - disabled
         - deleted
+    WebhookRuleSecret:
+      type: object
+      required:
+        - Rule
+        - SigningSecret
+      properties:
+        Rule:
+          $ref: '#/components/schemas/WebhookRule'
+        SigningSecret:
+          type: string
+          description: Shown once. Use the UTF-8 bytes of this exact text as the HMAC-SHA256 key. Do not Base64-decode it.
     WebhookDeliveryStatus:
       type: string
       enum:
@@ -10291,7 +10335,7 @@ components:
       name: x-grace-webhook-signature-key-id
       in: header
       required: true
-      description: Webhook signing secret version used to compute the signature.
+      description: Public version identifying the signing secret. Use the secret returned once by Create or RotateSecret to verify the signature.
       schema:
         type: string
       example: secret-v1
@@ -10464,8 +10508,8 @@ components:
                 properties:
                   ReturnValue:
                     $ref: '#/components/schemas/ApprovalRequest'
-    WebhookRuleResponse:
-      description: OK
+    WebhookRuleSecretResponse:
+      description: Save the signing secret now. Subsequent reads show only its version.
       content:
         application/json:
           schema:
@@ -10474,7 +10518,7 @@ components:
               - type: object
                 properties:
                   ReturnValue:
-                    $ref: '#/components/schemas/WebhookRule'
+                    $ref: '#/components/schemas/WebhookRuleSecret'
     WebhookRuleListResponse:
       description: OK
       content:
@@ -10488,6 +10532,17 @@ components:
                     type: array
                     items:
                       $ref: '#/components/schemas/WebhookRule'
+    WebhookRuleResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/GraceReturnValue'
+              - type: object
+                properties:
+                  ReturnValue:
+                    $ref: '#/components/schemas/WebhookRule'
     WebhookDeliveryResponse:
       description: OK
       content:

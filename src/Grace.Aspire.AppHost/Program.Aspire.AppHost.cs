@@ -930,6 +930,8 @@ public partial class Program
 
                 var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
                 var publishLogDirectory = configuration["grace:log_directory"] ?? "/tmp/grace-logs";
+                // The publisher must bind this secret to the existing vault. Never embed a developer key in the manifest.
+                var webhookEncryptionKey = builder.AddParameter("webhook-encryption-key", secret: true);
 
                 var graceServer = builder.AddDotnetProject("grace-server", "..\\Grace.Server\\Grace.Server.fsproj")
                     .WithReference(cosmosDatabase)
@@ -946,6 +948,7 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.AzureCosmosDBDatabaseName, configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBDatabaseName)] ?? "grace-dev")
                     .WithEnvironment(EnvironmentVariables.AzureCosmosDBContainerName, configuration[getConfigKey(EnvironmentVariables.AzureCosmosDBContainerName)] ?? "grace-events")
                     .WithEnvironment(EnvironmentVariables.LibrariesTokenSecret, configuration[getConfigKey(EnvironmentVariables.LibrariesTokenSecret)] ?? string.Empty)
+                    .WithEnvironment("Grace__Webhooks__EncryptionKey", webhookEncryptionKey)
                     .WithEnvironment(EnvironmentVariables.DirectoryVersionContainerName, "directoryversions")
                     .WithEnvironment(EnvironmentVariables.DiffContainerName, "diffs")
                     .WithEnvironment(EnvironmentVariables.ZipFileContainerName, "zipfiles")

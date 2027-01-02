@@ -23,11 +23,7 @@ module WebhookCommand =
         let webhookId =
             new Option<string>(
                 "--webhook",
-                [|
-                    "--webhook-id"
-                    "--rule"
-                    "--rule-id"
-                |],
+                [| "--webhook-id"; "--rule"; "--rule-id" |],
                 Required = true,
                 Description = "The webhook rule ID <Guid>.",
                 Arity = ArgumentArity.ExactlyOne
@@ -36,11 +32,7 @@ module WebhookCommand =
         let deliveryId =
             new Option<string>(
                 "--delivery",
-                [|
-                    "--delivery-id"
-                    "--webhook-delivery"
-                    "--webhook-delivery-id"
-                |],
+                [| "--delivery-id"; "--webhook-delivery"; "--webhook-delivery-id" |],
                 Required = true,
                 Description = "The webhook delivery ID <Guid>.",
                 Arity = ArgumentArity.ExactlyOne
@@ -65,21 +57,11 @@ module WebhookCommand =
         let allowUnsafeLocal =
             new Option<bool>(
                 "--allow-unsafe-local-development",
-                [|
-                    "--acknowledge-unsafe-local-development"
-                |],
+                [| "--acknowledge-unsafe-local-development" |],
                 Required = false,
                 Description = "Allow unsafe local-development webhook URLs.",
                 Arity = ArgumentArity.ZeroOrOne,
                 DefaultValueFactory = (fun _ -> false)
-            )
-
-        let signingSecretVersion =
-            new Option<string>(
-                "--signing-secret-version",
-                Required = false,
-                Description = "Signing secret version used for this webhook.",
-                Arity = ArgumentArity.ExactlyOne
             )
 
         let maxAttempts =
@@ -228,10 +210,7 @@ module WebhookCommand =
 
     /// Renders webhook rule results only when the selected output mode includes human-readable console text.
     let internal renderWebhookRule (parseResult: ParseResult) (rule: WebhookRule) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -239,8 +218,7 @@ module WebhookCommand =
             table.AddRow("WebhookRuleId", Markup.Escape(rule.WebhookRuleId.ToString()))
             |> ignore
 
-            table.AddRow("Name", Markup.Escape(rule.Name))
-            |> ignore
+            table.AddRow("Name", Markup.Escape(rule.Name)) |> ignore
 
             table.AddRow("Event", Markup.Escape($"{rule.EventName} v{rule.EventVersion}"))
             |> ignore
@@ -248,24 +226,24 @@ module WebhookCommand =
             table.AddRow("Status", Markup.Escape(getDiscriminatedUnionCaseName rule.Status))
             |> ignore
 
+            table.AddRow("SigningSecretVersion", Markup.Escape(rule.SigningSecretVersion))
+            |> ignore
+
             table.AddRow("UrlSafety", Markup.Escape(getDiscriminatedUnionCaseName rule.Url.Safety))
             |> ignore
 
-            table.AddRow("MaxAttempts", rule.RetryPolicy.MaxAttempts.ToString())
-            |> ignore
+            table.AddRow("MaxAttempts", rule.RetryPolicy.MaxAttempts.ToString()) |> ignore
 
             AnsiConsole.Write(table)
 
     /// Renders webhook rules results only when the selected output mode includes human-readable console text.
     let internal renderWebhookRules (parseResult: ParseResult) (rules: WebhookRule seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("WebhookRuleId") |> ignore
             table.AddColumn("Name") |> ignore
             table.AddColumn("Event") |> ignore
+            table.AddColumn("SigningSecretVersion") |> ignore
             table.AddColumn("Status") |> ignore
 
             rules
@@ -274,6 +252,7 @@ module WebhookCommand =
                     Markup.Escape(rule.WebhookRuleId.ToString()),
                     Markup.Escape(rule.Name),
                     Markup.Escape($"{rule.EventName} v{rule.EventVersion}"),
+                    Markup.Escape(rule.SigningSecretVersion),
                     Markup.Escape(getDiscriminatedUnionCaseName rule.Status)
                 )
                 |> ignore)
@@ -282,10 +261,7 @@ module WebhookCommand =
 
     /// Renders webhook delivery results only when the selected output mode includes human-readable console text.
     let internal renderWebhookDelivery (parseResult: ParseResult) (delivery: WebhookDelivery) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -299,44 +275,25 @@ module WebhookCommand =
             table.AddRow("Event", Markup.Escape($"{delivery.EventName} v{delivery.EventVersion}"))
             |> ignore
 
-            table.AddRow("AttemptCount", delivery.AttemptCount.ToString())
-            |> ignore
+            table.AddRow("AttemptCount", delivery.AttemptCount.ToString()) |> ignore
 
             table.AddRow("Status", Markup.Escape(getDiscriminatedUnionCaseName delivery.Status))
             |> ignore
 
-            table.AddRow(
-                "NextRetry",
-                delivery.NextAttemptAt
-                |> Option.map string
-                |> Option.defaultValue "-"
-            )
+            table.AddRow("NextRetry", delivery.NextAttemptAt |> Option.map string |> Option.defaultValue "-")
             |> ignore
 
-            table.AddRow(
-                "LastStatusCode",
-                delivery.LastStatusCode
-                |> Option.map string
-                |> Option.defaultValue "-"
-            )
+            table.AddRow("LastStatusCode", delivery.LastStatusCode |> Option.map string |> Option.defaultValue "-")
             |> ignore
 
-            table.AddRow(
-                "FailureDetails",
-                delivery.LastError
-                |> Option.defaultValue "-"
-                |> Markup.Escape
-            )
+            table.AddRow("FailureDetails", delivery.LastError |> Option.defaultValue "-" |> Markup.Escape)
             |> ignore
 
             AnsiConsole.Write(table)
 
     /// Renders webhook deliveries results only when the selected output mode includes human-readable console text.
     let internal renderWebhookDeliveries (parseResult: ParseResult) (deliveries: WebhookDelivery seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("DeliveryId") |> ignore
             table.AddColumn("WebhookRuleId") |> ignore
@@ -353,9 +310,7 @@ module WebhookCommand =
                     Markup.Escape($"{delivery.EventName} v{delivery.EventVersion}"),
                     delivery.AttemptCount.ToString(),
                     Markup.Escape(getDiscriminatedUnionCaseName delivery.Status),
-                    delivery.NextAttemptAt
-                    |> Option.map string
-                    |> Option.defaultValue "-"
+                    delivery.NextAttemptAt |> Option.map string |> Option.defaultValue "-"
                 )
                 |> ignore)
 
@@ -372,9 +327,23 @@ module WebhookCommand =
                     render returnValue.ReturnValue
                     return Ok returnValue
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" String.Empty)
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" String.Empty)
         }
+
+    /// Only the issuing response may display the signing secret. JSON rendering handles its own output.
+    let private renderIssued parseResult (issued: WebhookRuleSecret) =
+        renderWebhookRule parseResult issued.Rule
+
+        if not (json parseResult || silent parseResult) then
+            Console.Out.WriteLine($"SigningSecret (shown once): {issued.SigningSecret}")
+
+    /// Request a new signing secret for an existing rule.
+    let private rotateSecretHandler parseResult =
+        let graceIds = parseResult |> getNormalizedIdsAndNames
+        let parameters = Grace.Shared.Parameters.Webhook.RotateWebhookSecretParameters(WebhookRuleId = parseResult.GetValue(Options.webhookId))
+        addScope parameters graceIds parseResult |> ignore
+        execute (fun () -> Grace.SDK.WebhookRule.RotateSecret parameters) (renderIssued parseResult)
 
     /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
     let private createHandler parseResult =
@@ -395,17 +364,12 @@ module WebhookCommand =
         parameters.UrlSafety <- urlSafety allowUnsafe
         parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
 
-        parameters.SigningSecretVersion <-
-            parseResult.GetValue(Options.signingSecretVersion)
-            |> Option.ofObj
-            |> Option.defaultValue String.Empty
-
         parameters.MaxAttempts <- parseResult.GetValue(Options.maxAttempts)
         parameters.InitialDelaySeconds <- parseResult.GetValue(Options.initialDelaySeconds)
         parameters.MaxDelaySeconds <- parseResult.GetValue(Options.maxDelaySeconds)
 
         addScope parameters graceIds parseResult |> ignore
-        execute (fun () -> Grace.SDK.WebhookRule.Create parameters) (renderWebhookRule parseResult)
+        execute (fun () -> Grace.SDK.WebhookRule.Create parameters) (renderIssued parseResult)
 
     /// Routes the list command from parsed options through validation, the SDK call, and result rendering.
     let private listHandler parseResult =
@@ -442,11 +406,6 @@ module WebhookCommand =
         parameters.Url <- parseResult.GetValue(Options.url)
         parameters.UrlSafety <- urlSafety allowUnsafe
         parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
-
-        parameters.SigningSecretVersion <-
-            parseResult.GetValue(Options.signingSecretVersion)
-            |> Option.ofObj
-            |> Option.defaultValue String.Empty
 
         parameters.MaxAttempts <- parseResult.GetValue(Options.maxAttempts)
         parameters.InitialDelaySeconds <- parseResult.GetValue(Options.initialDelaySeconds)
@@ -490,8 +449,7 @@ module WebhookCommand =
 
         parameters.IncludeTerminal <- parseResult.GetValue(Options.includeTerminal)
 
-        addDeliveryScope parameters graceIds parseResult
-        |> ignore
+        addDeliveryScope parameters graceIds parseResult |> ignore
 
         execute (fun () -> Grace.SDK.WebhookDelivery.List parameters) (renderWebhookDeliveries parseResult)
 
@@ -501,8 +459,7 @@ module WebhookCommand =
 
         let parameters = Grace.Shared.Parameters.Webhook.ShowWebhookDeliveryParameters(WebhookDeliveryId = parseResult.GetValue(Options.deliveryId))
 
-        addDeliveryScope parameters graceIds parseResult
-        |> ignore
+        addDeliveryScope parameters graceIds parseResult |> ignore
 
         execute (fun () -> Grace.SDK.WebhookDelivery.Show parameters) (renderWebhookDelivery parseResult)
 
@@ -535,13 +492,12 @@ module WebhookCommand =
         let webhookCommand = new Command("webhook", Description = "Manage webhook rules and deliveries.")
 
         let createCommand =
-            new Command("create", Description = "Create a webhook rule.")
+            new Command("create", Description = "Create a webhook rule. Save the signing secret now. Only its public version is shown later.")
             |> addOption Options.name
             |> addOption Options.eventName
             |> addOption Options.eventVersion
             |> addOption Options.url
             |> addOption Options.allowUnsafeLocal
-            |> addOption Options.signingSecretVersion
             |> addOption Options.maxAttempts
             |> addOption Options.initialDelaySeconds
             |> addOption Options.maxDelaySeconds
@@ -566,6 +522,14 @@ module WebhookCommand =
         showCommand.Action <- action showHandler
         webhookCommand.Subcommands.Add(showCommand)
 
+        let rotateCommand =
+            new Command("rotate-secret", Description = "Replace the signing secret and show it once. The public version identifies the key in deliveries.")
+            |> addOption Options.webhookId
+            |> addCommonOptions
+
+        rotateCommand.Action <- action rotateSecretHandler
+        webhookCommand.Subcommands.Add(rotateCommand)
+
         let updateCommand =
             new Command("update", Description = "Update a webhook rule.")
             |> addOption Options.webhookId
@@ -574,7 +538,6 @@ module WebhookCommand =
             |> addOption Options.eventVersion
             |> addOption Options.url
             |> addOption Options.allowUnsafeLocal
-            |> addOption Options.signingSecretVersion
             |> addOption Options.maxAttempts
             |> addOption Options.initialDelaySeconds
             |> addOption Options.maxDelaySeconds

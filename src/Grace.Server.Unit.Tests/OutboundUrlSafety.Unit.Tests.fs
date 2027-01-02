@@ -29,10 +29,7 @@ type OutboundUrlSafetyUnit() =
             values
             |> List.map (fun (key, value) -> KeyValuePair<string, string>(getConfigKey key, value))
 
-        ConfigurationBuilder()
-            .AddInMemoryCollection(pairs)
-            .Build()
-        :> IConfiguration
+        ConfigurationBuilder().AddInMemoryCollection(pairs).Build() :> IConfiguration
 
     let emptyConfiguration = configuration []
 
@@ -64,8 +61,11 @@ type OutboundUrlSafetyUnit() =
     let developmentConfiguration = configuration [ "ASPNETCORE_ENVIRONMENT", "Development" ]
 
     let unsafeLocalDevelopmentConfiguration =
-        configuration [ "ASPNETCORE_ENVIRONMENT", "Development"
-                        OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true" ]
+        configuration
+            [
+                "ASPNETCORE_ENVIRONMENT", "Development"
+                OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true"
+            ]
 
     /// Exercises with Host Environment validation against the server unit outbound Url Safety contract under test.
     let validateWithHostEnvironment isDevelopmentHostEnvironment configuration request =
@@ -78,10 +78,7 @@ type OutboundUrlSafetyUnit() =
     let validatePublic request = validateOutsideDevelopment emptyConfiguration request
 
     /// Builds address List test data for the server unit outbound Url Safety scenarios in this file.
-    let addressList (addresses: IPAddress array) =
-        addresses
-        |> Array.map (fun address -> address.ToString())
-        |> String.concat ","
+    let addressList (addresses: IPAddress array) = addresses |> Array.map (fun address -> address.ToString()) |> String.concat ","
 
     /// Verifies that public Targets Require Absolute Https.
     [<Test>]
@@ -158,7 +155,7 @@ type OutboundUrlSafetyUnit() =
 
         for url in rejectedUrls do
             match validateOutsideDevelopment emptyConfiguration (publicRequest url) with
-            | Error (ValidationFailure.UnsafeHostRejected _) -> ()
+            | Error(ValidationFailure.UnsafeHostRejected _) -> ()
             | Error failure -> Assert.Fail(sprintf "Expected %s to be rejected as an unsafe host but got %A." url failure)
             | Ok value -> Assert.Fail($"Expected {url} to be rejected but got {value.ScopedUrl.Url}.")
 
@@ -202,13 +199,19 @@ type OutboundUrlSafetyUnit() =
     [<Test>]
     member _.UnsafeLocalDevelopmentConfigAndAcknowledgementAreInsufficientWithoutDevelopmentHostEnvironment() =
         let productionConfig =
-            configuration [ "ASPNETCORE_ENVIRONMENT", "Production"
-                            OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true" ]
+            configuration
+                [
+                    "ASPNETCORE_ENVIRONMENT", "Production"
+                    OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true"
+                ]
 
         let mutableDevelopmentConfig =
-            configuration [ "ASPNETCORE_ENVIRONMENT", "Development"
-                            "DOTNET_ENVIRONMENT", "Development"
-                            OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true" ]
+            configuration
+                [
+                    "ASPNETCORE_ENVIRONMENT", "Development"
+                    "DOTNET_ENVIRONMENT", "Development"
+                    OutboundUrlPolicy.UnsafeLocalDevelopmentConfigKey, "true"
+                ]
 
         validateOutsideDevelopment productionConfig (localRequest "http://localhost:5000/webhook")
         |> assertRejected ValidationFailure.LocalTargetRequiresDevelopmentAcknowledgement
@@ -231,7 +234,7 @@ type OutboundUrlSafetyUnit() =
                 "http://169.254.169.254/metadata"
             ] do
             match validateInDevelopment unsafeLocalDevelopmentConfiguration (localRequest url) with
-            | Error (ValidationFailure.UnsafeHostRejected _) -> ()
+            | Error(ValidationFailure.UnsafeHostRejected _) -> ()
             | Error failure -> Assert.Fail(sprintf "Expected %s to be rejected as an unsafe host but got %A." url failure)
             | Ok value -> Assert.Fail($"Expected {url} to be rejected but got {value.ScopedUrl.Url}.")
 
@@ -247,7 +250,7 @@ type OutboundUrlSafetyUnit() =
         validateOutsideDevelopment emptyConfiguration (publicRequest "https://mapped-public.example.test/events")
         |> assertRejected (ValidationFailure.UnsafeHostRejected "8.8.8.8")
 
-    /// Verifies that resolver Failure Rejects Host Without Accepting Outbound Url.
+    /// A failed lookup must never authorize a send or expose the requested URL.
     [<Test>]
     member _.ResolverFailureRejectsHostWithoutAcceptingOutboundUrl() =
         let mutable resolverCalls = 0
@@ -258,16 +261,23 @@ type OutboundUrlSafetyUnit() =
             Assert.That(host, Is.EqualTo("timeout.example.test"))
             raise (SocketException(11001))
 
-        let result = OutboundUrlPolicy.validateWithResolver resolver false emptyConfiguration (publicRequest "https://timeout.example.test/events?token=secret")
+        let result = OutboundUrlPolicy.validateWithResolver resolver false emptyConfiguration (publicRequest "https://timeout.example.test/events")
 
         Assert.That(resolverCalls, Is.EqualTo(1))
 
-        match result with
-        | Error (ValidationFailure.UnsafeHostRejected host) ->
-            Assert.That(host, Is.EqualTo("timeout.example.test"))
-            Assert.That(host, Does.Not.Contain("secret"))
-        | Error failure -> Assert.Fail(sprintf "Expected UnsafeHostRejected but got %A." failure)
-        | Ok value -> Assert.Fail($"Expected URL to be rejected but got {value.ScopedUrl.Url}.")
+        result |> assertRejected ValidationFailure.HostLookupFailed
+
+    /// An empty answer can recover. An invalid resolver argument still rejects the host.
+    [<Test>]
+    member _.EmptyLookupAndInvalidHostRemainDistinct() =
+        let request = publicRequest "https://receiver.invalid/events"
+
+        for answer in [ Array.empty<IPAddress>; null ] do
+            OutboundUrlPolicy.validateWithResolver (fun _ -> answer) false emptyConfiguration request
+            |> assertRejected ValidationFailure.HostLookupFailed
+
+        OutboundUrlPolicy.validateWithResolver (fun _ -> raise (ArgumentException())) false emptyConfiguration request
+        |> assertRejected (ValidationFailure.UnsafeHostRejected "receiver.invalid")
 
     /// Verifies that public Hostnames Carry Resolved Addresses For Address Pinning.
     [<Test>]
@@ -321,7 +331,7 @@ type OutboundUrlSafetyUnit() =
 
         OutboundUrlPolicy.validateRedirect null emptyConfiguration original (Uri("https://169.254.169.254/metadata"))
         |> function
-            | Error (ValidationFailure.UnsafeHostRejected _) -> ()
+            | Error(ValidationFailure.UnsafeHostRejected _) -> ()
             | Error failure -> Assert.Fail(sprintf "Expected redirect to metadata IP to be rejected but got %A." failure)
             | Ok value -> Assert.Fail($"Expected redirect to be rejected but got {value.ScopedUrl.Url}.")
 

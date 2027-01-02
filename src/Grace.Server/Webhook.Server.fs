@@ -21,6 +21,88 @@ open System.Collections.Generic
 open System.IO
 open System.Threading.Tasks
 
+/// Decision 1668R1A. Deployment must supply a dedicated Base64-encoded 32-byte encryption key from Key Vault
+/// through managed identity at startup or configuration refresh. Development uses a separate user secret.
+/// IConfiguration holds the local snapshot. No delivery calls Key Vault. Only the per-rule signing secret
+/// goes to the receiver. The Repository document contains ciphertext and the independent public version.
+module internal WebhookSecrets =
+    open System.Security.Cryptography
+    open System.Text
+
+    /// Bind each encrypted value to its Repository, rule and public version.
+    let private binding (rule: WebhookRule) =
+        Encoding.UTF8.GetBytes($"Grace.Webhook/{rule.Scope.RepositoryId:N}/{rule.WebhookRuleId:N}/{rule.SigningSecretVersion}")
+
+    /// Never pass configuration or cryptographic errors to the caller or a delivery record.
+    let private withKey (configuration: IConfiguration) action =
+        try
+            let key = Convert.FromBase64String(configuration["Grace:Webhooks:EncryptionKey"])
+
+            try
+                if key.Length <> 32 then
+                    None
+                else
+                    use aes = new AesGcm(key, 16)
+                    Some(action aes)
+            finally
+                CryptographicOperations.ZeroMemory(key)
+        with _ ->
+            None
+
+    /// Encrypt the exact UTF-8 text the receiver will use as its HMAC key.
+    let issue configuration (rule: WebhookRule) =
+        withKey configuration (fun aes ->
+            let versioned = { rule with SigningSecretVersion = Guid.NewGuid().ToString("N") }
+            let secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            let plain = Encoding.UTF8.GetBytes secret
+
+            try
+                let nonce = RandomNumberGenerator.GetBytes(12)
+                let tag = Array.zeroCreate<byte> 16
+                let cipher = Array.zeroCreate<byte> plain.Length
+                aes.Encrypt(nonce, plain, cipher, tag, binding versioned)
+                versioned, secret, Convert.ToBase64String(Array.concat [ nonce; tag; cipher ])
+            finally
+                CryptographicOperations.ZeroMemory(plain))
+
+    /// Compute the signature locally and return only the digest to dispatch.
+    let sign (key: byte array) (material: byte array) = Convert.ToHexStringLower(HMACSHA256.HashData(key, material))
+
+    /// A stale version, missing key or invalid ciphertext prevents sending.
+    let signWith (readEncrypted: WebhookRule -> Task<string option>) configuration (rule: WebhookRule) material =
+        task {
+            try
+                let! encrypted = readEncrypted rule
+
+                return
+                    encrypted
+                    |> Option.bind (fun value ->
+                        withKey configuration (fun aes ->
+                            let bytes = Convert.FromBase64String(value)
+
+                            if bytes.Length <> 72 then
+                                invalidOp "Invalid encrypted webhook secret."
+
+                            let plain = Array.zeroCreate<byte> 44
+
+                            try
+                                aes.Decrypt(bytes[0..11], bytes[28..], bytes[12..27], plain, binding rule)
+                                sign plain material
+                            finally
+                                CryptographicOperations.ZeroMemory(plain)))
+            with _ ->
+                return None
+        }
+
+    /// Retrieve ciphertext only for the version selected for this attempt.
+    let signAsync configuration rule material =
+        let readEncrypted (current: WebhookRule) =
+            let correlationId = generateCorrelationId ()
+            let actor = WebhookRules.CreateActorProxy current.Scope.RepositoryId correlationId
+            actor.GetEncryptedSecret current.WebhookRuleId current.SigningSecretVersion correlationId
+
+        signWith readEncrypted configuration rule material
+
 /// Selects saved webhook rules, and holds this server's webhook deliveries in memory.
 module WebhookStore =
 
@@ -315,7 +397,6 @@ module WebhookRule =
                             EventVersion = parameters.EventVersion
                             Scope = scopeFromRuleParameters parameters
                             Url = url
-                            SigningSecretVersion = parameters.SigningSecretVersion
                             RetryPolicy = retryPolicy
                             Status = status
                             CreatedBy = createdBy
@@ -354,7 +435,7 @@ module WebhookRule =
         (WebhookRules.CreateActorProxy repositoryId correlationId).Handle command correlationId
 
     /// Returns a saved rule, or 404 when its Repository has no such rule.
-    let private returnRule (context: HttpContext) (rule: Grace.Types.Webhooks.WebhookRule option) =
+    let internal returnRule (context: HttpContext) (rule: Grace.Types.Webhooks.WebhookRule option) =
         match rule with
         | Some rule ->
             context
@@ -384,6 +465,45 @@ module WebhookRule =
                 | Error message -> Error(error context message)
         }
 
+    /// Return a newly issued secret only when the actor confirms that exact version was saved.
+    let private issueSecret (save: WebhookRuleCommand -> Task<WebhookRule option>) (context: HttpContext) (rule: WebhookRule) command =
+        task {
+            let unavailable () = Services.returnResult 503 (error context "Webhook signing secret unavailable.") context
+
+            match WebhookSecrets.issue (context.RequestServices.GetRequiredService<IConfiguration>()) rule with
+            | None -> return! unavailable ()
+            | Some(versioned, secret, encrypted) ->
+                let! saved = save (command versioned encrypted)
+
+                match saved with
+                | Some current when current.SigningSecretVersion = versioned.SigningSecretVersion ->
+                    context.Response.Headers.CacheControl <- "no-store"
+                    let response = { Rule = current; SigningSecret = secret }
+                    return! Services.result200Ok (GraceReturnValue.Create response (Services.getCorrelationId context)) context
+                | None -> return! Services.result404NotFound context
+                | _ -> return! unavailable ()
+        }
+
+    /// Save a new rule with its first encrypted secret.
+    let internal createWith save context rule = issueSecret save context rule (fun updated encrypted -> WebhookRuleCommand.Create(updated, encrypted))
+
+    /// Commit a replacement secret without modifying the rule settings.
+    let internal rotateSecretWith save context rule =
+        issueSecret save context rule (fun updated encrypted ->
+            WebhookRuleCommand.RotateSecret(rule.WebhookRuleId, updated.SigningSecretVersion, encrypted, getCurrentInstant ()))
+
+    /// Replace only the existing rule's secret and version under the same management permission as Update.
+    let RotateSecret: HttpHandler =
+        fun _ context ->
+            task {
+                let! parameters = Services.parse<RotateWebhookSecretParameters> context
+
+                match! findSavedRule context parameters with
+                | Error message -> return! Services.result400BadRequest (error context message) context
+                | Ok None -> return! Services.result404NotFound context
+                | Ok(Some rule) -> return! rotateSecretWith (saveChange context rule.Scope.RepositoryId) context rule
+            }
+
     /// Handles the Grace Server create request.
     let Create: HttpHandler =
         fun _ context ->
@@ -395,12 +515,10 @@ module WebhookRule =
 
                 match tryParseGuid parameters.RepositoryId with
                 | None -> return! context |> Services.result400BadRequest (error context RepositoryIdRequired)
-                | Some repositoryId ->
+                | Some _ ->
                     match! buildRule context webhookRuleId WebhookRuleStatus.Disabled createdBy createdAt parameters with
                     | Error message -> return! context |> Services.result400BadRequest (error context message)
-                    | Ok rule ->
-                        let! saved = saveChange context repositoryId (WebhookRuleCommand.Create rule)
-                        return! returnRule context saved
+                    | Ok rule -> return! createWith (saveChange context rule.Scope.RepositoryId) context rule
             }
 
     /// Handles the Grace Server list request.

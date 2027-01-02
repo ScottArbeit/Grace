@@ -29,10 +29,10 @@ import {
 export interface InlineObject7 {
     /**
      *
-     * @type {Array<WebhookDelivery>}
+     * @type {WebhookDelivery}
      * @memberof InlineObject7
      */
-    ReturnValue?: Array<WebhookDelivery>;
+    ReturnValue?: WebhookDelivery;
     /**
      *
      * @type {Date}
@@ -70,7 +70,7 @@ export function InlineObject7FromJSONTyped(json: any, ignoreDiscriminator: boole
     }
     return {
 
-        'ReturnValue': json['ReturnValue'] == null ? undefined : ((json['ReturnValue'] as Array<any>).map(WebhookDeliveryFromJSON)),
+        'ReturnValue': json['ReturnValue'] == null ? undefined : WebhookDeliveryFromJSON(json['ReturnValue']),
         'EventTime': json['EventTime'] == null ? undefined : (new Date(json['EventTime'])),
         'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
         'Properties': json['Properties'] == null ? undefined : json['Properties'],
@@ -88,7 +88,7 @@ export function InlineObject7ToJSONTyped(value?: InlineObject7 | null, ignoreDis
 
     return {
 
-        'ReturnValue': value['ReturnValue'] == null ? undefined : ((value['ReturnValue'] as Array<any>).map(WebhookDeliveryToJSON)),
+        'ReturnValue': WebhookDeliveryToJSON(value['ReturnValue']),
         'EventTime': value['EventTime'] == null ? value['EventTime'] : value['EventTime'].toISOString(),
         'CorrelationId': value['CorrelationId'],
         'Properties': value['Properties'],

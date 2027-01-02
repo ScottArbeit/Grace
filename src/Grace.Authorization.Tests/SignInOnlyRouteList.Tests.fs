@@ -158,7 +158,6 @@ type SignInOnlyRouteListTests() =
                         "resolve"
                     ]
                 gaps "/queue" [ "status"; "enqueue"; "pause"; "resume"; "dequeue" ]
-                gaps "/reminder" [ "list"; "get"; "delete"; "updateTime"; "reschedule" ]
             ]
 
     /// The complete sign-in-only list.

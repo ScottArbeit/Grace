@@ -2,7 +2,7 @@
   post:
     tags:
       - Webhooks
-    summary: Create a webhook rule.
+    summary: Create a webhook rule and return the signing secret once.
     operationId: CreateWebhookRule
     requestBody:
       required: true
@@ -26,19 +26,53 @@
                 Url: https://hooks.example.net/grace
                 UrlSafety: publicHttps
                 AcknowledgeUnsafeLocalDevelopment: false
-                SigningSecretVersion: secret-v1
                 MaxAttempts: 8
                 InitialDelaySeconds: 30
                 MaxDelaySeconds: 3600
     responses:
       '200':
-        $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleResponse'
+        $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleSecretResponse'
       '400':
         $ref: './Responses.OpenAPI.yaml#/400'
       '403':
         $ref: './Responses.OpenAPI.yaml#/403'
       '404':
         $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
+      '503':
+        description: The signing secret is unavailable.
+        content:
+          application/json:
+            schema:
+              $ref: './Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
+      '500':
+        $ref: './Responses.OpenAPI.yaml#/500'
+'/webhook/rule/rotateSecret':
+  post:
+    tags:
+      - Webhooks
+    summary: Replace the signing secret and return it once with the new public version.
+    operationId: RotateWebhookSecret
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: './Webhook.Components.OpenAPI.yaml#/RotateWebhookSecretParameters'
+    responses:
+      '200':
+        $ref: './Webhook.Components.OpenAPI.yaml#/WebhookRuleSecretResponse'
+      '400':
+        $ref: './Responses.OpenAPI.yaml#/400'
+      '403':
+        $ref: './Responses.OpenAPI.yaml#/403'
+      '404':
+        $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
+      '503':
+        description: The signing secret is unavailable.
+        content:
+          application/json:
+            schema:
+              $ref: './Shared.Components.OpenAPI.yaml#/components/schemas/GraceError'
       '500':
         $ref: './Responses.OpenAPI.yaml#/500'
 '/webhook/rule/list':
@@ -91,7 +125,7 @@
   post:
     tags:
       - Webhooks
-    summary: Update a webhook rule.
+    summary: Update a webhook rule without changing its signing secret or version.
     operationId: UpdateWebhookRule
     requestBody:
       required: true

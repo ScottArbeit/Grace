@@ -662,6 +662,10 @@ module Application =
         let requireWebhookRuleUpdate: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.UpdateWebhookRuleParameters>
 
+        /// Resolve the saved rule before allowing rotation, just as for Update.
+        let requireWebhookRuleRotateSecret: HttpHandler =
+            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.RotateWebhookSecretParameters>
+
         /// Handles the Grace Server require webhook rule enable request.
         let requireWebhookRuleEnable: HttpHandler =
             AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.EnableWebhookRuleParameters>
@@ -1310,6 +1314,9 @@ module Application =
 
                                 route "/update" (composeHandlers requireWebhookRuleUpdate WebhookRule.Update)
                                 |> addMetadata typeof<Webhook.UpdateWebhookRuleParameters>
+
+                                route "/rotateSecret" (composeHandlers requireWebhookRuleRotateSecret WebhookRule.RotateSecret)
+                                |> addMetadata typeof<Webhook.RotateWebhookSecretParameters>
 
                                 route "/enable" (composeHandlers requireWebhookRuleEnable WebhookRule.Enable)
                                 |> addMetadata typeof<Webhook.EnableWebhookRuleParameters>
@@ -2040,18 +2047,19 @@ module Application =
                     [
                         POST
                             [
-                                route "/list" Reminder.List
+                                route "/list" (composeHandlers requireRepositoryRead Reminder.List)
                                 |> addMetadata typeof<Reminder.ListRemindersParameters>
 
-                                route "/get" Reminder.Get |> addMetadata typeof<Reminder.GetReminderParameters>
+                                route "/get" (composeHandlers requireRepositoryRead Reminder.Get)
+                                |> addMetadata typeof<Reminder.GetReminderParameters>
 
-                                route "/delete" Reminder.Delete
+                                route "/delete" (composeHandlers requireRepositoryAdmin Reminder.Delete)
                                 |> addMetadata typeof<Reminder.DeleteReminderParameters>
 
-                                route "/updateTime" Reminder.UpdateTime
+                                route "/updateTime" (composeHandlers requireRepositoryAdmin Reminder.UpdateTime)
                                 |> addMetadata typeof<Reminder.UpdateReminderTimeParameters>
 
-                                route "/reschedule" Reminder.Reschedule
+                                route "/reschedule" (composeHandlers requireRepositoryAdmin Reminder.Reschedule)
                                 |> addMetadata typeof<Reminder.RescheduleReminderParameters>
 
                                 route "/create" (composeHandlers requireRepositoryWriteOrAdmin Reminder.Create)

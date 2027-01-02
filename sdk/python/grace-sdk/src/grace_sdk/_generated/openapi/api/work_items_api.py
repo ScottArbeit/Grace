@@ -18,7 +18,7 @@ from typing_extensions import Annotated
 
 from grace_sdk._generated.openapi.models.clear_work_item_description_parameters import ClearWorkItemDescriptionParameters
 from grace_sdk._generated.openapi.models.delete_work_item_attachment_parameters import DeleteWorkItemAttachmentParameters
-from grace_sdk._generated.openapi.models.inline_object8 import InlineObject8
+from grace_sdk._generated.openapi.models.inline_object10 import InlineObject10
 from grace_sdk._generated.openapi.models.inline_object9 import InlineObject9
 from grace_sdk._generated.openapi.models.set_work_item_description_parameters import SetWorkItemDescriptionParameters
 from grace_sdk._generated.openapi.models.undelete_work_item_attachment_parameters import UndeleteWorkItemAttachmentParameters
@@ -57,7 +57,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject9:
+    ) -> InlineObject10:
         """Clear a work-item description.
 
         Appends a new immutable empty description without deleting or exposing prior description history.
@@ -95,7 +95,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -128,7 +128,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject9]:
+    ) -> ApiResponse[InlineObject10]:
         """Clear a work-item description.
 
         Appends a new immutable empty description without deleting or exposing prior description history.
@@ -166,7 +166,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -237,7 +237,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -344,7 +344,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject8:
+    ) -> InlineObject9:
         """Logically delete one owned work-item attachment.
 
         Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
@@ -382,7 +382,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject8",
+            '200': "InlineObject9",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -415,7 +415,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject8]:
+    ) -> ApiResponse[InlineObject9]:
         """Logically delete one owned work-item attachment.
 
         Retains the blob, artifact state, and owning link until the stored repository-retention deadline.
@@ -453,7 +453,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject8",
+            '200': "InlineObject9",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -524,7 +524,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject8",
+            '200': "InlineObject9",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -631,7 +631,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject9:
+    ) -> InlineObject10:
         """Replace a work-item description.
 
         Stores a new immutable UTF-8 description and makes it the current description in append order.
@@ -669,7 +669,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -702,7 +702,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject9]:
+    ) -> ApiResponse[InlineObject10]:
         """Replace a work-item description.
 
         Stores a new immutable UTF-8 description and makes it the current description in append order.
@@ -740,7 +740,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -811,7 +811,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -918,7 +918,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> InlineObject9:
+    ) -> InlineObject10:
         """Recover one logically deleted work-item attachment.
 
         Restores the attachment before its immutable physical-cleanup deadline.
@@ -956,7 +956,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -989,7 +989,7 @@ class WorkItemsApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[InlineObject9]:
+    ) -> ApiResponse[InlineObject10]:
         """Recover one logically deleted work-item attachment.
 
         Restores the attachment before its immutable physical-cleanup deadline.
@@ -1027,7 +1027,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -1098,7 +1098,7 @@ class WorkItemsApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "InlineObject9",
+            '200': "InlineObject10",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",

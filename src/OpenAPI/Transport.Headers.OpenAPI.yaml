@@ -80,7 +80,7 @@ components:
       name: x-grace-webhook-signature-key-id
       in: header
       required: true
-      description: Webhook signing secret version used to compute the signature.
+      description: Public version identifying the signing secret. Use the secret returned once by Create or RotateSecret to verify the signature.
       schema:
         type: string
       example: secret-v1

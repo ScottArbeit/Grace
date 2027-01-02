@@ -1,10 +1,12 @@
 namespace Grace.Server.Tests
 
 open Grace.Server
+open Grace.Server.Security
 open Grace.Server.Unit.Tests
 open Grace.Shared
 open Grace.Shared.Parameters.Reminder
 open Grace.Shared.Utilities
+open Grace.Types.Authorization
 open Grace.Types.Common
 open Grace.Types.Reminder
 open Microsoft.AspNetCore.Http
@@ -170,7 +172,7 @@ type ReminderListTests() =
         |> names
 
     /// Runs a manual Reminder command against the same simulated documents used for delivery.
-    let runCommand (fixture: ReminderDeliveryFixture) handler parameters =
+    let runCommand (fixture: ReminderDeliveryFixture) assignments handler body =
         task {
             let mutable written = Unchecked.defaultof<WrittenAnswer>
             let previous = ApplicationContext.loggerFactory
@@ -180,12 +182,12 @@ type ReminderListTests() =
                 do!
                     ActorTestHarness.withActorContext fixture.Factory (fun () ->
                         task {
-                            let context = EntityNotFoundAnswers.createContext []
+                            let context = EntityNotFoundAnswers.createContext assignments
 
                             context.Items[nameof GraceIds] <-
                                 { GraceIds.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
 
-                            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(serialize parameters))
+                            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(body: string))
                             let! answer = EntityNotFoundAnswers.run handler context
                             written <- answer
                         }
@@ -194,6 +196,75 @@ type ReminderListTests() =
                 ApplicationContext.loggerFactory <- previous
 
             return written
+        }
+
+    /// A reader cannot dispatch writes. An authorized caller sees the same answer before and after
+    /// another Repository stores the requested ID, and neither request changes the stored Reminder.
+    [<TestCase("get"); TestCase("delete"); TestCase("updateTime"); TestCase("reschedule")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReminderIdIsScopedToTheAuthorizedRepository(command: string) =
+        task {
+            let fixture = ReminderDeliveryFixture()
+            let original = { reminder "branchactor/16960000000040008000000000000004" second with ActorName = "BranchActor"; RepositoryId = Guid.NewGuid() }
+            let id = string original.ReminderId
+
+            let handler, body =
+                match command with
+                | "get" -> Reminder.Get, serialize (GetReminderParameters(ReminderId = id))
+                | "delete" -> Reminder.Delete, serialize (DeleteReminderParameters(ReminderId = id))
+                | "updateTime" -> Reminder.UpdateTime, serialize (UpdateReminderTimeParameters(ReminderId = id, FireAt = "2035-02-03T04:05:00Z"))
+                | "reschedule" -> Reminder.Reschedule, serialize (RescheduleReminderParameters(ReminderId = id, After = "+15m"))
+                | _ -> invalidArg (nameof command) command
+
+            let scope = Scope.Repository(ownerId, organizationId, repositoryId)
+
+            let operation, role =
+                if command = "get" then
+                    Operation.RepositoryRead, "RepositoryReader"
+                else
+                    Operation.RepositoryAdmin, "RepositoryAdmin"
+
+            let guard =
+                AuthorizationMiddleware.requiresPermission operation (fun _ -> Task.FromResult(Resource.Repository(ownerId, organizationId, repositoryId)))
+
+            let mutable dispatched = false
+
+            let guarded next =
+                guard (fun context ->
+                    dispatched <- true
+                    handler next context)
+
+            let send role = runCommand fixture [ EntityNotFoundAnswers.assignment scope role ] guarded body
+
+            let! missing = send role
+            Assert.That(missing.Status, Is.EqualTo(if command = "get" then 200 else 400), missing.Body)
+            do! ActorTestHarness.withActorContext fixture.Factory (fun () -> fixture.StoreReminder original :> Task)
+            let document = fixture.Document original.ReminderId
+            let writes = document.Writes
+            fixture.ClearCalls()
+            dispatched <- false
+
+            if command <> "get" then
+                let! denied = send "RepositoryReader"
+                Assert.That(denied.Status, Is.EqualTo 403, denied.Body)
+                Assert.That(dispatched, Is.False)
+                Assert.That(fixture.Calls, Is.Empty)
+
+            let! foreign = send role
+            Assert.That(dispatched, Is.True)
+            Assert.That(foreign.Status, Is.EqualTo missing.Status, foreign.Body)
+
+            // Both requests use the same ID. Only the response timestamp can differ.
+            let payload (answer: WrittenAnswer) =
+                let value = Nodes.JsonNode.Parse(answer.Body).AsObject()
+                value.Remove("EventTime") |> ignore
+                value
+
+            Assert.That(Nodes.JsonNode.DeepEquals(payload missing, payload foreign), Is.True, foreign.Body)
+            Assert.That(fixture.Calls, Does.Contain "Reminder.Get")
+            Assert.That(fixture.Calls, Is.SubsetOf [| "Reminder.Exists"; "Reminder.Get" |])
+            Assert.That(document.Writes, Is.EqualTo writes)
+            Assert.That(document.ClearAttempts, Is.Zero)
         }
 
     /// Both due filters include a reminder due exactly at the given time and compare by time, not by stored text.
@@ -294,7 +365,7 @@ type ReminderListTests() =
             let original = { reminder "branchactor/16960000000040008000000000000004" second with ActorName = "BranchActor" }
             do! ActorTestHarness.withActorContext fixture.Factory (fun () -> fixture.StoreReminder original :> Task)
             fixture.RejectClears original.ReminderId
-            let! written = runCommand fixture Reminder.Delete (DeleteReminderParameters(ReminderId = string original.ReminderId))
+            let! written = runCommand fixture [] Reminder.Delete (serialize (DeleteReminderParameters(ReminderId = string original.ReminderId)))
             let document = fixture.Document original.ReminderId
             Assert.That(document.RejectedClears, Is.EqualTo 1)
             let! listed, _ = list 100 "" "" (answerFrom (document.Document |> Option.toList |> List.map unbox<ReminderDto>) 100)
@@ -317,7 +388,7 @@ type ReminderListTests() =
                     FireAt = "2026-12-26T10:15:05Z"
                 )
 
-            let! written = runCommand fixture Reminder.Create parameters
+            let! written = runCommand fixture [] Reminder.Create (serialize parameters)
             Assert.That(written.Status, Is.EqualTo 400, written.Body)
             let message = EntityNotFoundAnswers.messageOf written.Body
 

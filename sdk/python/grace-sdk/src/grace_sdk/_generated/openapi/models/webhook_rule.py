@@ -41,7 +41,7 @@ class WebhookRule(BaseModel):
     event_version: Optional[StrictInt] = Field(default=None, alias="EventVersion")
     scope: Optional[WebhookScope] = Field(default=None, alias="Scope")
     url: Optional[ScopedOutboundUrl] = Field(default=None, alias="Url")
-    signing_secret_version: Optional[StrictStr] = Field(default=None, alias="SigningSecretVersion")
+    signing_secret_version: Optional[StrictStr] = Field(default=None, description="Public key identifier for this version. Never use it as the HMAC key.", alias="SigningSecretVersion")
     retry_policy: Optional[WebhookRetryPolicy] = Field(default=None, alias="RetryPolicy")
     status: Optional[WebhookRuleStatus] = Field(default=None, alias="Status")
     created_by: Optional[StrictStr] = Field(default=None, alias="CreatedBy")

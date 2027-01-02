@@ -91,6 +91,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/webhook/rule/create" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/list" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/show" (Authorized(WebhookManage, Repository))
+            endpoint "POST" "/webhook/rule/rotateSecret" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/update" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/enable" (Authorized(WebhookManage, Repository))
             endpoint "POST" "/webhook/rule/disable" (Authorized(WebhookManage, Repository))
@@ -272,11 +273,11 @@ module EndpointAuthorizationManifest =
                         Authorized(RepositoryAdmin, Repository)
                         Authorized(RepositoryWrite, Repository)
                     ])
-            endpoint "POST" "/reminder/delete" Authenticated
-            endpoint "POST" "/reminder/get" Authenticated
-            endpoint "POST" "/reminder/list" Authenticated
-            endpoint "POST" "/reminder/reschedule" Authenticated
-            endpoint "POST" "/reminder/updateTime" Authenticated
+            endpoint "POST" "/reminder/delete" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/reminder/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/reminder/list" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/reminder/reschedule" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/reminder/updateTime" (Authorized(RepositoryAdmin, Repository))
             endpoint
                 "POST"
                 "/repository/create"

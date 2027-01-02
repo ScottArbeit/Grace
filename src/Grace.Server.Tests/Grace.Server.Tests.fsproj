@@ -19,6 +19,8 @@
     <Compile Include="PublishedAnswerCheck.fs" />
     <Compile Include="..\Grace.CLI.Tests\ProfileCleanup.fs" Link="ProfileCleanup.fs" />
     <Compile Include="..\Grace.CLI.Tests\UserDirectoryIsolation.fs" Link="UserDirectoryIsolation.fs" />
+    <Compile Include="..\Grace.CLI.Tests\ServerSelection.fs" Link="ServerSelection.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
+    <Compile Include="GroupOnly.ApplyCli.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
     <Compile Include="AspireTestHost.fs" />
     <Compile Include="UserDirectoryIsolation.Diagnostics.Tests.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ManifestContributionMeasurement.fs" Link="ManifestContributionMeasurement.fs" />
@@ -86,6 +88,7 @@
     <Compile Include="RepositoryCounterRecentResult.Integration.Server.Tests.fs" />
     <Compile Include="Queue.Integration.Server.Tests.fs" />
     <Compile Include="PromotionSet.Integration.Server.Tests.fs" />
+    <Compile Include="GroupOnly.Hosted.Tests.fs" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
     <Compile Include="Review.Integration.Server.Tests.fs" />
     <Compile Include="ValidationSet.Integration.Server.Tests.fs" />
     <Compile Include="ValidationResult.Integration.Server.Tests.fs" />
@@ -123,6 +126,7 @@
     <ProjectReference Include="..\Grace.Cache\Grace.Cache.fsproj" />
     <ProjectReference Include="..\Grace.SDK\Grace.SDK.fsproj" />
     <ProjectReference Include="..\Grace.Server\Grace.Server.fsproj" />
+    <ProjectReference Include="..\Grace.Server.Unit.Tests\Grace.Server.Unit.Tests.fsproj" Condition="'$(IncludeGroupOnlyAcceptance)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>
