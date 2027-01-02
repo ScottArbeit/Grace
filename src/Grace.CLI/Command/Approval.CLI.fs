@@ -611,7 +611,12 @@ module ApprovalCommand =
             |> addOption Options.targetBranchId
 
         let approvalCommand = new Command("approval", Description = "Manage approval policies and approval requests.")
-        let policyCommand = new Command("policy", Description = "Manage approval policies.")
+
+        let policyCommand =
+            new Command(
+                "policy",
+                Description = "Manage approval policies in the configured Repository or specify --repository-id. A Repository name alone is insufficient."
+            )
 
         let createPolicyCommand =
             new Command("create", Description = "Create an approval policy.")
@@ -701,6 +706,18 @@ module ApprovalCommand =
 
         evaluatePolicyCommand.Action <- action evaluatePolicyHandler
         policyCommand.Subcommands.Add(evaluatePolicyCommand)
+
+        // An explicit name suppresses the configured ID during normalization.
+        for command in policyCommand.Subcommands do
+            command.Validators.Add(fun result ->
+                let name = result.GetResult(Options.repositoryName)
+                let id = result.GetResult(Options.repositoryId)
+
+                if not (isNull id) && not id.Implicit then
+                    if id.GetValueOrDefault<RepositoryId>() = RepositoryId.Empty then
+                        result.AddError("Approval policies require a non-empty --repository-id.")
+                elif not (isNull name) && not name.Implicit then
+                    result.AddError("Specify --repository-id with --repository-name or omit both to use the configured Repository."))
 
         approvalCommand.Subcommands.Add(policyCommand)
 

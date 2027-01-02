@@ -252,7 +252,20 @@ type ApprovalApiIntegrationTests() =
     [<Test>]
     member _.EveryPolicyRouteRequiresRepositoryId() =
         task {
+            let get =
+                Parameters.Repository.GetRepositoryParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryIds[0],
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! fetched = Client.PostAsync("/repository/get", createJsonContent get)
+            Assert.That(fetched.StatusCode, Is.EqualTo HttpStatusCode.OK)
+            let! repository = ApprovalTestHelpers.readEnvelopeAsync<Grace.Types.Repository.RepositoryDto> fetched
+            Assert.That(repository.RepositoryName, Is.Not.Empty)
             let id = Guid.NewGuid()
+            let scope = {| OwnerId = ownerId; OrganizationId = organizationId; ApprovalPolicyId = id |}
 
             for route in
                 [
@@ -265,16 +278,18 @@ type ApprovalApiIntegrationTests() =
                     "disable"
                     "delete"
                 ] do
-                for body in
+                for body, expected in
                     [
-                        box {| ApprovalPolicyId = id |}
-                        box {| ApprovalPolicyId = id; RepositoryId = Guid.Empty |}
-                        box {| ApprovalPolicyId = id; RepositoryId = "bad" |}
+                        box scope, "RepositoryId"
+                        box {| scope with RepositoryId = Guid.Empty |}, "RepositoryId"
+                        box {| scope with RepositoryId = "bad" |}, "RepositoryId"
+                        // A known name passes ordinary entity resolution. Verify the policy resolver itself refuses it.
+                        box {| scope with RepositoryName = repository.RepositoryName |}, "RepositoryId is required and must be a non-empty GUID."
                     ] do
                     use! response = Client.PostAsync("/approval/policy/" + route, createJsonContent body)
                     let! text = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, route)
-                    Assert.That((deserialize<GraceError> text).Error, Does.Contain "RepositoryId", route)
+                    Assert.That((deserialize<GraceError> text).Error, Does.Contain expected, route)
         }
 
     /// Verifies the policy lifecycle happy path scenario.
