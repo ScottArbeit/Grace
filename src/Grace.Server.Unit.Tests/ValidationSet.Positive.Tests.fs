@@ -103,7 +103,8 @@ module ValidationSetPositive =
                             | ValidationSetCommand.DeleteLogical(force, reason) -> ValidationSetEventType.LogicalDeleted(force, reason)
                             | ValidationSetCommand.Create _ -> failwith "Unexpected Create."
 
-                        history.Add({ Event = recorded; Metadata = metadata })
+                        let entry: ValidationSetEvent = { Event = recorded; Metadata = metadata }
+                        history.Add entry
                         Task.FromResult(Ok(GraceReturnValue.Create "recorded" metadata.CorrelationId))
 
                     member _.GetEvents _ = failwith "Unexpected event read."
