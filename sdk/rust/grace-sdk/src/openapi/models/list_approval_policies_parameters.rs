@@ -27,8 +27,8 @@ pub struct ListApprovalPoliciesParameters {
     pub organization_id: Option<uuid::Uuid>,
     #[serde(rename = "OrganizationName", skip_serializing_if = "Option::is_none")]
     pub organization_name: Option<String>,
-    #[serde(rename = "RepositoryId", skip_serializing_if = "Option::is_none")]
-    pub repository_id: Option<uuid::Uuid>,
+    #[serde(rename = "RepositoryId")]
+    pub repository_id: uuid::Uuid,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
     #[serde(rename = "TargetBranchId", skip_serializing_if = "Option::is_none")]
@@ -40,7 +40,7 @@ pub struct ListApprovalPoliciesParameters {
 }
 
 impl ListApprovalPoliciesParameters {
-    pub fn new() -> ListApprovalPoliciesParameters {
+    pub fn new(repository_id: uuid::Uuid) -> ListApprovalPoliciesParameters {
         ListApprovalPoliciesParameters {
             correlation_id: None,
             principal: None,
@@ -48,7 +48,7 @@ impl ListApprovalPoliciesParameters {
             owner_name: None,
             organization_id: None,
             organization_name: None,
-            repository_id: None,
+            repository_id,
             repository_name: None,
             target_branch_id: None,
             approval_policy_id: None,

@@ -292,7 +292,7 @@ type StartupPermissionWrapperManifestTests() =
         // makes checks of its own, compared separately below.
         let resolverRegex =
             Regex(
-                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|\\w+Resources?FromContext"
+                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|resolvePolicyForManage|\\w+Resources?FromContext"
                 + "|(?<=StorageAuthorizationResources\\.)\\w+Resources?|contentBlockDownloadResource|pathResource)\\b"
             )
 

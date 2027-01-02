@@ -199,26 +199,6 @@ type PromotionSetCommandValidationTests() =
             RequiredResponder = "role:ApprovalResponder"
         }
 
-    /// Builds stored Approval Policy For test data for the server unit promotion Set Command Validation scenarios in this file.
-    let storedApprovalPolicyFor (dto: PromotionSetDto) (policy: PromotionSetApprovalPolicySnapshot) =
-        { ApprovalPolicy.Default with
-            ApprovalPolicyId = policy.ApprovalPolicyId
-            Version = policy.Version
-            Subject = policy.Subject
-            Scope =
-                { ApprovalScope.Default with
-                    OwnerId = dto.OwnerId
-                    OrganizationId = dto.OrganizationId
-                    RepositoryId = dto.RepositoryId
-                    TargetBranchId = dto.TargetBranchId
-                    ApprovalPolicyId = Some policy.ApprovalPolicyId
-                    ApprovalPolicyVersion = Some policy.Version
-                }
-            RequiredResponder = policy.RequiredResponder
-            TimeoutSeconds = policy.TimeoutSeconds
-            Status = ApprovalPolicyStatus.Enabled
-        }
-
     /// Builds approval Request For test data for the server unit promotion Set Command Validation scenarios in this file.
     let approvalRequestFor (dto: PromotionSetDto) (policy: PromotionSetApprovalPolicySnapshot) =
         { ApprovalRequest.Default with
@@ -444,10 +424,7 @@ type PromotionSetCommandValidationTests() =
             let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
             let invalidPolicy = { approvalPolicyFor dto (Guid.NewGuid()) 1 with RequiredResponder = " " }
 
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto invalidPolicy)
-            |> ignore
-
-            let! summary = Grace.Server.PromotionSet.deriveApprovalSummary dto "corr-invalid-summary"
+            let! summary = Grace.Server.PromotionSet.summaryForPolicies [ invalidPolicy ] dto "corr-invalid-summary"
 
             Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Stale))
             Assert.That(summary.ApprovalPolicyId, Is.EqualTo(Some invalidPolicy.ApprovalPolicyId))
@@ -466,13 +443,7 @@ type PromotionSetCommandValidationTests() =
             let firstPolicy = approvalPolicyFor dto (Guid.NewGuid()) 1
             let secondPolicy = approvalPolicyFor dto (Guid.NewGuid()) 1
 
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto firstPolicy)
-            |> ignore
-
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto secondPolicy)
-            |> ignore
-
-            let! summary = Grace.Server.PromotionSet.deriveApprovalSummary dto "corr-multiple-summary"
+            let! summary = Grace.Server.PromotionSet.summaryForPolicies [ firstPolicy; secondPolicy ] dto "corr-multiple-summary"
 
             Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Stale))
             Assert.That(summary.ApprovalPolicyId.IsNone, Is.True)

@@ -3844,6 +3844,14 @@ type ManifestContributionAccountingServerTests() =
 
                     if grainInterface = typeof<IDirectoryVersionActor> then
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId (activateDirectoryVersion key))
+                    elif grainInterface = typeof<IApprovalPoliciesActor> then
+                        box (
+                            ActorTestHarness.dispatchProxy<IApprovalPoliciesActor>(fun methodInfo _ ->
+                                if methodInfo.Name <> "GetAll" then
+                                    failwith methodInfo.Name
+
+                                box (Task.FromResult Array.empty<Grace.Types.Webhooks.ApprovalPolicy>))
+                        )
                     elif grainInterface = typeof<IPromotionSetActor> && key = promotionSetId then
                         box promotionSet
                     elif grainInterface = typeof<IBranchActor> then
