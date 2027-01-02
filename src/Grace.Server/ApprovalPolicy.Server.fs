@@ -463,26 +463,37 @@ module ApprovalPolicy =
             | None -> return! Services.result404NotFound context
         }
 
-    /// Read the saved scope before authorizing a management request.
-    let private policyIdFromContext<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
+    /// Reject an absent or invalid RepositoryId before permission checks can read an unrelated or empty Repository.
+    let private readScope<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
         task {
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
-
             context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
-            return! findPolicy context parameters
+            match tryParseGuid parameters.RepositoryId with
+            | None -> return Error(error context "RepositoryId is required and must be a non-empty GUID.")
+            | Some _ -> return Ok parameters
         }
 
-    /// Resolves resolve stored policy for manage data from request or repository state.
-    let resolveStoredPolicyForManage<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
+    /// Create, List and Evaluate use the requested scope.
+    let resolvePolicyForManage context =
         task {
-            let! policy = policyIdFromContext<'T> context
+            let! parameters = readScope<ApprovalPolicyParameters> context
 
             return
-                match policy with
-                | Some approvalPolicy -> Ok(Operation.ApprovalPolicyManage, resourceFromApprovalScope approvalPolicy.Scope)
-                | None -> Error(error context "Approval policy was not found.")
+                parameters
+                |> Result.map (fun value -> Operation.ApprovalPolicyManage, resourceFromApprovalScope (scopeFromPolicyParameters value))
+        }
+
+    /// Show and mutations use the saved scope even when the request names another Branch.
+    let resolveStoredPolicyForManage<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
+        task {
+            match! readScope<'T> context with
+            | Error failure -> return Error failure
+            | Ok parameters ->
+                match! findPolicy context parameters with
+                | Some policy -> return Ok(Operation.ApprovalPolicyManage, resourceFromApprovalScope policy.Scope)
+                | None -> return Error(error context "Approval policy was not found.")
         }
 
     /// Handles the Grace Server create request.
@@ -492,14 +503,9 @@ module ApprovalPolicy =
                 let! parameters = Services.parse<CreateApprovalPolicyParameters> context
                 let approvalPolicyId = Guid.NewGuid()
 
-                if (scopeFromPolicyParameters parameters).RepositoryId = RepositoryId.Empty then
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context "RepositoryId is required.")
-                else
-                    match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
-                    | Error message -> return! context |> Services.result400BadRequest (error context message)
-                    | Ok policy -> return! save context policy.Scope.RepositoryId (ApprovalPolicyCommand.Create policy)
+                match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
+                | Ok policy -> return! save context policy.Scope.RepositoryId (ApprovalPolicyCommand.Create policy)
             }
 
     /// Handles the Grace Server list request.

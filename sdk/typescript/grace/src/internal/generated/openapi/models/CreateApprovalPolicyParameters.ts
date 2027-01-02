@@ -60,7 +60,7 @@ export interface CreateApprovalPolicyParameters {
      * @type {string}
      * @memberof CreateApprovalPolicyParameters
      */
-    RepositoryId?: string;
+    RepositoryId: string;
     /**
      *
      * @type {string}
@@ -109,6 +109,7 @@ export interface CreateApprovalPolicyParameters {
  * Check if a given object implements the CreateApprovalPolicyParameters interface.
  */
 export function instanceOfCreateApprovalPolicyParameters(value: object): value is CreateApprovalPolicyParameters {
+    if (!('RepositoryId' in value) || value['RepositoryId'] === undefined) return false;
     return true;
 }
 
@@ -128,7 +129,7 @@ export function CreateApprovalPolicyParametersFromJSONTyped(json: any, ignoreDis
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
         'OrganizationId': json['OrganizationId'] == null ? undefined : json['OrganizationId'],
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
-        'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
+        'RepositoryId': json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'TargetBranchId': json['TargetBranchId'] == null ? undefined : json['TargetBranchId'],
         'ApprovalPolicyId': json['ApprovalPolicyId'] == null ? undefined : json['ApprovalPolicyId'],

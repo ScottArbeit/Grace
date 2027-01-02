@@ -648,6 +648,27 @@ type ApprovalRequestSiloTests() =
                 ApplicationContext.loggerFactory <- previousLogger
         }
 
+    /// Both permission checks must reject a missing Repository before asking about access or loading any actor.
+    [<Test>]
+    member _.PolicyManagementRefusesInvalidRepositoryBeforeLookup() =
+        task {
+            use services =
+                ServiceCollection().AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
+
+            for resolve in
+                [
+                    ApprovalPolicy.resolvePolicyForManage
+                    ApprovalPolicy.resolveStoredPolicyForManage<Approval.ShowApprovalPolicyParameters>
+                ] do
+                let handler = AuthorizationMiddleware.requiresPermissionResolved resolve
+
+                for repository in [ null; ""; "bad"; string Guid.Empty ] do
+                    let body = Approval.ShowApprovalPolicyParameters(RepositoryId = repository, ApprovalPolicyId = string (Guid.NewGuid()))
+                    let! status, text = post services (Guid.NewGuid()) (Guid.NewGuid()) "admin" Option.None handler body
+                    Assert.That(status, Is.EqualTo 400, text)
+                    Assert.That((deserialize<GraceError> text).Error, Does.Contain "RepositoryId")
+        }
+
     /// After an ambiguous save, only another activation can say which settings committed.
     [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PolicySaveReloadsAfterFailure(committed: bool) =

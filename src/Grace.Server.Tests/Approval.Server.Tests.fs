@@ -248,6 +248,35 @@ module private ApprovalTestHelpers =
 [<NonParallelizable>]
 type ApprovalApiIntegrationTests() =
 
+    /// An omitted or invalid RepositoryId must fail before a lookup, even with a valid policy ID.
+    [<Test>]
+    member _.EveryPolicyRouteRequiresRepositoryId() =
+        task {
+            let id = Guid.NewGuid()
+
+            for route in
+                [
+                    "create"
+                    "list"
+                    "evaluate"
+                    "show"
+                    "update"
+                    "enable"
+                    "disable"
+                    "delete"
+                ] do
+                for body in
+                    [
+                        box {| ApprovalPolicyId = id |}
+                        box {| ApprovalPolicyId = id; RepositoryId = Guid.Empty |}
+                        box {| ApprovalPolicyId = id; RepositoryId = "bad" |}
+                    ] do
+                    use! response = Client.PostAsync("/approval/policy/" + route, createJsonContent body)
+                    let! text = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, route)
+                    Assert.That((deserialize<GraceError> text).Error, Does.Contain "RepositoryId", route)
+        }
+
     /// Verifies the policy lifecycle happy path scenario.
     [<Test>]
     member _.PolicyLifecycleHappyPath() =
