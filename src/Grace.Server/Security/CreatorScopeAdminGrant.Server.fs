@@ -38,9 +38,7 @@ module CreatorScopeAdminGrant =
     let postSuccessFailureResult (failure: CreatorAdminGrantFailure) (context: HttpContext) =
         match failure with
         | GrantFailed error -> context |> result500ServerError error
-        | ConfirmationUnavailable error ->
-            context
-            |> returnResult StatusCodes.Status503ServiceUnavailable error
+        | ConfirmationUnavailable error -> context |> returnResult StatusCodes.Status503ServiceUnavailable error
 
     /// Represents admin check used by Grace Server APIs and background services.
     type AdminCheck = Principal list -> Set<string> -> Operation -> Resource -> Task<PermissionEvaluation>
@@ -53,9 +51,9 @@ module CreatorScopeAdminGrant =
         match scope with
         | Scope.System -> Resource.System
         | Scope.Owner ownerId -> Resource.Owner ownerId
-        | Scope.Organization (ownerId, organizationId) -> Resource.Organization(ownerId, organizationId)
-        | Scope.Repository (ownerId, organizationId, repositoryId) -> Resource.Repository(ownerId, organizationId, repositoryId)
-        | Scope.Branch (ownerId, organizationId, repositoryId, branchId) -> Resource.Branch(ownerId, organizationId, repositoryId, branchId)
+        | Scope.Organization(ownerId, organizationId) -> Resource.Organization(ownerId, organizationId)
+        | Scope.Repository(ownerId, organizationId, repositoryId) -> Resource.Repository(ownerId, organizationId, repositoryId)
+        | Scope.Branch(ownerId, organizationId, repositoryId, branchId) -> Resource.Branch(ownerId, organizationId, repositoryId, branchId)
 
     /// Selects the administrative RBAC operation needed for the created scope.
     let internal adminOperationForScope scope =
@@ -108,8 +106,8 @@ module CreatorScopeAdminGrant =
                 // The first check only spares a redundant grant. When it cannot run, granting the creator admin directly
                 // is still correct, and the proof below decides the outcome.
                 match! checkAdmin principals effectiveClaims operation resource with
-                | Decided (Allowed _) -> return Ok InheritedAdminAlreadyApplies
-                | Decided (Denied _)
+                | Decided(Allowed _) -> return Ok InheritedAdminAlreadyApplies
+                | Decided(Denied _)
                 | CouldNotEvaluate _ ->
                     let creatorPrincipal = { PrincipalType = PrincipalType.User; PrincipalId = userId }
 
@@ -127,7 +125,7 @@ module CreatorScopeAdminGrant =
                     | Error error -> return Error(GrantFailed error)
                     | Ok _ ->
                         match! checkAdmin [ creatorPrincipal ] Set.empty operation resource with
-                        | Decided (Allowed _) -> return Ok DirectGrantPersisted
+                        | Decided(Allowed _) -> return Ok DirectGrantPersisted
                         | CouldNotEvaluate _ ->
                             return
                                 Error(
@@ -137,7 +135,7 @@ module CreatorScopeAdminGrant =
                                             correlationId
                                     )
                                 )
-                        | Decided (Denied reason) ->
+                        | Decided(Denied reason) ->
                             return
                                 Error(
                                     GrantFailed(
@@ -146,6 +144,44 @@ module CreatorScopeAdminGrant =
                                             correlationId
                                     )
                                 )
+        }
+
+    /// Only the attempt that saved AccessStarted may assign access. All retries are read-only.
+    let internal finishRepositoryCreation
+        (prepared: GraceReturnValue<string>)
+        (assign: unit -> Task<Result<CreatorAdminGrantResult, CreatorAdminGrantFailure>>)
+        (confirm: unit -> Task<PermissionEvaluation>)
+        (finish: unit -> Task<GraceResult<string>>)
+        =
+        task {
+            let! access =
+                if string prepared.Properties["FirstAccessAttempt"] = "True" then
+                    assign ()
+                else
+                    task {
+                        let error =
+                            GraceError.Create
+                                "Repository creation needs confirmation of existing creator access. Missing access requires explicit recovery."
+                                prepared.CorrelationId
+
+                        match! confirm () with
+                        | Decided(Allowed _) -> return Ok InheritedAdminAlreadyApplies
+                        | Decided(Denied _) -> return Error(GrantFailed error)
+                        | CouldNotEvaluate _ -> return Error(ConfirmationUnavailable error)
+                    }
+
+            match access with
+            | Error error -> return Error error
+            | Ok _ ->
+                match! finish () with
+                | Error error -> return Error(GrantFailed error)
+                | Ok completed ->
+                    prepared.Properties.Remove("FirstAccessAttempt") |> ignore
+
+                    for key in [ "EventType"; "RepositoryEventType" ] do
+                        prepared.Properties[key] <- completed.Properties[key]
+
+                    return Ok()
         }
 
     /// Ensures creator admin for created scope before the handler returns success.

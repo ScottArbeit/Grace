@@ -52,7 +52,7 @@ type ManifestContributionTelemetryServerTests() =
 
     /// Represents a valid general Grace delivery that never enters manifest contribution accounting.
     let unrelatedEvent =
-        GraceEvent.RepositoryEvent { Event = RepositoryEventType.Initialized; Metadata = EventMetadata.New "repository-initialized-correlation" "unit-test" }
+        GraceEvent.RepositoryEvent { Event = RepositoryEventType.AccessStarted; Metadata = EventMetadata.New "repository-initialized-correlation" "unit-test" }
 
     /// Executes one successful delivery and proves handler and completion are each invoked once.
     [<Test>]
@@ -90,9 +90,11 @@ type ManifestContributionTelemetryServerTests() =
 
             listener.InstrumentPublished <-
                 fun instrument meterListener ->
-                    if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                       && (instrument.Name = "grace.manifest_contribution.messages"
-                           || instrument.Name = "grace.manifest_contribution.processing.duration") then
+                    if
+                        instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                        && (instrument.Name = "grace.manifest_contribution.messages"
+                            || instrument.Name = "grace.manifest_contribution.processing.duration")
+                    then
                         meterListener.EnableMeasurementEvents instrument
 
             listener.SetMeasurementEventCallback<int64>(fun instrument _ _ _ -> measurements.Add instrument.Name)
@@ -121,46 +123,47 @@ type ManifestContributionTelemetryServerTests() =
 
             listener.InstrumentPublished <-
                 fun instrument meterListener ->
-                    if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                       && (instrument.Name = "grace.manifest_contribution.messages"
-                           || instrument.Name = "grace.manifest_contribution.processing.duration") then
+                    if
+                        instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                        && (instrument.Name = "grace.manifest_contribution.messages"
+                            || instrument.Name = "grace.manifest_contribution.processing.duration")
+                    then
                         meterListener.EnableMeasurementEvents instrument
 
-            listener.SetMeasurementEventCallback<int64> (fun instrument _ tags _ ->
+            listener.SetMeasurementEventCallback<int64>(fun instrument _ tags _ ->
                 let mutable stage = String.Empty
                 let mutable outcome = String.Empty
 
                 for tag in tags do
-                    if tag.Key = "stage" then stage <- string tag.Value
-                    elif tag.Key = "outcome" then outcome <- string tag.Value
+                    if tag.Key = "stage" then
+                        stage <- string tag.Value
+                    elif tag.Key = "outcome" then
+                        outcome <- string tag.Value
 
                 measurements.Add(instrument.Name, stage, outcome))
 
-            listener.SetMeasurementEventCallback<double> (fun instrument _ tags _ ->
+            listener.SetMeasurementEventCallback<double>(fun instrument _ tags _ ->
                 let mutable stage = String.Empty
                 let mutable outcome = String.Empty
 
                 for tag in tags do
-                    if tag.Key = "stage" then stage <- string tag.Value
-                    elif tag.Key = "outcome" then outcome <- string tag.Value
+                    if tag.Key = "stage" then
+                        stage <- string tag.Value
+                    elif tag.Key = "outcome" then
+                        outcome <- string tag.Value
 
                 measurements.Add(instrument.Name, stage, outcome))
 
             listener.Start()
 
             let seam =
-                dependencies
-                    (fun _ -> Ok validEvent)
-                    (fun _ _ -> Task.CompletedTask)
-                    (fun _ -> Task.CompletedTask)
-                    (fun _ -> Task.CompletedTask)
-                    (fun _ _ _ -> Task.CompletedTask)
+                dependencies (fun _ -> Ok validEvent) (fun _ _ -> Task.CompletedTask) (fun _ -> Task.CompletedTask) (fun _ -> Task.CompletedTask) (fun _ _ _ ->
+                    Task.CompletedTask)
 
             do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
 
             Assert.That(
-                measurements
-                |> Seq.map (fun (instrumentName, _, _) -> instrumentName),
+                measurements |> Seq.map (fun (instrumentName, _, _) -> instrumentName),
                 Is.EquivalentTo(
                     [|
                         "grace.manifest_contribution.messages"
@@ -180,17 +183,21 @@ type ManifestContributionTelemetryServerTests() =
 
         listener.InstrumentPublished <-
             fun instrument meterListener ->
-                if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                   && instrument.Name = "grace.manifest_contribution.relationship.writes" then
+                if
+                    instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                    && instrument.Name = "grace.manifest_contribution.relationship.writes"
+                then
                     meterListener.EnableMeasurementEvents instrument
 
-        listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+        listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
             let mutable operation = String.Empty
             let mutable outcome = String.Empty
 
             for tag in tags do
-                if tag.Key = "operation" then operation <- string tag.Value
-                elif tag.Key = "outcome" then outcome <- string tag.Value
+                if tag.Key = "operation" then
+                    operation <- string tag.Value
+                elif tag.Key = "outcome" then
+                    outcome <- string tag.Value
 
             measurements.Add(operation, outcome))
 
@@ -234,17 +241,21 @@ type ManifestContributionTelemetryServerTests() =
 
         listener.InstrumentPublished <-
             fun instrument meterListener ->
-                if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                   && instrument.Name = "grace.manifest_contribution.redis.operations" then
+                if
+                    instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                    && instrument.Name = "grace.manifest_contribution.redis.operations"
+                then
                     meterListener.EnableMeasurementEvents instrument
 
-        listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+        listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
             let mutable operation = String.Empty
             let mutable outcome = String.Empty
 
             for tag in tags do
-                if tag.Key = "operation" then operation <- string tag.Value
-                elif tag.Key = "outcome" then outcome <- string tag.Value
+                if tag.Key = "operation" then
+                    operation <- string tag.Value
+                elif tag.Key = "outcome" then
+                    outcome <- string tag.Value
 
             measurements.Add(operation, outcome))
 
@@ -255,17 +266,7 @@ type ManifestContributionTelemetryServerTests() =
         ManifestContributionTelemetry.recordRedisOperation ManifestContributionRedisOperation.Set "confirmed"
         ManifestContributionTelemetry.recordRedisOperation ManifestContributionRedisOperation.Set "unconfirmed"
 
-        Assert.That(
-            measurements,
-            Is.EquivalentTo(
-                [|
-                    "get", "hit"
-                    "get", "miss"
-                    "set", "confirmed"
-                    "set", "unconfirmed"
-                |]
-            )
-        )
+        Assert.That(measurements, Is.EquivalentTo([| "get", "hit"; "get", "miss"; "set", "confirmed"; "set", "unconfirmed" |]))
 
     /// Proves repair telemetry counts each applied action observation and emits nothing for an empty applied prefix.
     [<Test>]
@@ -275,17 +276,21 @@ type ManifestContributionTelemetryServerTests() =
 
         listener.InstrumentPublished <-
             fun instrument meterListener ->
-                if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                   && instrument.Name = "grace.manifest_contribution.repair.actions" then
+                if
+                    instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                    && instrument.Name = "grace.manifest_contribution.repair.actions"
+                then
                     meterListener.EnableMeasurementEvents instrument
 
-        listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+        listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
             let mutable operation = String.Empty
             let mutable outcome = String.Empty
 
             for tag in tags do
-                if tag.Key = "operation" then operation <- string tag.Value
-                elif tag.Key = "outcome" then outcome <- string tag.Value
+                if tag.Key = "operation" then
+                    operation <- string tag.Value
+                elif tag.Key = "outcome" then
+                    outcome <- string tag.Value
 
             measurements.Add(operation, outcome))
 
@@ -294,12 +299,7 @@ type ManifestContributionTelemetryServerTests() =
         ManifestContributionTelemetry.recordRepairActions Array.empty "verified_complete"
         Assert.That(measurements, Is.Empty)
 
-        ManifestContributionTelemetry.recordRepairActions
-            [|
-                "GetOrAddExactRelationship"
-                "ReconcileRepositoryContentCount"
-            |]
-            "verified_complete"
+        ManifestContributionTelemetry.recordRepairActions [| "GetOrAddExactRelationship"; "ReconcileRepositoryContentCount" |] "verified_complete"
 
         Assert.That(
             measurements,
@@ -323,9 +323,11 @@ type ManifestContributionTelemetryServerTests() =
 
             listener.InstrumentPublished <-
                 fun instrument meterListener ->
-                    if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                       && (instrument.Name = "grace.manifest_contribution.messages"
-                           || instrument.Name = "grace.manifest_contribution.processing.duration") then
+                    if
+                        instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                        && (instrument.Name = "grace.manifest_contribution.messages"
+                            || instrument.Name = "grace.manifest_contribution.processing.duration")
+                    then
                         meterListener.EnableMeasurementEvents instrument
 
             listener.SetMeasurementEventCallback<int64>(fun instrument _ _ _ -> measurements.Add instrument.Name)
@@ -353,7 +355,7 @@ type ManifestContributionTelemetryServerTests() =
             do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString(payload)) CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(calls.ToArray(), Is.EqualTo([| "dead-letter" |] :> obj))
                     Assert.That(reason, Is.EqualTo("MalformedGraceEvent"))
                     Assert.That(description, Is.EqualTo(Subscriber.MalformedGraceEventDescription))
@@ -399,7 +401,7 @@ type ManifestContributionTelemetryServerTests() =
             do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(calls.ToArray(), Is.EqualTo([| "handle"; "abandon" |] :> obj))
                     Assert.That(observedTags["grace.reference.id"], Is.EqualTo("11111111-1111-1111-1111-111111111111"))
                     Assert.That(observedTags["grace.repository.id"], Is.EqualTo("44444444-4444-4444-4444-444444444444"))
@@ -434,8 +436,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
-            with
-            | :? OperationCanceledException -> cancelled <- true
+            with :? OperationCanceledException ->
+                cancelled <- true
 
             Assert.That(cancelled, Is.True)
             Assert.That(calls.ToArray(), Is.EqualTo([| "handle" |] :> obj))
@@ -452,13 +454,16 @@ type ManifestContributionTelemetryServerTests() =
 
             listener.InstrumentPublished <-
                 fun instrument meterListener ->
-                    if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                       && instrument.Name = "grace.manifest_contribution.messages" then
+                    if
+                        instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                        && instrument.Name = "grace.manifest_contribution.messages"
+                    then
                         meterListener.EnableMeasurementEvents instrument
 
-            listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+            listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
                 for tag in tags do
-                    if tag.Key = "outcome" then outcomes.Add(string tag.Value))
+                    if tag.Key = "outcome" then
+                        outcomes.Add(string tag.Value))
 
             listener.Start()
 
@@ -483,11 +488,11 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) cancellation.Token
-            with
-            | :? OperationCanceledException -> cancellationPropagated <- true
+            with :? OperationCanceledException ->
+                cancellationPropagated <- true
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(cancellationPropagated, Is.True)
                     Assert.That(calls.ToArray(), Is.EqualTo([| "handle" |] :> obj))
                     Assert.That(outcomes, Is.Empty))
@@ -524,8 +529,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) cancellation.Token
-            with
-            | :? OperationCanceledException -> cancelled <- true
+            with :? OperationCanceledException ->
+                cancelled <- true
 
             Assert.That(cancelled, Is.True)
             Assert.That(calls, Is.Empty)
@@ -541,13 +546,16 @@ type ManifestContributionTelemetryServerTests() =
 
             listener.InstrumentPublished <-
                 fun instrument meterListener ->
-                    if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
-                       && instrument.Name = "grace.manifest_contribution.messages" then
+                    if
+                        instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName
+                        && instrument.Name = "grace.manifest_contribution.messages"
+                    then
                         meterListener.EnableMeasurementEvents instrument
 
-            listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+            listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
                 for tag in tags do
-                    if tag.Key = "outcome" then outcomes.Add(string tag.Value))
+                    if tag.Key = "outcome" then
+                        outcomes.Add(string tag.Value))
 
             listener.Start()
 
@@ -571,8 +579,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
-            with
-            | :? Subscriber.GraceEventSettlementFailureException -> failed <- true
+            with :? Subscriber.GraceEventSettlementFailureException ->
+                failed <- true
 
             Assert.That(failed, Is.True)
             Assert.That(calls.ToArray(), Is.EqualTo([| "handle"; "complete" |] :> obj))
@@ -591,8 +599,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.runProcessorMessageCallbackWith NullLogger.Instance metadata (fun () -> Task.FromCanceled(CancellationToken(true)))
-            with
-            | :? OperationCanceledException -> cancellationPropagated <- true
+            with :? OperationCanceledException ->
+                cancellationPropagated <- true
 
             Assert.That(cancellationPropagated, Is.True)
         }
@@ -623,8 +631,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("{}")) CancellationToken.None
-            with
-            | :? Subscriber.GraceEventSettlementFailureException -> failed <- true
+            with :? Subscriber.GraceEventSettlementFailureException ->
+                failed <- true
 
             Assert.That(failed, Is.True)
             Assert.That(calls.ToArray(), Is.EqualTo([| "handle"; "abandon" |] :> obj))
@@ -656,8 +664,8 @@ type ManifestContributionTelemetryServerTests() =
 
             try
                 do! Subscriber.processGraceEventWith seam metadata (BinaryData.FromString("bad")) CancellationToken.None
-            with
-            | :? Subscriber.GraceEventSettlementFailureException -> failed <- true
+            with :? Subscriber.GraceEventSettlementFailureException ->
+                failed <- true
 
             Assert.That(failed, Is.True)
             Assert.That(calls.ToArray(), Is.EqualTo([| "dead-letter" |] :> obj))
@@ -674,11 +682,11 @@ type ManifestContributionTelemetryServerTests() =
                 if instrument.Meter.Name = ManifestContributionTelemetry.InstrumentationName then
                     meterListener.EnableMeasurementEvents instrument
 
-        listener.SetMeasurementEventCallback<int64> (fun _ _ tags _ ->
+        listener.SetMeasurementEventCallback<int64>(fun _ _ tags _ ->
             for tag in tags do
                 observed.Add tag.Key)
 
-        listener.SetMeasurementEventCallback<double> (fun _ _ tags _ ->
+        listener.SetMeasurementEventCallback<double>(fun _ _ tags _ ->
             for tag in tags do
                 observed.Add tag.Key)
 
@@ -719,13 +727,10 @@ type ManifestContributionTelemetryServerTests() =
 
         let completed = observed |> Seq.exactlyOne
 
-        let tags =
-            completed.TagObjects
-            |> Seq.map (fun tag -> tag.Key, tag.Value)
-            |> dict
+        let tags = completed.TagObjects |> Seq.map (fun tag -> tag.Key, tag.Value) |> dict
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(tags["messaging.message.id"], Is.EqualTo(metadata.MessageId))
                 Assert.That(tags["grace.correlation_id"], Is.EqualTo(metadata.CorrelationId))
                 Assert.That(tags["messaging.servicebus.delivery_count"], Is.EqualTo(metadata.DeliveryCount))
@@ -791,7 +796,7 @@ type ManifestContributionTelemetryServerTests() =
                 "processor-1"
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(callback.IsCompletedSuccessfully, Is.True)
                 Assert.That(observed["ErrorSource"], Is.EqualTo("Receive"))
                 Assert.That(observed["EntityPath"], Is.EqualTo("grace-events/subscriptions/server"))

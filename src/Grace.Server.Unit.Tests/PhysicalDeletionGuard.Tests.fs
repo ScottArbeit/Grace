@@ -47,30 +47,12 @@ type PhysicalDeletionGuardTests() =
     member _.``an unrelated event after the deletion does not stop its reminder``() =
         let described = owner (Owner.OwnerEventType.DescriptionSet "later") "describe"
 
-        Assert.That(
-            ownerAllows
-                [
-                    ownerCreated
-                    ownerDeleted "delete"
-                    described
-                ]
-                "delete",
-            Is.True
-        )
+        Assert.That(ownerAllows [ ownerCreated; ownerDeleted "delete"; described ] "delete", Is.True)
 
     /// Delete, then undelete: the delete's reminder erases nothing.
     [<Test>]
     member _.``an undelete makes the earlier deletion's reminder a no-op``() =
-        Assert.That(
-            ownerAllows
-                [
-                    ownerCreated
-                    ownerDeleted "delete"
-                    ownerUndeleted "undelete"
-                ]
-                "delete",
-            Is.False
-        )
+        Assert.That(ownerAllows [ ownerCreated; ownerDeleted "delete"; ownerUndeleted "undelete" ] "delete", Is.False)
 
     /// Delete, undelete, delete again: only the second deletion's reminder may erase.
     [<Test>]
@@ -114,8 +96,11 @@ type PhysicalDeletionGuardTests() =
         Assert.That(isCurrent [ deleted ], Is.True, "current deletion")
 
         Assert.That(
-            isCurrent [ deleted
-                        organization Organization.OrganizationEventType.Undeleted "undelete" ],
+            isCurrent
+                [
+                    deleted
+                    organization Organization.OrganizationEventType.Undeleted "undelete"
+                ],
             Is.False,
             "after undelete"
         )
@@ -129,12 +114,7 @@ type PhysicalDeletionGuardTests() =
         let deleted = repository (Repository.RepositoryEventType.LogicalDeleted(true, "test")) "delete"
         Assert.That(isCurrent [ deleted ], Is.True, "current deletion")
 
-        Assert.That(
-            isCurrent [ deleted
-                        repository Repository.RepositoryEventType.Undeleted "undelete" ],
-            Is.False,
-            "after undelete"
-        )
+        Assert.That(isCurrent [ deleted; repository Repository.RepositoryEventType.Undeleted "undelete" ], Is.False, "after undelete")
 
     /// #1220: the reminder ID and deadline a LogicalDeleted records survive the Repository actor's stored state, written
     /// and read back through the Cosmos serializer and grain document Grace's grain storage is configured with. A
@@ -162,7 +142,7 @@ type PhysicalDeletionGuardTests() =
                 Grace.Actors.Repository.PhysicalDeletionDeadlineProperty
             ]
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(loaded.Count, Is.EqualTo 2, "Both events load.")
             Assert.That(loaded[0].Event, Is.EqualTo(Repository.RepositoryEventType.LogicalDeleted(true, "recorded")), "The recorded event's case.")
             Assert.That(loaded[0].Metadata.CorrelationId, Is.EqualTo "recorded-delete", "The recorded event's correlation.")
@@ -318,14 +298,12 @@ type PhysicalDeletionTestReminderProxy() =
         | "get_GrainContext" ->
             let context = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
 
-            (context :?> PhysicalDeletionTestGrainProxy).GrainId <- GrainId.Create(
-                GrainType.Create("grace-test-reminder"),
-                GrainIdKeyExtensions.CreateGuidKey(this.ReminderId)
-            )
+            (context :?> PhysicalDeletionTestGrainProxy).GrainId <-
+                GrainId.Create(GrainType.Create("grace-test-reminder"), GrainIdKeyExtensions.CreateGuidKey(this.ReminderId))
 
             box context
         | "Create" ->
-            this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
+            this.Reminders.Stored[this.ReminderId] <- arguments[0] :?> ReminderDto
             box Task.CompletedTask
         | name -> failwith $"The test reminder doesn't implement {name}."
 
@@ -382,8 +360,7 @@ type PhysicalDeletionTestGrainFactoryProxy() =
         | "GetGrain", [| :? Guid as key; _ |] when
             methodInfo.IsGenericMethod
             && this.Grains.ContainsKey key
-            && (Array.head (methodInfo.GetGenericArguments()))
-                .IsInstanceOfType this.Grains[key]
+            && (Array.head (methodInfo.GetGenericArguments())).IsInstanceOfType this.Grains[key]
             ->
             box this.Grains[key]
         | "GetGrain", [| :? Guid as reminderId; _ |] when
@@ -494,8 +471,8 @@ module PhysicalDeletionActorChild =
         state.ClearCount = 0
         && Seq.forall neutral state.DurableEvents
         && (match List.ofSeq state.DurableEvents with
-            | [ { Event = Repository.RepositoryEventType.Created (name, _, _, _, provider) } as created
-                { Event = Repository.RepositoryEventType.LogicalDeleted (_, reason) } as deleted
+            | [ { Event = Repository.RepositoryEventType.Initialized(name, _, _, _, provider) } as created
+                { Event = Repository.RepositoryEventType.LogicalDeleted(_, reason) } as deleted
                 { Event = Repository.RepositoryEventType.PhysicalDeletionStarted } ] ->
                 name = String.Empty
                 && provider = ObjectStorageProvider.Unknown
@@ -505,9 +482,7 @@ module PhysicalDeletionActorChild =
             | _ -> false)
 
     /// Reports whether an owner's or organization's record was cleared once and storage holds nothing.
-    let private recordCleared (state: PhysicalDeletionTestState<'TEvent>) =
-        state.ClearCount = 1
-        && state.DurableEvents.Count = 0
+    let private recordCleared (state: PhysicalDeletionTestState<'TEvent>) = state.ClearCount = 1 && state.DurableEvents.Count = 0
 
     let private owner: PhysicalDeletionTestKind<Owner.OwnerEvent> =
         {
@@ -561,18 +536,11 @@ module PhysicalDeletionActorChild =
         let runtime = DispatchProxy.Create<IGrainRuntime, PhysicalDeletionTestGrainProxy>()
         (runtime :?> PhysicalDeletionTestGrainProxy).Deactivations <- deactivations
 
-        let flags =
-            BindingFlags.Instance
-            ||| BindingFlags.Public
-            ||| BindingFlags.NonPublic
+        let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
 
-        typeof<Grain>
-            .GetProperty("GrainContext", flags)
-            .SetValue(actor, context)
+        typeof<Grain>.GetProperty("GrainContext", flags).SetValue(actor, context)
 
-        typeof<Grain>
-            .GetField("<Runtime>k__BackingField", flags)
-            .SetValue(actor, runtime)
+        typeof<Grain>.GetField("<Runtime>k__BackingField", flags).SetValue(actor, runtime)
 
         deactivations
 
@@ -586,15 +554,7 @@ module PhysicalDeletionActorChild =
     /// Applies one event through the actor's own ApplyEvent, the step every command ends with. It is private to the
     /// actor, so the test reaches it by reflection instead of rebuilding the command path's Cosmos and Orleans calls.
     let private applyEventAsync (actor: Grain) (event: 'TEvent) =
-        let applyEvent =
-            actor
-                .GetType()
-                .GetMethod(
-                    "ApplyEvent",
-                    BindingFlags.Instance
-                    ||| BindingFlags.Public
-                    ||| BindingFlags.NonPublic
-                )
+        let applyEvent = actor.GetType().GetMethod("ApplyEvent", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
 
         applyEvent.Invoke(actor, [| box event |]) :?> Task
 
@@ -609,24 +569,15 @@ module PhysicalDeletionActorChild =
                     State = kind.ReminderState deleteCorrelationId
                 }
 
-            match! (box actor :?> IGraceReminderWithGuidKey)
-                .ReceiveReminderAsync reminder
-                with
-            | Ok () -> ()
+            match! (box actor :?> IGraceReminderWithGuidKey).ReceiveReminderAsync reminder with
+            | Ok() -> ()
             | Error error -> failwith $"{kind.Name}: the reminder failed: {error.Error}"
         }
 
     /// A stored, current deletion's reminder, delivered to the live activation.
     let private storedDeleteAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
         task {
-            let state =
-                PhysicalDeletionTestState<'TEvent>(
-                    [
-                        kind.Stored
-                        kind.LogicalDeleted "delete"
-                    ],
-                    false
-                )
+            let state = PhysicalDeletionTestState<'TEvent>([ kind.Stored; kind.LogicalDeleted "delete" ], false)
 
             let actor, deactivations, _ = activate kind state
 
@@ -657,9 +608,7 @@ module PhysicalDeletionActorChild =
             kind.CacheDeletedState key MemoryCache.DoesNotExist
             do! deliverAsync kind actor "delete-again"
 
-            let goneAfterErase =
-                kind.Erased state
-                && (kind.CachedDeletedState key).IsNone
+            let goneAfterErase = kind.Erased state && (kind.CachedDeletedState key).IsNone
 
             return goneAfterDelete, goneAfterUndelete, goneAfterErase
         }
@@ -683,7 +632,7 @@ module PhysicalDeletionActorChild =
     /// A repository's stored Created event in an owner and organization, so the actor's state says the repository exists.
     let private repositoryCreatedIn (ownerId: Guid) (organizationId: Guid) (repositoryId: Guid) : Repository.RepositoryEvent =
         {
-            Event = Repository.RepositoryEventType.Created("deletion-test", repositoryId, ownerId, organizationId, ObjectStorageProvider.AzureBlobStorage)
+            Event = Repository.RepositoryEventType.Initialized("deletion-test", repositoryId, ownerId, organizationId, ObjectStorageProvider.AzureBlobStorage)
             Metadata = metadata "create"
         }
 
@@ -705,8 +654,8 @@ module PhysicalDeletionActorChild =
                 match! (box actor :?> IRepositoryActor).Handle (Repository.RepositoryCommand.DeleteLogical(force, "test")) eventMetadata with
                 | Ok _ -> return true
                 | Error _ -> return false
-            with
-            | _ -> return false
+            with _ ->
+                return false
         }
 
     /// Sends DeleteLogical through the actor's own Handle with new metadata for `correlationId`.
@@ -735,17 +684,15 @@ module PhysicalDeletionActorChild =
         match committedDeletion events with
         | Some committed ->
             match Grace.Actors.Repository.recordedPhysicalDeletion committed.Metadata with
-            | Grace.Actors.Repository.Recorded (reminderId, deadline) -> Some(committed, reminderId, deadline)
+            | Grace.Actors.Repository.Recorded(reminderId, deadline) -> Some(committed, reminderId, deadline)
             | _ -> None
         | None -> None
 
     /// Delivers a stored reminder to the Repository actor, as the Reminder actor does, and reports whether it answered Ok.
     let private deliverStoredAsync (actor: Grain) (reminder: ReminderDto) =
         task {
-            match! (box actor :?> IGraceReminderWithGuidKey)
-                .ReceiveReminderAsync reminder
-                with
-            | Ok () -> return true
+            match! (box actor :?> IGraceReminderWithGuidKey).ReceiveReminderAsync reminder with
+            | Ok() -> return true
             | Error _ -> return false
         }
 
@@ -762,7 +709,7 @@ module PhysicalDeletionActorChild =
 
             let armedReminder =
                 match recordedReminder state.DurableEvents with
-                | Some (_, reminderId, _) when reminders.Stored.ContainsKey reminderId -> Some reminders.Stored[reminderId]
+                | Some(_, reminderId, _) when reminders.Stored.ContainsKey reminderId -> Some reminders.Stored[reminderId]
                 | _ -> None
 
             let! answeredOk =
@@ -796,22 +743,19 @@ module PhysicalDeletionActorChild =
 
             let armedReminder =
                 match recordedReminder state.DurableEvents with
-                | Some (committed, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(committed, reminders.Stored[reminderId], deadline)
+                | Some(committed, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(committed, reminders.Stored[reminderId], deadline)
                 | _ -> None
 
             // The reminder is due at the deadline the committed deletion recorded, its own time with no recovery period.
             let deadlineAtDelete, due =
                 match armedReminder with
-                | Some (committed, armed, deadline) ->
-                    (deadline = committed.Metadata.Timestamp
-                     && armed.ReminderTime = deadline),
-                    deadline
-                    <= Grace.Shared.Utilities.getCurrentInstant ()
+                | Some(committed, armed, deadline) ->
+                    (deadline = committed.Metadata.Timestamp && armed.ReminderTime = deadline), deadline <= Grace.Shared.Utilities.getCurrentInstant ()
                 | None -> false, false
 
             let! answeredOk =
                 match armedReminder with
-                | Some (_, armed, _) -> deliverStoredAsync actor armed
+                | Some(_, armed, _) -> deliverStoredAsync actor armed
                 | None -> Task.FromResult false
 
             return
@@ -843,12 +787,12 @@ module PhysicalDeletionActorChild =
             /// The stored reminder the last committed LogicalDeleted recorded, with its deadline.
             let committedReminder () =
                 match recordedReminder state.DurableEvents with
-                | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
+                | Some(_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
                 | _ -> None
 
             let deliver reminder =
                 match reminder with
-                | Some (stored, _) -> deliverStoredAsync actor stored
+                | Some(stored, _) -> deliverStoredAsync actor stored
                 | None -> Task.FromResult false
 
             let! firstDeleted = handleDeleteAsync actor true "first"
@@ -857,9 +801,7 @@ module PhysicalDeletionActorChild =
             let eventsAfterUndelete = state.DurableEvents.Count
             let! undeletedAnsweredOk = deliver firstReminder
 
-            let undeletedErasedNothing =
-                state.ClearCount = 0
-                && state.DurableEvents.Count = eventsAfterUndelete
+            let undeletedErasedNothing = state.ClearCount = 0 && state.DurableEvents.Count = eventsAfterUndelete
 
             let! secondDeleted = handleDeleteAsync actor true "second"
             let secondReminder = committedReminder ()
@@ -867,16 +809,14 @@ module PhysicalDeletionActorChild =
 
             let! otherIdAnsweredOk =
                 match secondReminder with
-                | Some (second, deadline) -> deliver (Some({ second with ReminderId = Guid.NewGuid() }, deadline))
+                | Some(second, deadline) -> deliver (Some({ second with ReminderId = Guid.NewGuid() }, deadline))
                 | None -> Task.FromResult false
 
-            let otherIdErasedNothing =
-                state.ClearCount = 0
-                && state.DurableEvents.Count = eventsAfterSecondDelete
+            let otherIdErasedNothing = state.ClearCount = 0 && state.DurableEvents.Count = eventsAfterSecondDelete
 
             let distinct =
                 match firstReminder, secondReminder with
-                | Some (first, _), Some (second, _) -> first.ReminderId <> second.ReminderId
+                | Some(first, _), Some(second, _) -> first.ReminderId <> second.ReminderId
                 | _ -> false
 
             let now = Grace.Shared.Utilities.getCurrentInstant ()
@@ -884,7 +824,7 @@ module PhysicalDeletionActorChild =
             let bothDue =
                 [ firstReminder; secondReminder ]
                 |> List.forall (function
-                    | Some (_, deadline) -> deadline <= now
+                    | Some(_, deadline) -> deadline <= now
                     | None -> false)
 
             let eventsBefore = state.DurableEvents.Count
@@ -933,23 +873,19 @@ module PhysicalDeletionActorChild =
 
             let committedReminder =
                 match recordedReminder retryState.DurableEvents with
-                | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
+                | Some(_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId -> Some(reminders.Stored[reminderId], deadline)
                 | _ -> None
 
             let firstIsOther =
                 match firstReminder, committedReminder with
-                | Some first, Some (committed, _) -> first.ReminderId <> committed.ReminderId
+                | Some first, Some(committed, _) -> first.ReminderId <> committed.ReminderId
                 | _ -> false
 
             let now = Grace.Shared.Utilities.getCurrentInstant ()
 
-            let firstDue =
-                firstReminder
-                |> Option.exists (fun first -> first.ReminderTime <= now)
+            let firstDue = firstReminder |> Option.exists (fun first -> first.ReminderTime <= now)
 
-            let committedDue =
-                committedReminder
-                |> Option.exists (fun (_, deadline) -> deadline <= now)
+            let committedDue = committedReminder |> Option.exists (fun (_, deadline) -> deadline <= now)
 
             let eventsBefore = List.ofSeq retryState.DurableEvents
 
@@ -964,9 +900,7 @@ module PhysicalDeletionActorChild =
             let committedUntouched =
                 List.ofSeq retryState.DurableEvents = eventsBefore
                 && (match committedReminder, recordedReminder retryState.DurableEvents with
-                    | Some (committed, _), Some (_, reminderId, _) ->
-                        committed.ReminderId = reminderId
-                        && reminders.Stored.ContainsKey reminderId
+                    | Some(committed, _), Some(_, reminderId, _) -> committed.ReminderId = reminderId && reminders.Stored.ContainsKey reminderId
                     | _ -> false)
 
             let reloadState = retryState.Reactivated()
@@ -974,7 +908,7 @@ module PhysicalDeletionActorChild =
 
             let! committedAnsweredOk =
                 match committedReminder with
-                | Some (committed, _) -> deliverStoredAsync reloaded committed
+                | Some(committed, _) -> deliverStoredAsync reloaded committed
                 | None -> Task.FromResult false
 
             return
@@ -1044,7 +978,7 @@ module PhysicalDeletionActorChild =
 
             let reminder =
                 match recordedReminder state.DurableEvents with
-                | Some (_, reminderId, _) when deleted -> factory.Reminders.Stored[reminderId]
+                | Some(_, reminderId, _) when deleted -> factory.Reminders.Stored[reminderId]
                 | _ -> failwith "The delete didn't commit with a stored reminder."
 
             return state, actor, deactivations, created, reminder, factory
@@ -1071,7 +1005,7 @@ module PhysicalDeletionActorChild =
         task {
             let repositoryId, ownerId, organizationId =
                 match created.Event with
-                | Repository.RepositoryEventType.Created (_, repositoryId, ownerId, organizationId, _) -> repositoryId, ownerId, organizationId
+                | Repository.RepositoryEventType.Initialized(_, repositoryId, ownerId, organizationId, _) -> repositoryId, ownerId, organizationId
                 | _ -> failwith "Not a Created event."
 
             let create name ownerId organizationId =
@@ -1141,8 +1075,8 @@ module PhysicalDeletionActorChild =
 
             let idsKept =
                 match (List.head stored).Event, created.Event with
-                | Repository.RepositoryEventType.Created (_, keptId, keptOwner, keptOrganization, _),
-                  Repository.RepositoryEventType.Created (_, id, owner, organization, _) -> (keptId, keptOwner, keptOrganization) = (id, owner, organization)
+                | Repository.RepositoryEventType.Initialized(_, keptId, keptOwner, keptOrganization, _),
+                  Repository.RepositoryEventType.Initialized(_, id, owner, organization, _) -> (keptId, keptOwner, keptOrganization) = (id, owner, organization)
                 | _ -> false
 
             // What storage would hold, through the serializer Grace's grain storage uses.
@@ -1151,9 +1085,8 @@ module PhysicalDeletionActorChild =
             let loaded = Grace.Server.Tests.ActorTestHarness.fromCosmosGrainDocument<List<Repository.RepositoryEvent>> document
 
             let nothingElseKept =
-                List.ofSeq loaded
-                |> List.map (fun repositoryEvent -> repositoryEvent.Event) = (stored
-                                                                              |> List.map (fun repositoryEvent -> repositoryEvent.Event))
+                List.ofSeq loaded |> List.map (fun repositoryEvent -> repositoryEvent.Event) =
+                    (stored |> List.map (fun repositoryEvent -> repositoryEvent.Event))
                 && [
                     "deletion-test"
                     "deletion-renamed"
@@ -1168,9 +1101,7 @@ module PhysicalDeletionActorChild =
                 let history = Array.ofList stored
                 let _, currentName, _ = Services.repositoryNames history
 
-                let events =
-                    history
-                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+                let events = history |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
 
                 factory.ClearedRepositoryNames.Count = 2
                 && [ "deletion-test"; "deletion-renamed" ]
@@ -1189,8 +1120,7 @@ module PhysicalDeletionActorChild =
                 $"answeredOk={answeredOk} erased={onlySmallRecordKept state} oneWrite={oneWrite} deactivated={deactivations.Requests > 0} idsKept={idsKept} "
                 + $"cutoffIsDelivery={before <= cutoff && cutoff <= after} nothingElseKept={nothingElseKept} namesFree={namesFree} "
                 + $"{nameReads} refusedNow={refusedNow} refusedAfterReload={refusedAfterReload} getFindsNothing={(dto = Repository.RepositoryDto.Default)} "
-                + $"expiryNotHeld={held.IsNone} redeliveredOk={redeliveredOk} redeliveryWroteNothing={reloadedState.WriteCount = 0
-                                                                                                      && reloadedState.ClearCount = 0}"
+                + $"expiryNotHeld={held.IsNone} redeliveredOk={redeliveredOk} redeliveryWroteNothing={reloadedState.WriteCount = 0 && reloadedState.ClearCount = 0}"
         }
 
     /// Delivers the reminder while the write of the small record fails, or commits and loses its reply, then delivers it
@@ -1274,23 +1204,18 @@ module PhysicalDeletionActorChild =
                 let storedEvents = document.RootElement.GetProperty("State")
                 let firstEvent = storedEvents[0]
 
-                firstEvent
-                    .GetProperty("Event")
-                    .GetProperty("created")
-                    .GetProperty("repositoryName")
-                    .GetString()
+                firstEvent.GetProperty("Event").GetProperty("initialized").GetProperty("repositoryName").GetString()
 
             let served = List<Repository.RepositoryEvent list>()
 
             let container =
-                RecordingCosmosContainer (fun queryDefinition ->
-                    let excludesBlankNames = queryDefinition.QueryText.Contains("AND c.State[0].Event.created.repositoryName != ''", StringComparison.Ordinal)
+                RecordingCosmosContainer(fun queryDefinition ->
+                    let excludesBlankNames =
+                        queryDefinition.QueryText.Contains("AND c.State[0].Event.initialized.repositoryName != ''", StringComparison.Ordinal)
 
                     let rows =
                         [ retired; logicallyDeleted ]
-                        |> List.filter (fun events ->
-                            not excludesBlankNames
-                            || storedCreatedName events <> String.Empty)
+                        |> List.filter (fun events -> not excludesBlankNames || storedCreatedName events <> String.Empty)
 
                     served.AddRange rows
 
@@ -1319,8 +1244,7 @@ module PhysicalDeletionActorChild =
             return
                 $"erased={onlySmallRecordKept state} retiredNotRead={not (served.Contains retired)} deletedRead={served.Contains logicallyDeleted} "
                 + $"retiredNameFree={retiredNameFree} deletedNameHeld={not deletedNameFree} renameIgnoresItself={(deletedOwnNameFree = Ok true)} "
-                + $"oneReadPerCheck={container.Received.Count = 3
-                                     && container.PagesRead = 3}"
+                + $"oneReadPerCheck={container.Received.Count = 3 && container.PagesRead = 3}"
         }
 
     /// A delete whose Cosmos container answers every query with the given pages, through the real Repository actor.
@@ -1331,10 +1255,7 @@ module PhysicalDeletionActorChild =
             let reminders = installTestReminders ()
             Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
 
-            let container =
-                RecordingCosmosContainer (fun _ ->
-                    pages
-                    |> List.map (Result.map (List.map box >> Array.ofList)))
+            let container = RecordingCosmosContainer(fun _ -> pages |> List.map (Result.map (List.map box >> Array.ofList)))
 
             Grace.Actors.Context.setCosmosContainer container
             let state = PhysicalDeletionTestState<Repository.RepositoryEvent>([ repositoryCreated (Guid.NewGuid()) ], false)
@@ -1370,7 +1291,7 @@ module PhysicalDeletionActorChild =
     /// A branch's stored Created event, based on `basedOn`, with Saves enabled.
     let private branchCreated ownerId organizationId branchId repositoryId (basedOn: Reference.ReferenceDto) : Branch.BranchEvent =
         let eventMetadata = metadata "branch"
-        eventMetadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOn
+        eventMetadata.Properties["basedOnReferenceDto"] <- serialize basedOn
 
         {
             Event =
@@ -1452,10 +1373,7 @@ module PhysicalDeletionActorChild =
             let! goneBranch = activateWithKeyAsync (Grace.Actors.Branch.BranchActor(goneState)) goneBranchId
 
             // Every Branch and Reference actor is reachable by its ID, as in a running server.
-            let reminders =
-                installTestGrains [ saveId, saveActor
-                                    liveBranchId, liveBranch
-                                    goneBranchId, goneBranch ]
+            let reminders = installTestGrains [ saveId, saveActor; liveBranchId, liveBranch; goneBranchId, goneBranch ]
 
             // Storage answers the way Cosmos would for this repository: a Branch listing in this repository's owner,
             // organization and partition that leaves out deleted Branches finds the live Branch, no Branch has children,
@@ -1471,8 +1389,7 @@ module PhysicalDeletionActorChild =
             let hasPredicate (predicate: string) (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition) =
                 let collapse (text: string) = String.Join(" ", text.Split((null: char array), StringSplitOptions.RemoveEmptyEntries))
 
-                (collapse queryDefinition.QueryText)
-                    .Contains(collapse predicate, StringComparison.Ordinal)
+                (collapse queryDefinition.QueryText).Contains(collapse predicate, StringComparison.Ordinal)
 
             /// Whether the query compares the Created event's `field` with `@parameter`, bound to `value`.
             let createdFieldIs field value queryDefinition =
@@ -1480,7 +1397,7 @@ module PhysicalDeletionActorChild =
                 && parameter $"@{field}" queryDefinition = Some value
 
             let container =
-                RecordingCosmosContainer (fun queryDefinition ->
+                RecordingCosmosContainer(fun queryDefinition ->
                     let grainType = parameter "@grainType" queryDefinition
 
                     let inPartition =
@@ -1495,20 +1412,17 @@ module PhysicalDeletionActorChild =
                     let rows: obj array =
                         if grainType = Some Grace.Actors.Constants.StateName.Branch then
                             // A child-branch query names no owner or organization, so it finds nothing too.
-                            if not inScope then
-                                [||]
-                            elif queryDefinition.QueryText.Contains("VALUE 1") then
-                                [| box 1 |]
-                            else
-                                [|
-                                    box (Services.BranchIdValue(branchId = liveBranchId))
-                                |]
-                        elif grainType = Some Grace.Actors.Constants.StateName.Reference
-                             && inPartition
-                             && hasPredicate "STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)" queryDefinition
-                             && parameter "@branchId" queryDefinition = Some $"{liveBranchId}"
-                             && (parameter "@referenceType" queryDefinition
-                                 |> Option.forall (fun referenceType -> referenceType = getDiscriminatedUnionCaseName ReferenceType.Save)) then
+                            if not inScope then [||]
+                            elif queryDefinition.QueryText.Contains("VALUE 1") then [| box 1 |]
+                            else [| box (Services.BranchIdValue(branchId = liveBranchId)) |]
+                        elif
+                            grainType = Some Grace.Actors.Constants.StateName.Reference
+                            && inPartition
+                            && hasPredicate "STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)" queryDefinition
+                            && parameter "@branchId" queryDefinition = Some $"{liveBranchId}"
+                            && (parameter "@referenceType" queryDefinition
+                                |> Option.forall (fun referenceType -> referenceType = getDiscriminatedUnionCaseName ReferenceType.Save))
+                        then
                             [|
                                 box (Services.ReferenceEventValue(State = saveState.DurableEvents.ToArray()))
                             |]
@@ -1520,13 +1434,7 @@ module PhysicalDeletionActorChild =
             Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
             Grace.Actors.Context.setCosmosContainer container
 
-            let repositoryState =
-                PhysicalDeletionTestState<Repository.RepositoryEvent>(
-                    [
-                        repositoryCreatedIn ownerId organizationId repositoryId
-                    ],
-                    false
-                )
+            let repositoryState = PhysicalDeletionTestState<Repository.RepositoryEvent>([ repositoryCreatedIn ownerId organizationId repositoryId ], false)
 
             let! repositoryActor = activateRepositoryAsync repositoryState
             let repositoryProxy = box repositoryActor :?> IRepositoryActor
@@ -1542,9 +1450,7 @@ module PhysicalDeletionActorChild =
 
             // Deleted 31 days ago and undeleted a day later, so the undelete came before the 30-day deadline, and the
             // deadline has passed by now.
-            let deletedAt =
-                Grace.Shared.Utilities.getCurrentInstant ()
-                - Duration.FromDays 31
+            let deletedAt = Grace.Shared.Utilities.getCurrentInstant () - Duration.FromDays 31
 
             let undeletedAt = deletedAt + Duration.FromDays 1
             let! deleted = handleDeleteWithAsync repositoryActor true { metadata "delete" with Timestamp = deletedAt }
@@ -1564,10 +1470,8 @@ module PhysicalDeletionActorChild =
             let! undeletedBeforeDeadline, oldReminderDue, oldReminderAnsweredOk =
                 task {
                     match recordedReminder repositoryState.DurableEvents with
-                    | Some (_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId ->
-                        let due =
-                            deadline
-                            <= Grace.Shared.Utilities.getCurrentInstant ()
+                    | Some(_, reminderId, deadline) when reminders.Stored.ContainsKey reminderId ->
+                        let due = deadline <= Grace.Shared.Utilities.getCurrentInstant ()
 
                         let! answeredOk = deliverStoredAsync repositoryActor reminders.Stored[reminderId]
                         return undeletedAt < deadline, due, answeredOk
@@ -1647,11 +1551,7 @@ module PhysicalDeletionActorChild =
             /// Use the same Orleans key construction for warming and checking the mapping.
             let proxy repository name = Grace.Actors.Extensions.ActorProxy.BranchName.CreateActorProxy repository name "lookup"
 
-            let spellings =
-                [
-                    original.ToUpperInvariant()
-                    "FeAtUrE"
-                ]
+            let spellings = [ original.ToUpperInvariant(); "FeAtUrE" ]
 
             let mutable warmed = true
 
@@ -1699,8 +1599,8 @@ module PhysicalDeletionActorChild =
                     | Error error -> failwith error.Error
                     | Ok _ when state.LoseClearReply -> failwith "reminder swallowed clear failure"
                     | Ok _ -> ()
-                with
-                | :? TimeoutException when state.LoseClearReply -> ()
+                with :? TimeoutException when state.LoseClearReply ->
+                    ()
 
             // Orleans routes the next lookup to a fresh activation only if the previous one retired.
             let! receiver =
@@ -1717,10 +1617,7 @@ module PhysicalDeletionActorChild =
             for name in spellings do
                 let! cached = (proxy repo name).GetBranchId "check"
 
-                released <-
-                    released
-                    && cached.IsNone
-                    && memoryCache.GetBranchNameEntry(repo, name).IsNone
+                released <- released && cached.IsNone && memoryCache.GetBranchNameEntry(repo, name).IsNone
 
             let! kept = (proxy other renamed).GetBranchId "check"
 
@@ -1779,8 +1676,7 @@ module PhysicalDeletionActorChild =
 
             Console.WriteLine($"OUTCOME {outcome.GetAwaiter().GetResult()}")
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"ERROR {ex}")
             2
 
@@ -1799,24 +1695,16 @@ type PhysicalDeletionFailedWriteTests() =
         startInfo.RedirectStandardOutput <- true
         startInfo.RedirectStandardError <- true
 
-        startInfo.ArgumentList.Add(
-            typeof<PhysicalDeletionFailedWriteTests>
-                .Assembly
-                .Location
-        )
+        startInfo.ArgumentList.Add(typeof<PhysicalDeletionFailedWriteTests>.Assembly.Location)
 
         startInfo.ArgumentList.Add(PhysicalDeletionActorChild.Command)
         startInfo.ArgumentList.Add(kind)
         startInfo.ArgumentList.Add(scenario)
         // Explicit local settings: Grace.Actors' context builds a Blob client from them and never connects.
         // UseDevelopmentStorage=true is Azurite's public value.
-        startInfo.Environment[
-            Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Grace.Shared.Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Grace.Shared.Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "UseDevelopmentStorage=true"
+        startInfo.Environment[Grace.Shared.Constants.EnvironmentVariables.AzureStorageConnectionString] <- "UseDevelopmentStorage=true"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
@@ -1869,15 +1757,8 @@ type PhysicalDeletionFailedWriteTests() =
     member _.BranchIdentityIsReleasedAfterPhysicalDeletion(scenario: string) =
         let result = runChild "branch" scenario
 
-        Assert.Multiple (fun () ->
-            for key in
-                [
-                    "warmed"
-                    "isolated"
-                    "released"
-                    "idsGone"
-                    "missing"
-                ] do
+        Assert.Multiple(fun () ->
+            for key in [ "warmed"; "isolated"; "released"; "idsGone"; "missing" ] do
                 Assert.That(Boolean.Parse result[key], Is.True, key)
 
             Assert.That(Int32.Parse result["rows"], Is.Zero))
@@ -1906,10 +1787,16 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``a repository's reminder delivered before its deadline erases nothing and is kept``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.DeliveredBeforeDeadline
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Boolean.Parse outcome["deleted"], Is.True, "The delete with Force succeeds.")
             Assert.That(Boolean.Parse outcome["armed"], Is.True, "The committed LogicalDeleted names a stored reminder.")
-            Assert.That(Boolean.Parse outcome["answeredOk"], Is.False, "Before the deadline, the delivery answers an error, so the service keeps the reminder.")
+
+            Assert.That(
+                Boolean.Parse outcome["answeredOk"],
+                Is.False,
+                "Before the deadline, the delivery answers an error, so the service keeps the reminder."
+            )
+
             Assert.That(Boolean.Parse outcome["erased"], Is.False, "Before the deadline, nothing is erased.")
             Assert.That(Boolean.Parse outcome["eventsUnchanged"], Is.True, "Before the deadline, the delivery writes no event.")
             Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "Before the deadline, the delivery writes no reminder."))
@@ -1920,7 +1807,7 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``a repository's committed reminder delivered after its recorded deadline erases it``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.DeliveredAfterDeadline
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Boolean.Parse outcome["deleted"], Is.True, "The delete with Force succeeds.")
             Assert.That(Boolean.Parse outcome["armed"], Is.True, "The committed LogicalDeleted names a stored reminder.")
 
@@ -1941,7 +1828,7 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``a replaced repository deletion's reminder past its deadline erases nothing, and the current one's erases it``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.ReplacedDeletionAfterDeadline
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Boolean.Parse outcome["daysSet"], Is.True, "The repository accepts no recovery period.")
             Assert.That(Boolean.Parse outcome["firstDeleted"], Is.True, "The first delete with Force succeeds.")
             Assert.That(Boolean.Parse outcome["undeleted"], Is.True, "The undelete succeeds.")
@@ -1978,7 +1865,7 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``a failed delete write's reminder can't erase a retried delete, and the committed reminder still erases``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.FailedWriteThenRetry
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Boolean.Parse outcome["firstOk"], Is.False, "The first attempt's event write fails.")
             Assert.That(Boolean.Parse outcome["firstStored"], Is.True, "The failed attempt stored exactly one reminder.")
             Assert.That(Int32.Parse outcome["reloadedDeletes"], Is.EqualTo 0, "Storage holds no LogicalDeleted after the failed attempt.")
@@ -2017,7 +1904,7 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``a permanently deleted repository keeps only the record that retires its ID``(scenario: string) =
         let outcome = runChild "repository" scenario
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             for pair in outcome do
                 Assert.That(Boolean.Parse pair.Value, Is.True, $"{scenario}: {pair.Key}"))
 
@@ -2057,7 +1944,7 @@ type PhysicalDeletionFailedWriteTests() =
     member _.``undeleting a repository restores its live branch and save, and a deleted branch stays deleted``() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.UndeleteRestoresBranches
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(Boolean.Parse outcome["deleted"], Is.True, "The delete with Force succeeds.")
             Assert.That(Boolean.Parse outcome["branchGateRefusedWhileDeleted"], Is.True, "While deleted, the gate refuses /branch/get.")
             Assert.That(Boolean.Parse outcome["saveGateRefusedWhileDeleted"], Is.True, "While deleted, the gate refuses /branch/getReference.")
@@ -2106,7 +1993,7 @@ type RepositoryDeleteWithoutForceTests() =
         | Ok _ ->
             Assert.Fail("The delete proceeded.")
             String.Empty
-        | Error (error: GraceError) -> error.Error
+        | Error(error: GraceError) -> error.Error
 
     [<Test>]
     member _.``an empty result from a completed query lets the delete proceed``() =
