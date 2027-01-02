@@ -22,7 +22,7 @@ import {
 } from './ReferenceType.js';
 
 /**
- * Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The inherited Sha256Hash field is accepted for client compatibility but is not read.
+ * Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
  * @export
  * @interface GetReferenceMaterializationBoundaryParameters
  */
@@ -88,12 +88,6 @@ export interface GetReferenceMaterializationBoundaryParameters {
      */
     BranchName?: string;
     /**
-     * Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-     * @type {string}
-     * @memberof GetReferenceMaterializationBoundaryParameters
-     */
-    Sha256Hash?: string;
-    /**
      *
      * @type {string}
      * @memberof GetReferenceMaterializationBoundaryParameters
@@ -142,7 +136,6 @@ export function GetReferenceMaterializationBoundaryParametersFromJSONTyped(json:
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
-        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
         'ReferenceId': json['ReferenceId'] == null ? undefined : json['ReferenceId'],
         'DirectoryVersionId': json['DirectoryVersionId'] == null ? undefined : json['DirectoryVersionId'],
         'ReferenceType': json['ReferenceType'] == null ? undefined : ReferenceTypeFromJSON(json['ReferenceType']),
@@ -170,7 +163,6 @@ export function GetReferenceMaterializationBoundaryParametersToJSONTyped(value?:
         'RepositoryName': value['RepositoryName'],
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
-        'Sha256Hash': value['Sha256Hash'],
         'ReferenceId': value['ReferenceId'],
         'DirectoryVersionId': value['DirectoryVersionId'],
         'ReferenceType': ReferenceTypeToJSON(value['ReferenceType']),

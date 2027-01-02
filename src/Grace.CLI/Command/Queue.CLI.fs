@@ -30,15 +30,6 @@ module QueueCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let workItemId =
-            new Option<string>(
-                "--work",
-                [| "--work-item-id"; "-w" |],
-                Required = false,
-                Description = "The work item ID <Guid> or work item number <positive integer>.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let branch = new Option<string>("--branch", [| "-b" |], Required = false, Description = "Target branch ID or name.", Arity = ArgumentArity.ExactlyOne)
 
         let branchId =
@@ -121,25 +112,6 @@ module QueueCommand =
             Error(GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId parseResult))
         else
             Ok parsed
-
-    /// Tries to map parse work item id and returns a GraceError instead of throwing on unsupported input.
-    let private tryParseWorkItemId (value: string) (parseResult: ParseResult) =
-        let mutable parsedGuid = Guid.Empty
-
-        if String.IsNullOrWhiteSpace(value) then
-            Ok String.Empty
-        elif Guid.TryParse(value, &parsedGuid) && parsedGuid <> Guid.Empty then
-            Ok(parsedGuid.ToString())
-        else
-            let mutable parsedNumber = 0L
-
-            if Int64.TryParse(value, &parsedNumber) then
-                if parsedNumber > 0L then
-                    Ok(parsedNumber.ToString())
-                else
-                    Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemNumber) (getCorrelationId parseResult))
-            else
-                Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemId) (getCorrelationId parseResult))
 
     /// Resolves branch by name from command options, configuration, or local state.
     let private resolveBranchByName (parseResult: ParseResult) (graceIds: GraceIds) (branchName: string) =
@@ -361,11 +333,10 @@ module QueueCommand =
             }
 
     /// Builds command objects or parameters for execution.
-    let private buildEnqueueParameters (graceIds: GraceIds) (targetBranchId: Guid) (promotionSetId: Guid) (workItemId: string) =
+    let private buildEnqueueParameters (graceIds: GraceIds) (targetBranchId: Guid) (promotionSetId: Guid) =
         Parameters.Queue.EnqueueParameters(
             TargetBranchId = targetBranchId.ToString(),
             PromotionSetId = promotionSetId.ToString(),
-            WorkItemId = workItemId,
             OwnerId = graceIds.OwnerIdString,
             OwnerName = graceIds.OwnerName,
             OrganizationId = graceIds.OrganizationIdString,
@@ -383,30 +354,22 @@ module QueueCommand =
 
             let promotionSetIdRaw = parseResult.GetValue(Options.promotionSetId)
 
-            let workItemIdRaw =
-                parseResult.GetValue(Options.workItemId)
-                |> Option.ofObj
-                |> Option.defaultValue String.Empty
-
             match tryParseGuid promotionSetIdRaw QueueError.InvalidPromotionSetId parseResult with
             | Error error -> return Error error
             | Ok promotionSetId ->
-                match tryParseWorkItemId workItemIdRaw parseResult with
+                let graceIds = parseResult |> getNormalizedIdsAndNames
+                let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
+
+                match targetBranchIdResult with
                 | Error error -> return Error error
-                | Ok workItemId ->
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
+                | Ok targetBranchId ->
+                    let parameters = buildEnqueueParameters graceIds targetBranchId promotionSetId
 
-                    match targetBranchIdResult with
-                    | Error error -> return Error error
-                    | Ok targetBranchId ->
-                        let parameters = buildEnqueueParameters graceIds targetBranchId promotionSetId workItemId
+                    let! result = send parameters
 
-                        let! result = send parameters
+                    writeQueueActionResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
-                        writeQueueActionResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
-
-                        return result
+                    return result
         }
 
     /// Routes the enqueue command from parsed options through validation, the supplied request, and result rendering.
@@ -513,7 +476,6 @@ module QueueCommand =
         let enqueueCommand =
             new Command("enqueue", Description = "Enqueue a promotion set in a promotion queue.")
             |> addOption Options.promotionSetId
-            |> addOption Options.workItemId
             |> addBranchOptions
             |> addCommonOptions
 

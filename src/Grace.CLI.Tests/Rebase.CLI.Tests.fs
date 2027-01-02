@@ -567,7 +567,7 @@ module RebaseTests =
                 Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
 
     /// Promote a synthetic Commit of the rebased root and inspect the exact request sent to the parent.
-    let private promoteRebasedRoot (branch: BranchDto) (parent: BranchDto) (status: GraceStatus) (commit: ReferenceDto) =
+    let private promoteRebasedRoot (branch: BranchDto) (parent: BranchDto) (commit: ReferenceDto) =
         let args =
             [|
                 "branch"
@@ -594,7 +594,6 @@ module RebaseTests =
 
         let result =
             Branch.promotionHandlerWith
-                (fun () -> Task.FromResult status)
                 (fun _ -> reply child)
                 (fun _ -> reply parent)
                 (fun _ -> reply (Seq.singleton commit))
@@ -1720,7 +1719,7 @@ module RebaseTests =
                     let merged = Seq.last saves
                     Assert.That(recorded |> Seq.map snd, Is.EqualTo [| originalPromotionId |])
                     let commit = reference (Services.getRootDirectoryVersion final)
-                    let promoted = promoteRebasedRoot branch parentBranch final commit
+                    let promoted = promoteRebasedRoot branch parentBranch commit
                     Assert.That(promoted.BranchId, Is.EqualTo(string parentBranch.BranchId))
                     Assert.That(promoted.DirectoryVersionId, Is.EqualTo merged.DirectoryVersionId)
                     Assert.That(promoted.Sha256Hash, Is.EqualTo merged.Sha256Hash)

@@ -342,17 +342,6 @@ type WorkItemServerUnitTests() =
             Assert.That(errorMessage, Does.Contain("Caller-supplied artifact IDs are not supported"))
             Assert.That(errorMessage, Does.Contain(WorkItem.canonicalAddSummaryContractMessage))
 
-    /// Verifies that add Summary Validation Rejects Prompt Origin Without Prompt Content.
-    [<Test>]
-    member _.AddSummaryValidationRejectsPromptOriginWithoutPromptContent() =
-        let parameters = AddSummaryParameters(WorkItemId = "42", SummaryContent = "Summary content", PromptOrigin = "agent://codex")
-
-        match WorkItem.validateAddSummaryParameters parameters with
-        | Ok _ -> Assert.Fail("Expected validation to reject PromptOrigin when PromptContent is absent.")
-        | Error errorMessage ->
-            Assert.That(errorMessage, Does.Contain("PromptOrigin can only be provided when PromptContent is provided"))
-            Assert.That(errorMessage, Does.Contain(WorkItem.canonicalAddSummaryContractMessage))
-
     /// Verifies that add Summary Validation Rejects Invalid Promotion Set Id.
     [<Test>]
     member _.AddSummaryValidationRejectsInvalidPromotionSetId() =

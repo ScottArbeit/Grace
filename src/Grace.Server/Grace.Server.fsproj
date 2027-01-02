@@ -51,6 +51,7 @@
 		<Compile Include="Validations.Server.fs" />
 		<Compile Include="RequiredInputs.Server.fs" />
 		<Compile Include="Security\PrincipalMapper.Server.fs" />
+		<Compile Include="Attribution.Server.fs" />
 		<Compile Include="Security\TelemetryEnrichment.Server.fs" />
 		<Compile Include="Security\ExternalAuthConfig.Server.fs" />
                 <Compile Include="Security\ClaimMapping.Server.fs" />
@@ -155,7 +156,6 @@
 		<PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.1" />
 		<PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="11.0.1" />
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="11.0.1" />
 		<PackageReference Include="Microsoft.Azure.Cosmos" Version="3.64.0" />
 		<PackageReference Include="Microsoft.Azure.StackExchangeRedis" Version="3.3.1" />
 		<PackageReference Include="Microsoft.OpenApi" Version="3.11.1" />

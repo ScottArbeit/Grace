@@ -222,6 +222,9 @@ module Constants =
         let User = "User"
 
         [<Literal>]
+        let ApprovalPolicies = "ApprovalPolicies"
+
+        [<Literal>]
         let WebhookRules = "WebhookRules"
 
         [<Literal>]

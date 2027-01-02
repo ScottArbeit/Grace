@@ -48,7 +48,6 @@ module DirectoryVersion =
     /// Represents get zip file parameters.
     type GetZipFileParameters() =
         inherit DirectoryVersionParameters()
-        member val public Sha256Hash = String.Empty with get, set
 
     /// Represents save directory versions parameters.
     type SaveDirectoryVersionsParameters() =

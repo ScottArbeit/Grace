@@ -61,7 +61,7 @@ module PromotionSet =
 
     let private approvalSubject = "promotion"
 
-    /// Checks exact Grace RBAC authority needed by visibility decisions after route authentication has completed.
+    /// Checks visibility and route permissions against the supplied resource.
     let private canPerformOperation (context: HttpContext) operation resource =
         task {
             let principals = PrincipalMapper.getPrincipals context.User
@@ -220,24 +220,29 @@ module PromotionSet =
         }
 
     /// Implements matching approval policies for the server request pipeline.
-    let private matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId : PromotionSetApprovalPolicySnapshot list =
-        let scope =
-            { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
+    let private matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId correlationId =
+        task {
+            let scope =
+                { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
-        ApprovalStore.listPolicies scope false
-        |> Seq.filter (fun (policy: ApprovalPolicy) -> policy.Status = ApprovalPolicyStatus.Enabled)
-        |> Seq.filter (fun (policy: ApprovalPolicy) -> String.Equals(policy.Subject, approvalSubject, StringComparison.OrdinalIgnoreCase))
-        |> Seq.map policySnapshot
-        |> Seq.sortBy (fun policy -> policy.ApprovalPolicyId, policy.Version)
-        |> Seq.toList
+            let! policies = ApprovalStore.listPolicies scope false correlationId
+
+            return
+                policies
+                |> Seq.filter (fun (policy: ApprovalPolicy) -> policy.Status = ApprovalPolicyStatus.Enabled)
+                |> Seq.filter (fun (policy: ApprovalPolicy) -> String.Equals(policy.Subject, approvalSubject, StringComparison.OrdinalIgnoreCase))
+                |> Seq.map policySnapshot
+                |> Seq.sortBy (fun policy -> policy.ApprovalPolicyId, policy.Version)
+                |> Seq.toList
+
+        }
 
     /// Represents approval policy snapshot resolver used by Grace Server APIs and background services.
     type ApprovalPolicySnapshotResolver() =
         interface Grace.Actors.IApprovalPolicySnapshotResolver with
             /// Loads approval policies that apply to the promotion set before a promotion apply command is issued.
-            member _.GetCurrentApprovalPoliciesForPromotionApply(ownerId, organizationId, repositoryId, targetBranchId, _correlationId) =
-                matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId
-                |> Task.FromResult
+            member _.GetCurrentApprovalPoliciesForPromotionApply(ownerId, organizationId, repositoryId, targetBranchId, correlationId) =
+                matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId correlationId
 
     /// Implements approval summary from request for the server request pipeline.
     let internal approvalSummaryFromRequest
@@ -291,12 +296,9 @@ module PromotionSet =
             Reason = Some "Approval policy is invalid for apply because RequiredResponder is blank or policy identity is invalid."
         }
 
-    /// Implements derive approval summary for the server request pipeline.
-    let internal deriveApprovalSummary (promotionSet: PromotionSetDto) correlationId =
+    /// Summarize the same policy snapshots used by Apply.
+    let internal summaryForPolicies matchingPolicies (promotionSet: PromotionSetDto) correlationId =
         task {
-            let matchingPolicies =
-                matchingApprovalPolicies promotionSet.OwnerId promotionSet.OrganizationId promotionSet.RepositoryId promotionSet.TargetBranchId
-
             match Grace.Actors.PromotionSet.selectApprovalPolicyOrInvalid promotionSet matchingPolicies with
             | Error(Grace.Actors.PromotionSet.InvalidMatchingApprovalPolicy policy) -> return invalidPolicyApprovalSummary promotionSet policy
             | Error(Grace.Actors.PromotionSet.MultipleMatchingApprovalPolicies _) -> return multiplePoliciesApprovalSummary promotionSet
@@ -369,13 +371,52 @@ module PromotionSet =
             return accepted
         }
 
-    /// Coordinates process command processing for Grace Server.
+    /// Returns the first conflict-resolution route error without exposing hidden PromotionSet state.
+    let internal tryGetConflictResolutionPrecheckError (isObservable: bool) (currentPromotionSet: PromotionSetDto) (correlationId: CorrelationId) =
+        if currentPromotionSet.PromotionSetId = PromotionSetId.Empty || not isObservable then
+            GraceError.Create "PromotionSet does not exist." correlationId |> Option.Some
+        elif currentPromotionSet.Status <> PromotionSetStatus.Blocked then
+            GraceError.Create "PromotionSet is not blocked for conflict resolution." correlationId
+            |> Option.Some
+        else
+            Option.None
+
+    /// Only visible PromotionSets can produce a permission error. Each route keeps its own missing response.
+    [<RequireQualifiedAccess>]
+    type private Access =
+        | Missing
+        | Forbidden
+        | Granted
+
+    /// Check visibility before asking for permission on the scope recorded by the PromotionSet.
+    let private checkAccess context repositoryId (promotionSet: PromotionSetDto) permission =
+        task {
+            if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                return Access.Missing
+            else
+                let! visible = canObserveRequestedPromotionSet context repositoryId promotionSet
+
+                if not visible then
+                    return Access.Missing
+                else
+                    let operation, resource = permission promotionSet
+                    let! allowed = canPerformOperation context operation resource
+                    return if allowed then Access.Granted else Access.Forbidden
+        }
+
+    /// Reading a PromotionSet requires access to its Repository, including for named reviewers.
+    let private readPermission (dto: PromotionSetDto) = Operation.RepositoryRead, Resource.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)
+
+    /// Changes require write access to the Branch receiving the Promotion.
+    let private writePermission (dto: PromotionSetDto) =
+        Operation.BranchWrite, Resource.Branch(dto.OwnerId, dto.OrganizationId, dto.RepositoryId, dto.TargetBranchId)
+
+    /// Create has its own route permission. Restart keeps its existing visibility check.
     let private processCommand<'T when 'T :> PromotionSetParameters>
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
         (promotionSetId: PromotionSetId)
-        (requireObservable: bool)
         (command: PromotionSetCommand)
         =
         task {
@@ -389,8 +430,10 @@ module PromotionSet =
             if validationsPassed then
                 let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
 
-                let! canHandle =
-                    if requireObservable then
+                let! access =
+                    match command with
+                    | PromotionSetCommand.CreatePromotionSet _ -> Task.FromResult(Access.Granted, Option.None)
+                    | _ ->
                         task {
                             let! promotionSet =
                                 match command with
@@ -399,15 +442,29 @@ module PromotionSet =
                                 | PromotionSetCommand.Apply _ -> actorProxy.GetForOperation()
                                 | _ -> actorProxy.Get correlationId
 
-                            if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                                return false
-                            else
-                                return! canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
-                        }
-                    else
-                        Task.FromResult true
+                            let! decision =
+                                match command with
+                                | PromotionSetCommand.RestartRecompute _ ->
+                                    task {
+                                        if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                                            return Access.Missing
+                                        else
+                                            let! visible = canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
+                                            return if visible then Access.Granted else Access.Missing
+                                    }
+                                | _ -> checkAccess context graceIds.RepositoryId promotionSet writePermission
 
-                if not canHandle then
+                            match decision, command with
+                            | Access.Forbidden, _ -> return decision, Option.None
+                            | _, PromotionSetCommand.ResolveConflicts _ ->
+                                return decision, tryGetConflictResolutionPrecheckError (decision = Access.Granted) promotionSet correlationId
+                            | _ -> return decision, Option.None
+                        }
+
+                match access with
+                | Access.Forbidden, _ -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+                | _, Some error -> return! context |> result400BadRequest error
+                | Access.Missing, Option.None ->
                     let graceError =
                         (GraceError.Create "PromotionSet does not exist." correlationId)
                             .enhance(parameterDictionary)
@@ -418,7 +475,7 @@ module PromotionSet =
                             .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-                else
+                | Access.Granted, Option.None ->
                     match command with
                     | PromotionSetCommand.CreatePromotionSet(createdPromotionSetId,
                                                              ownerId,
@@ -504,14 +561,23 @@ module PromotionSet =
                             .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
-                        if graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                        if graceError.Error = Grace.Actors.PromotionSet.PoliciesUnavailable then
+                            return! context |> returnResult StatusCodes.Status503ServiceUnavailable graceError
+                        elif graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
                             return! context |> returnResult StatusCodes.Status409Conflict graceError
                         else
                             return! context |> result400BadRequest graceError
             else
                 let! validationError = validationResults |> getFirstError
-                let graceError = GraceError.Create (QueueError.getErrorMessage validationError) correlationId
-                return! context |> result400BadRequest graceError
+
+                // Preserve the conflict route's missing response without looking up an empty ID.
+                let message =
+                    match command, validationError with
+                    | PromotionSetCommand.ResolveConflicts _, Some QueueError.InvalidPromotionSetId when promotionSetId = PromotionSetId.Empty ->
+                        "PromotionSet does not exist."
+                    | _ -> QueueError.getErrorMessage validationError
+
+                return! context |> result400BadRequest (GraceError.Create message correlationId)
         }
 
     /// Reports whether the receiving Branch has moved since these steps were computed. A failed check gives no answer, so
@@ -549,84 +615,80 @@ module PromotionSet =
             let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
             let! promotionSet = actorProxy.Get correlationId
 
-            if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
-            else
-                let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
+            let! access = checkAccess context graceIds.RepositoryId promotionSet readPermission
 
-                if not isObservable then
-                    return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
-                else
-                    let! inspection =
-                        task {
-                            match parameters.ConflictInspection with
-                            | Option.None -> return Ok Option.None
-                            | Some request ->
-                                // A summary may fall back to exactly what ordinary Get already exposes.
-                                let summary =
-                                    request.PageSize = 0
-                                    && request.Offset = 0
-                                    && String.IsNullOrEmpty request.Path
-                                    && String.IsNullOrEmpty request.BlockedCorrelationId
+            match access with
+            | Access.Missing -> return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
+            | Access.Forbidden -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+            | Access.Granted ->
+                let! inspection =
+                    task {
+                        match parameters.ConflictInspection with
+                        | Option.None -> return Ok Option.None
+                        | Some request ->
+                            let summary =
+                                request.PageSize = 0
+                                && request.Offset = 0
+                                && String.IsNullOrEmpty request.Path
+                                && String.IsNullOrEmpty request.BlockedCorrelationId
 
-                                let! allowed =
-                                    canPerformOperation
-                                        context
-                                        Operation.RepositoryRead
-                                        (Resource.Repository(promotionSet.OwnerId, promotionSet.OrganizationId, promotionSet.RepositoryId))
+                            if
+                                request.Offset < 0
+                                || request.PageSize < 0
+                                || request.PageSize > 1000
+                                || (request.Offset > 0
+                                    && (request.PageSize = 0
+                                        || String.IsNullOrWhiteSpace request.BlockedCorrelationId
+                                        || not (String.IsNullOrEmpty request.Path)))
+                            then
+                                return Error "Invalid conflict page. Continuations require the blocked correlation ID and a page size from 1 to 1000."
+                            elif
+                                promotionSet.Status <> PromotionSetStatus.Blocked
+                                && String.IsNullOrEmpty request.BlockedCorrelationId
+                            then
+                                return Ok Option.None
+                            else
+                                let! page = actorProxy.InspectConflicts request correlationId
 
-                                if not allowed then
-                                    return if summary then Ok Option.None else Error Option.None
-                                elif
-                                    request.Offset < 0
-                                    || request.PageSize < 0
-                                    || request.PageSize > 1000
-                                    || (request.Offset > 0
-                                        && (request.PageSize = 0
-                                            || String.IsNullOrWhiteSpace request.BlockedCorrelationId
-                                            || not (String.IsNullOrEmpty request.Path)))
-                                then
-                                    return Error(Some "Invalid conflict page. Continuations require the blocked correlation ID and a page size from 1 to 1000.")
-                                elif
-                                    promotionSet.Status <> PromotionSetStatus.Blocked
-                                    && String.IsNullOrEmpty request.BlockedCorrelationId
-                                then
-                                    return Ok Option.None
+                                if page.IsNone && not summary then
+                                    return Error "The blocked computation changed or has no recorded details. Refresh the conflict summary."
                                 else
-                                    let! page = actorProxy.InspectConflicts request correlationId
+                                    return Ok page
+                    }
 
-                                    if page.IsNone && not summary then
-                                        return Error(Some "The blocked computation changed or has no recorded details. Refresh the conflict summary.")
-                                    else
-                                        return Ok page
-                        }
+                match inspection with
+                | Error message -> return! context |> result400BadRequest (GraceError.Create message correlationId)
+                | Ok page ->
+                    let! policies =
+                        matchingApprovalPolicies
+                            promotionSet.OwnerId
+                            promotionSet.OrganizationId
+                            promotionSet.RepositoryId
+                            promotionSet.TargetBranchId
+                            correlationId
 
-                    match inspection with
-                    | Error Option.None -> return! context |> result200Ok (hiddenPromotionSetReturnValue correlationId)
-                    | Error(Some message) -> return! context |> result400BadRequest (GraceError.Create message correlationId)
-                    | Ok page ->
-                        let! approvalSummary = deriveApprovalSummary promotionSet correlationId
-                        let! stepsOutOfDate = tryReadStepsOutOfDate promotionSet correlationId
+                    let! approvalSummary = summaryForPolicies policies promotionSet correlationId
+                    let! stepsOutOfDate = tryReadStepsOutOfDate promotionSet correlationId
 
-                        let graceReturnValue =
-                            (GraceReturnValue.Create promotionSet correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof PromotionSetId, promotionSetId)
-                                .enhance("ApprovalSummary", approvalSummary)
-                                .enhance("Path", context.Request.Path.Value)
+                    let graceReturnValue =
+                        (GraceReturnValue.Create promotionSet correlationId)
+                            .enhance(getParametersAsDictionary parameters)
+                            .enhance(nameof OwnerId, graceIds.OwnerId)
+                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                            .enhance(nameof PromotionSetId, promotionSetId)
+                            .enhance("ApprovalSummary", approvalSummary)
+                            .enhance("Path", context.Request.Path.Value)
 
-                        graceReturnValue.Properties.Remove "parameter:ConflictInspection" |> ignore
+                    graceReturnValue.Properties.Remove "parameter:ConflictInspection" |> ignore
 
-                        page
-                        |> Option.iter (fun value -> graceReturnValue.enhance ("ConflictInspection", value) |> ignore)
+                    page
+                    |> Option.iter (fun value -> graceReturnValue.enhance ("ConflictInspection", value) |> ignore)
 
-                        stepsOutOfDate
-                        |> Option.iter (fun value -> graceReturnValue.enhance ("StepsOutOfDate", value) |> ignore)
+                    stepsOutOfDate
+                    |> Option.iter (fun value -> graceReturnValue.enhance ("StepsOutOfDate", value) |> ignore)
 
-                        return! context |> result200Ok graceReturnValue
+                    return! context |> result200Ok graceReturnValue
         }
 
     /// Coordinates process get events processing for Grace Server.
@@ -637,39 +699,29 @@ module PromotionSet =
             let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
             let! promotionSet = actorProxy.Get correlationId
 
-            let! isObservable =
-                if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                    Task.FromResult false
-                else
-                    canObserveRequestedPromotionSet context graceIds.RepositoryId promotionSet
+            let! access = checkAccess context graceIds.RepositoryId promotionSet readPermission
 
-            let! events =
-                if isObservable then
-                    actorProxy.GetEvents correlationId
-                else
-                    Task.FromResult(ResizeArray<PromotionSetEvent>() :> IReadOnlyList<PromotionSetEvent>)
+            match access with
+            | Access.Forbidden -> return! RequestErrors.FORBIDDEN "Forbidden." earlyReturn context
+            | Access.Missing
+            | Access.Granted ->
+                let! events =
+                    if access = Access.Granted then
+                        actorProxy.GetEvents correlationId
+                    else
+                        Task.FromResult(ResizeArray<PromotionSetEvent>() :> IReadOnlyList<PromotionSetEvent>)
 
-            let graceReturnValue =
-                (GraceReturnValue.Create events correlationId)
-                    .enhance(getParametersAsDictionary parameters)
-                    .enhance(nameof OwnerId, graceIds.OwnerId)
-                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                    .enhance(nameof PromotionSetId, promotionSetId)
-                    .enhance("Path", context.Request.Path.Value)
+                let graceReturnValue =
+                    (GraceReturnValue.Create events correlationId)
+                        .enhance(getParametersAsDictionary parameters)
+                        .enhance(nameof OwnerId, graceIds.OwnerId)
+                        .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                        .enhance(nameof PromotionSetId, promotionSetId)
+                        .enhance("Path", context.Request.Path.Value)
 
-            return! context |> result200Ok graceReturnValue
+                return! context |> result200Ok graceReturnValue
         }
-
-    /// Returns the first conflict-resolution route error without exposing hidden PromotionSet state.
-    let internal tryGetConflictResolutionPrecheckError (isObservable: bool) (currentPromotionSet: PromotionSetDto) (correlationId: CorrelationId) =
-        if currentPromotionSet.PromotionSetId = PromotionSetId.Empty || not isObservable then
-            GraceError.Create "PromotionSet does not exist." correlationId |> Option.Some
-        elif currentPromotionSet.Status <> PromotionSetStatus.Blocked then
-            GraceError.Create "PromotionSet is not blocked for conflict resolution." correlationId
-            |> Option.Some
-        else
-            Option.None
 
     /// Creates a promotion set.
     let Create: HttpHandler =
@@ -730,12 +782,12 @@ module PromotionSet =
                                 let! existingPromotionSet = actorProxy.Get correlationId
 
                                 if existingPromotionSet.PromotionSetId = PromotionSetId.Empty then
-                                    return! processCommand context parameters validations promotionSetId false command
+                                    return! processCommand context parameters validations promotionSetId command
                                 else
                                     let! isObservable = canObserveRequestedPromotionSet context graceIds.RepositoryId existingPromotionSet
 
                                     if isObservable then
-                                        return! processCommand context parameters validations promotionSetId false command
+                                        return! processCommand context parameters validations promotionSetId command
                                     else
                                         return!
                                             context
@@ -833,7 +885,7 @@ module PromotionSet =
                             |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
                     | Ok promotionSetId ->
                         let command = PromotionSetCommand.UpdateInputPromotions parameters.PromotionPointers
-                        return! processCommand context parameters validations promotionSetId true command
+                        return! processCommand context parameters validations promotionSetId command
             }
 
     /// Hide inaccessible sets exactly like unused ids and never consult their process records.
@@ -898,8 +950,7 @@ module PromotionSet =
                         context
                         |> result400BadRequest (GraceError.Create "ExpectedAttemptId is required." (getCorrelationId context))
                 | Ok promotionSetId ->
-                    return!
-                        processCommand context parameters validations promotionSetId true (PromotionSetCommand.RestartRecompute parameters.ExpectedAttemptId)
+                    return! processCommand context parameters validations promotionSetId (PromotionSetCommand.RestartRecompute parameters.ExpectedAttemptId)
             }
 
     /// Requests server-side recomputation for a promotion set.
@@ -931,7 +982,7 @@ module PromotionSet =
                             Option.Some parameters.Reason
 
                     let command = PromotionSetCommand.RecomputeStepsIfStale reason
-                    return! processCommand context parameters validations promotionSetId true command
+                    return! processCommand context parameters validations promotionSetId command
             }
 
     /// The server host alone binds this Service. No binding is installed until a processor is hosted.
@@ -1031,7 +1082,7 @@ module PromotionSet =
                     let callerUserId = PrincipalMapper.tryGetUserId context.User |> Option.map UserId
 
                     let command = PromotionSetCommand.Apply([], callerUserId)
-                    return! processCommand context parameters validations promotionSetId true command
+                    return! processCommand context parameters validations promotionSetId command
             }
 
     /// Resolves blocked conflicts for a promotion set.
@@ -1072,21 +1123,8 @@ module PromotionSet =
                                 GraceError.Create (ValidationResultError.getErrorMessage ValidationResultError.InvalidPromotionSetStepId) correlationId
                             )
                     else
-                        let promotionSetId = routePromotionSetId
-                        let actorProxy = PromotionSet.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-                        let! currentPromotionSet = actorProxy.Get correlationId
-
-                        let! isObservable =
-                            if currentPromotionSet.PromotionSetId = PromotionSetId.Empty then
-                                Task.FromResult false
-                            else
-                                canObserveRequestedPromotionSet context graceIds.RepositoryId currentPromotionSet
-
-                        match tryGetConflictResolutionPrecheckError isObservable currentPromotionSet correlationId with
-                        | Option.Some graceError -> return! context |> result400BadRequest graceError
-                        | Option.None ->
-                            let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.BlockedCorrelationId, parameters.Decisions)
-                            return! processCommand context parameters validations promotionSetId true command
+                        let command = PromotionSetCommand.ResolveConflicts(stepId, parameters.BlockedCorrelationId, parameters.Decisions)
+                        return! processCommand context parameters validations routePromotionSetId command
             }
 
     /// Logically deletes a promotion set.
@@ -1112,5 +1150,5 @@ module PromotionSet =
                         |> result400BadRequest (GraceError.Create (QueueError.getErrorMessage error) (getCorrelationId context))
                 | Ok promotionSetId ->
                     let command = PromotionSetCommand.DeleteLogical(parameters.Force, DeleteReason parameters.DeleteReason)
-                    return! processCommand context parameters validations promotionSetId true command
+                    return! processCommand context parameters validations promotionSetId command
             }

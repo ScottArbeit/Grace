@@ -258,6 +258,12 @@ module ActorProxy =
             RequestContext.Set(nameof RepositoryId, scope.RepositoryId)
             orleansClient.CreateActorProxyWithCorrelationId<IApprovalRequestIndexActor>(scopeKey scope, correlationId)
 
+    /// Creates proxies for the grain that holds a Repository's approval policies.
+    module ApprovalPolicies =
+        /// Creates the proxy for one Repository's approval policies.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IApprovalPoliciesActor>(repositoryId, correlationId)
+
     /// Creates proxies for the grain that holds a Repository's webhook rules.
     module WebhookRules =
         /// Creates the proxy for one Repository's webhook rules.

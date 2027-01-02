@@ -126,24 +126,24 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/branch/enableSave" (Authorized(BranchAdmin, Branch))
             endpoint "POST" "/branch/enableTag" (Authorized(BranchAdmin, Branch))
             endpoint "POST" "/branch/get" (Authorized(BranchRead, Branch))
-            endpoint "POST" "/branch/getCheckpoints" Authenticated
-            endpoint "POST" "/branch/getCommits" Authenticated
-            endpoint "POST" "/branch/getDiffsForReferenceType" Authenticated
-            endpoint "POST" "/branch/getEvents" Authenticated
+            endpoint "POST" "/branch/getCheckpoints" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getCommits" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getDiffsForReferenceType" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getEvents" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/getConnect" (AllOf [ Authorized(RepositoryRead, Repository); Authorized(BranchRead, Branch) ])
             endpoint "POST" "/branch/getReferenceMaterializationBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/resolveReferenceEventBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/replayReferenceEvents" (Authorized(BranchRead, Branch))
-            endpoint "POST" "/branch/getExternals" Authenticated
-            endpoint "POST" "/branch/getParentBranch" Authenticated
-            endpoint "POST" "/branch/getPromotions" Authenticated
-            endpoint "POST" "/branch/getRecursiveSize" Authenticated
-            endpoint "POST" "/branch/getReference" Authenticated
-            endpoint "POST" "/branch/getReferences" Authenticated
-            endpoint "POST" "/branch/getSaves" Authenticated
-            endpoint "POST" "/branch/getTags" Authenticated
-            endpoint "POST" "/branch/getVersion" Authenticated
-            endpoint "POST" "/branch/listContents" Authenticated
+            endpoint "POST" "/branch/getExternals" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getParentBranch" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getPromotions" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getRecursiveSize" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getReference" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getReferences" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getSaves" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getTags" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/getVersion" (Authorized(BranchRead, Branch))
+            endpoint "POST" "/branch/listContents" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/promote" (AnyOf [ Authorized(BranchAdmin, Branch); Authorized(BranchWrite, Branch) ])
             endpoint "POST" "/branch/rebase" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/branch/save" (AnyOf [ Authorized(BranchAdmin, Branch); Authorized(BranchWrite, Branch) ])
@@ -161,15 +161,15 @@ module EndpointAuthorizationManifest =
                         Authorized(RepositoryAdmin, Repository)
                         Authorized(RepositoryWrite, Repository)
                     ])
-            endpoint "POST" "/promotion-set/get" Authenticated
-            endpoint "POST" "/promotion-set/get-events" Authenticated
-            endpoint "POST" "/promotion-set/update-input-promotions" Authenticated
+            endpoint "POST" "/promotion-set/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/promotion-set/get-events" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/promotion-set/update-input-promotions" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/promotion-set/recompute-status" Authenticated
             endpoint "POST" "/promotion-set/restart-recompute" Authenticated
-            endpoint "POST" "/promotion-set/recompute" Authenticated
-            endpoint "POST" "/promotion-set/apply" Authenticated
-            endpoint "POST" "/promotion-set/%O/resolve-conflicts" Authenticated
-            endpoint "POST" "/promotion-set/delete" Authenticated
+            endpoint "POST" "/promotion-set/recompute" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/apply" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/%O/resolve-conflicts" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/delete" (Authorized(BranchWrite, Branch))
             endpoint
                 "POST"
                 "/validation-set/create"

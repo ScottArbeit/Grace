@@ -167,6 +167,10 @@ module internal RecomputeCompletion =
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// Apply must stop before ApplyStarted if the Repository cannot supply its policies.
+    [<Literal>]
+    let PoliciesUnavailable = "Approval policies could not be read. Please retry."
+
     /// The server returns this conflict only after checking the caller's visibility.
     [<Literal>]
     let OperationInProgress = "A Recompute or Apply is already in progress for this PromotionSet."
@@ -1272,16 +1276,28 @@ module PromotionSet =
         task {
             match resolver with
             | Option.Some policyResolver ->
-                let! policies =
-                    policyResolver.GetCurrentApprovalPoliciesForPromotionApply(
-                        promotionSetDto.OwnerId,
-                        promotionSetDto.OrganizationId,
-                        promotionSetDto.RepositoryId,
-                        promotionSetDto.TargetBranchId,
-                        correlationId
-                    )
+                try
+                    let! policies =
+                        policyResolver.GetCurrentApprovalPoliciesForPromotionApply(
+                            promotionSetDto.OwnerId,
+                            promotionSetDto.OrganizationId,
+                            promotionSetDto.RepositoryId,
+                            promotionSetDto.TargetBranchId,
+                            correlationId
+                        )
 
-                return Ok policies
+                    return Ok policies
+                with ex ->
+                    loggerFactory
+                        .CreateLogger("PromotionSet.Actor")
+                        .LogWarning(
+                            ex,
+                            "Could not read approval policies for Repository {RepositoryId}. CorrelationId {CorrelationId}",
+                            promotionSetDto.RepositoryId,
+                            correlationId
+                        )
+
+                    return Error(GraceError.Create PoliciesUnavailable correlationId)
             | Option.None when fallbackApprovalPolicies.IsEmpty ->
                 return Error(GraceError.Create "Approval policy resolver is unavailable for promotion apply." correlationId)
             | Option.None -> return Ok fallbackApprovalPolicies
@@ -1970,23 +1986,23 @@ module PromotionSet =
             }
 
         /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
-        member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
+        member private this.ResolveConflictWithModel(stepId, conflictNumber, repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
             task {
                 let modelProvider = this.GetConflictResolutionModelProvider()
                 let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
 
                 match baseTextResult with
-                | Error _ -> return Error()
+                | Error _ -> return Error(ModelResolutionFailed stepId)
                 | Ok baseTextOption ->
                     let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, metadata.CorrelationId)
 
                     match oursTextResult with
-                    | Error _ -> return Error()
+                    | Error _ -> return Error(ModelResolutionFailed stepId)
                     | Ok oursTextOption ->
                         let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, metadata.CorrelationId)
 
                         match theirsTextResult with
-                        | Error _ -> return Error()
+                        | Error _ -> return Error(ModelResolutionFailed stepId)
                         | Ok theirsTextOption ->
                             let request: ConflictResolutionModelRequest =
                                 {
@@ -1996,11 +2012,21 @@ module PromotionSet =
                                     TheirsContent = theirsTextOption
                                 }
 
-                            let! modelResponseResult = modelProvider.SuggestResolution request
+                            let! modelResponseResult =
+                                task {
+                                    try
+                                        return! modelProvider.SuggestResolution request
+                                    with
+                                    | :? OperationCanceledException as cancelled -> return raise cancelled
+                                    | ex -> return Error ex.Message
+                                }
 
-                            match modelResponseResult with
-                            | Error _ -> return Error()
-                            | Ok modelResponse ->
+                            match modelResponseResult, modelProvider with
+                            | Error _, (:? NullConflictResolutionModelProvider as unavailable) when unavailable.MissingApiKeyEnvVar ->
+                                return Error(ModelApiKeyEnvVarMissing stepId)
+                            | Error message, _ when isModelInputTooLong message -> return Error(ModelInputTooLong(stepId, conflictNumber))
+                            | Error _, _ -> return Error(ModelResolutionFailed stepId)
+                            | Ok modelResponse, _ ->
                                 let modelResolutionSummary =
                                     match modelResponse.Explanation with
                                     | Option.Some explanation when not <| String.IsNullOrWhiteSpace explanation -> explanation
@@ -2019,7 +2045,7 @@ module PromotionSet =
                                         |> Option.map ConflictProposal.Text
 
                                 match proposal with
-                                | Option.None -> return Error()
+                                | Option.None -> return Error(ModelResolutionFailed stepId)
                                 | Some value ->
                                     return
                                         Ok
@@ -2407,7 +2433,8 @@ module PromotionSet =
                                         rejectedPaths.Add(normalizeFilePath decision.FilePath) |> ignore
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
-                                let conflictsNeedingProposal = ResizeArray<StepConflictFile>()
+                                // Keep the one-based position in the complete inspection inventory, before filtering manual decisions.
+                                let conflictsNeedingProposal = ResizeArray<int * StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
                                 let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
@@ -2453,12 +2480,12 @@ module PromotionSet =
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath) |> ignore
 
-                                                conflictsNeedingProposal.Add(conflictFile)
+                                                conflictsNeedingProposal.Add(conflictIndex + 1, conflictFile)
                                     else
                                         unresolvedConflicts.Add(conflictFile)
 
                                         if not conflictFile.IsBinary then
-                                            conflictsNeedingProposal.Add(conflictFile)
+                                            conflictsNeedingProposal.Add(conflictIndex + 1, conflictFile)
 
                                     conflictIndex <- conflictIndex + 1
 
@@ -2485,7 +2512,7 @@ module PromotionSet =
                                         let mutable proposalIndex = 0
 
                                         while proposalIndex < conflictsNeedingProposal.Count && blockedReason.IsNone do
-                                            let conflictFile = conflictsNeedingProposal[proposalIndex]
+                                            let conflictNumber, conflictFile = conflictsNeedingProposal[proposalIndex]
 
                                             let save bytes =
                                                 task {
@@ -2493,11 +2520,7 @@ module PromotionSet =
                                                     return result |> Result.mapError ignore
                                                 }
 
-                                            let suggest () =
-                                                task {
-                                                    let! result = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
-                                                    return result |> Result.mapError (fun () -> ModelResolutionFailed step.StepId)
-                                                }
+                                            let suggest () = this.ResolveConflictWithModel(step.StepId, conflictNumber, repositoryDto, conflictFile, metadata)
 
                                             match!
                                                 resolveProposal

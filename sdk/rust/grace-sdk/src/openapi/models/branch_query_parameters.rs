@@ -11,7 +11,7 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// BranchQueryParameters : Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.
+/// BranchQueryParameters : Branch selection and the ReferenceId used by Reference lookup and materialization.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BranchQueryParameters {
     /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
@@ -36,15 +36,12 @@ pub struct BranchQueryParameters {
     pub branch_id: Option<uuid::Uuid>,
     #[serde(rename = "BranchName", skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
-    /// Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-    #[serde(rename = "Sha256Hash", skip_serializing_if = "Option::is_none")]
-    pub sha256_hash: Option<String>,
     #[serde(rename = "ReferenceId", skip_serializing_if = "Option::is_none")]
     pub reference_id: Option<uuid::Uuid>,
 }
 
 impl BranchQueryParameters {
-    /// Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to select anything. Version lookup by hash uses BranchHashQueryParameters.
+    /// Branch selection and the ReferenceId used by Reference lookup and materialization.
     pub fn new() -> BranchQueryParameters {
         BranchQueryParameters {
             correlation_id: None,
@@ -57,7 +54,6 @@ impl BranchQueryParameters {
             repository_name: None,
             branch_id: None,
             branch_name: None,
-            sha256_hash: None,
             reference_id: None,
         }
     }

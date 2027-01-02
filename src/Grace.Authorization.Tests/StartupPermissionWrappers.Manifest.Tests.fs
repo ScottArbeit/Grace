@@ -51,6 +51,13 @@ type StartupPermissionWrapperManifestTests() =
             "POST", "/authorize/remove-path-permission", "Access.RemovePathPermission", Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
             "POST", "/authorize/list-path-permissions", "Access.ListPathPermissions", Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
             "POST", "/cache/prepareDirectoryVersionZip", "Cache.PrepareDirectoryVersionZip", Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+            "POST", "/promotion-set/get", "PromotionSet.Get", Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+            "POST", "/promotion-set/get-events", "PromotionSet.GetEvents", Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+            "POST", "/promotion-set/update-input-promotions", "PromotionSet.UpdateInputPromotions", Authorized(Operation.BranchWrite, ResourceKind.Branch)
+            "POST", "/promotion-set/recompute", "PromotionSet.Recompute", Authorized(Operation.BranchWrite, ResourceKind.Branch)
+            "POST", "/promotion-set/apply", "PromotionSet.Apply", Authorized(Operation.BranchWrite, ResourceKind.Branch)
+            "POST", "/promotion-set/%O/resolve-conflicts", "PromotionSet.ResolveConflicts", Authorized(Operation.BranchWrite, ResourceKind.Branch)
+            "POST", "/promotion-set/delete", "PromotionSet.Delete", Authorized(Operation.BranchWrite, ResourceKind.Branch)
             "GET",
             "/usage/storage",
             "StorageUsage.GetStorage",
@@ -292,7 +299,7 @@ type StartupPermissionWrapperManifestTests() =
         // makes checks of its own, compared separately below.
         let resolverRegex =
             Regex(
-                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|\\w+Resources?FromContext"
+                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|resolvePolicyForManage|\\w+Resources?FromContext"
                 + "|(?<=StorageAuthorizationResources\\.)\\w+Resources?|contentBlockDownloadResource|pathResource)\\b"
             )
 
