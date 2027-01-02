@@ -117,6 +117,22 @@ type UnreadableDirectoryVersionServerTests() =
             return body
         }
 
+    /// Sends one request about one PromotionSet, and never repeats it. This is outside the test's `task` because F# can't
+    /// compile a constrained generic function inside one statically.
+    let postToSetAsync
+        (repositoryId: RepositoryId, promotionSetId: PromotionSetId)
+        (name: string)
+        (route: string)
+        (parameters: #Parameters.PromotionSet.PromotionSetParameters)
+        (expected: HttpStatusCode)
+        =
+        parameters.OwnerId <- ownerId
+        parameters.OrganizationId <- organizationId
+        parameters.RepositoryId <- string repositoryId
+        parameters.PromotionSetId <- string promotionSetId
+        parameters.CorrelationId <- generateCorrelationId ()
+        requireStatusAsync expected name (Client.PostAsync(route, createJsonContent parameters))
+
     /// A grandchild of a saved tree can't be read. The three routes and the CLI must report errors, and no size may be
     /// stored. Once the record is readable, the same requests return the whole tree and its whole size.
     [<Test; NonParallelizable>]
@@ -327,30 +343,25 @@ type UnreadableDirectoryVersionServerTests() =
                 let! readable = withStateAsync repositoryId copies[unreadable] (Some(JsonValue.Create "This state can't be read."))
                 let promotionSetId = Guid.NewGuid()
 
-                /// Names this test's PromotionSet in one request.
-                let scope (parameters: #Parameters.PromotionSet.PromotionSetParameters) =
-                    parameters.OwnerId <- ownerId
-                    parameters.OrganizationId <- organizationId
-                    parameters.RepositoryId <- repository
-                    parameters.PromotionSetId <- string promotionSetId
-                    parameters.CorrelationId <- generateCorrelationId ()
-                    parameters
+                let set = repositoryId, promotionSetId
 
-                /// Sends one request and never repeats it.
-                let post name (route: string) parameters expected =
-                    requireStatusAsync expected name (Client.PostAsync(route, createJsonContent (scope parameters)))
-
-                let apply name expected = post name "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) expected
+                let apply name expected = postToSetAsync set name "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) expected
 
                 let getSetAsync () =
                     task {
-                        let! body = post "get" "/promotion-set/get" (Parameters.PromotionSet.GetPromotionSetParameters()) HttpStatusCode.OK
+                        let! body = postToSetAsync set "get" "/promotion-set/get" (Parameters.PromotionSet.GetPromotionSetParameters()) HttpStatusCode.OK
                         return (deserialize<GraceReturnValue<PromotionSetDto>> body).ReturnValue
                     }
 
                 let getEventsAsync () =
                     task {
-                        let! body = post "get-events" "/promotion-set/get-events" (Parameters.PromotionSet.GetPromotionSetEventsParameters()) HttpStatusCode.OK
+                        let! body =
+                            postToSetAsync
+                                set
+                                "get-events"
+                                "/promotion-set/get-events"
+                                (Parameters.PromotionSet.GetPromotionSetEventsParameters())
+                                HttpStatusCode.OK
 
                         return
                             (deserialize<GraceReturnValue<PromotionSetEvent array>> body).ReturnValue
@@ -360,7 +371,8 @@ type UnreadableDirectoryVersionServerTests() =
                 let! directoriesBefore = storedDirectoryVersionIdsAsync repositoryId
 
                 let! _ =
-                    post
+                    postToSetAsync
+                        set
                         "create"
                         "/promotion-set/create"
                         (Parameters.PromotionSet.CreatePromotionSetParameters(TargetBranchId = string receiving.BranchId))
@@ -369,7 +381,8 @@ type UnreadableDirectoryVersionServerTests() =
                 let pointer = { BranchId = submitted.BranchId; ReferenceId = copies[promotionId]; DirectoryVersionId = copies[status.RootDirectoryId] }
 
                 let! submitBody =
-                    post
+                    postToSetAsync
+                        set
                         "update-input-promotions"
                         "/promotion-set/update-input-promotions"
                         (Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(PromotionPointers = [ pointer ]))
