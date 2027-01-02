@@ -22,6 +22,7 @@ open Grace.Types.Reference
 open Grace.Types.Common
 open Spectre.Console
 open Spectre.Console.Json
+open Spectre.Console.Rendering
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
