@@ -271,11 +271,11 @@ module EndpointAuthorizationManifest =
                         Authorized(RepositoryAdmin, Repository)
                         Authorized(RepositoryWrite, Repository)
                     ])
-            endpoint "POST" "/reminder/delete" Authenticated
-            endpoint "POST" "/reminder/get" Authenticated
-            endpoint "POST" "/reminder/list" Authenticated
-            endpoint "POST" "/reminder/reschedule" Authenticated
-            endpoint "POST" "/reminder/updateTime" Authenticated
+            endpoint "POST" "/reminder/delete" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/reminder/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/reminder/list" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/reminder/reschedule" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/reminder/updateTime" (Authorized(RepositoryAdmin, Repository))
             endpoint
                 "POST"
                 "/repository/create"

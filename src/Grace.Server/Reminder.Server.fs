@@ -270,6 +270,14 @@ module Reminder =
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
+    /// Use the same Repository that the route permission check used. Return None for a different Repository.
+    let private getRepositoryReminder (context: HttpContext) reminderId correlationId =
+        task {
+            let repositoryId = (getGraceIds context).RepositoryId
+            let! reminder = getReminderById reminderId correlationId
+            return reminder |> Option.filter (fun stored -> stored.RepositoryId = repositoryId)
+        }
+
     /// Gets a specific reminder by its ID.
     let Get: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -286,7 +294,7 @@ module Reminder =
                         task {
                             let correlationId = getCorrelationId context
                             let reminderId = Guid.Parse(parameters.ReminderId)
-                            let! reminderOption = getReminderById reminderId correlationId
+                            let! reminderOption = getRepositoryReminder context reminderId correlationId
 
                             return
                                 match reminderOption with
@@ -344,12 +352,13 @@ module Reminder =
                         task {
                             let correlationId = getCorrelationId context
                             let reminderId = Guid.Parse(parameters.ReminderId)
-                            let! result = deleteReminder reminderId correlationId
+                            let! reminder = getRepositoryReminder context reminderId correlationId
 
-                            return
-                                match result with
-                                | Ok() -> Ok "Reminder deleted successfully."
-                                | Error msg -> Error msg
+                            match reminder with
+                            | None -> return Error "Reminder not found."
+                            | Some _ ->
+                                let! result = deleteReminder reminderId correlationId
+                                return result |> Result.map (fun () -> "Reminder deleted successfully.")
                         }
 
                     let! parameters = context |> parse<DeleteReminderParameters>
@@ -412,7 +421,7 @@ module Reminder =
 
                             if parseResult.Success then
                                 let newFireTime = parseResult.Value
-                                let! reminderOption = getReminderById reminderId correlationId
+                                let! reminderOption = getRepositoryReminder context reminderId correlationId
 
                                 match reminderOption with
                                 | Some existingReminder ->
@@ -511,7 +520,7 @@ module Reminder =
                             match parseDuration parameters.After with
                             | Some duration ->
                                 let newFireTime = getCurrentInstant () + duration
-                                let! reminderOption = getReminderById reminderId correlationId
+                                let! reminderOption = getRepositoryReminder context reminderId correlationId
 
                                 match reminderOption with
                                 | Some existingReminder ->
