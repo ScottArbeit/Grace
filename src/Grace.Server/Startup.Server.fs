@@ -2047,18 +2047,19 @@ module Application =
                     [
                         POST
                             [
-                                route "/list" Reminder.List
+                                route "/list" (composeHandlers requireRepositoryRead Reminder.List)
                                 |> addMetadata typeof<Reminder.ListRemindersParameters>
 
-                                route "/get" Reminder.Get |> addMetadata typeof<Reminder.GetReminderParameters>
+                                route "/get" (composeHandlers requireRepositoryRead Reminder.Get)
+                                |> addMetadata typeof<Reminder.GetReminderParameters>
 
-                                route "/delete" Reminder.Delete
+                                route "/delete" (composeHandlers requireRepositoryAdmin Reminder.Delete)
                                 |> addMetadata typeof<Reminder.DeleteReminderParameters>
 
-                                route "/updateTime" Reminder.UpdateTime
+                                route "/updateTime" (composeHandlers requireRepositoryAdmin Reminder.UpdateTime)
                                 |> addMetadata typeof<Reminder.UpdateReminderTimeParameters>
 
-                                route "/reschedule" Reminder.Reschedule
+                                route "/reschedule" (composeHandlers requireRepositoryAdmin Reminder.Reschedule)
                                 |> addMetadata typeof<Reminder.RescheduleReminderParameters>
 
                                 route "/create" (composeHandlers requireRepositoryWriteOrAdmin Reminder.Create)

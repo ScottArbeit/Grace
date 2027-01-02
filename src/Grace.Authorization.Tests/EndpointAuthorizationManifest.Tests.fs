@@ -1352,6 +1352,19 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (writeOrAdmin Operation.RepositoryAdmin Operation.RepositoryWrite ResourceKind.Repository)
 
+    /// Checks the Repository permissions agreed for reading and managing reminders.
+    [<Test>]
+    member _.ReminderRoutesRequireRepositoryPermissions() =
+        [ "POST", "/reminder/list"; "POST", "/reminder/get" ]
+        |> assertRoutesUseSecurity (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+
+        [
+            "POST", "/reminder/delete"
+            "POST", "/reminder/updateTime"
+            "POST", "/reminder/reschedule"
+        ]
+        |> assertRoutesUseSecurity (Authorized(Operation.RepositoryAdmin, ResourceKind.Repository))
+
     /// Verifies that branch annotate requires branch read and path read.
     [<Test>]
     member _.BranchAnnotateRequiresBranchReadAndPathRead() =
