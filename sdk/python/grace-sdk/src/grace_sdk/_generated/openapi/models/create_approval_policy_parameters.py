@@ -35,7 +35,7 @@ class CreateApprovalPolicyParameters(BaseModel):
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     organization_id: Optional[UUID] = Field(default=None, alias="OrganizationId")
     organization_name: Optional[StrictStr] = Field(default=None, alias="OrganizationName")
-    repository_id: Optional[UUID] = Field(default=None, alias="RepositoryId")
+    repository_id: UUID = Field(alias="RepositoryId")
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     target_branch_id: Optional[UUID] = Field(default=None, alias="TargetBranchId")
     approval_policy_id: Optional[UUID] = Field(default=None, alias="ApprovalPolicyId")

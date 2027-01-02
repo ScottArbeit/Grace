@@ -3132,8 +3132,11 @@ type SharedGraceServerRestartScenarios() =
             let! preparedAgentSession = AgentSessionRestartScenario.prepareAsync ()
             agentSessionContext <- Some preparedAgentSession
 
-            let! preparedApproval = ApprovalRestartScenario.prepareAsync ()
+            let! receiving, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+            let! preparedApproval = ApprovalRestartScenario.prepareAsync (string receiving.BranchId) promotionSetId
             approvalContext <- Some preparedApproval
+            let! _, unprotected = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+            let! _ = EventingIntegrationHelpers.applyVisiblePromotionSetAsync unprotected
 
             let! preparedWebhook = WebhookRestartScenario.prepareAsync ()
             webhookContext <- Some preparedWebhook
@@ -3262,9 +3265,9 @@ type SharedGraceServerRestartScenarios() =
     member _.ActiveAgentSessionsAreProcessLocalAcrossRestart() =
         AgentSessionRestartScenario.verifyAfterRestartAsync (requireContext "Agent Session" agentSessionContext)
 
-    /// Verifies Approval policies are lost while generated requests remain actor-backed across the shared restart.
+    /// Verifies Approval policies and generated requests survive across the shared restart.
     [<Test>]
-    member _.ApprovalPolicyStoreIsProcessLocalWhileGeneratedRequestsRemainActorBackedAcrossRestart() =
+    member _.ApprovalPoliciesAndRequestsSurviveRestartAndApplyStillRequiresApproval() =
         ApprovalRestartScenario.verifyAfterRestartAsync (requireContext "Approval" approvalContext)
 
     /// Verifies Webhook rules survive the shared restart and deliveries remain process-local.

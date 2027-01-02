@@ -29,15 +29,11 @@
         BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
     BranchQueryParameters:
       description: >-
-        Branch selection plus the shared Sha256Hash and ReferenceId fields. Whether a route reads these fields depends
-        on the route: ID-only routes such as /branch/get and /branch/getReference accept Sha256Hash but never use it to
-        select anything. Version lookup by hash uses BranchHashQueryParameters.
+        Branch selection and the ReferenceId used by Reference lookup and materialization.
       allOf:
         - $ref: '#/BranchParameters'
         - type: object
           properties:
-            Sha256Hash:
-              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Sha256HashOptionalPrefix'
             ReferenceId:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
     BranchHashQueryParameters:
@@ -52,6 +48,8 @@
         - $ref: '#/BranchQueryParameters'
         - type: object
           properties:
+            Sha256Hash:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Sha256HashOptionalPrefix'
             Blake3Hash:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Blake3HashOptionalPrefix'
     CreateBranchParameters:
@@ -179,8 +177,7 @@
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
     GetReferenceParameters:
       description: >-
-        Parameters for the /branch/getReference endpoint, which selects one Reference by ReferenceId only. The
-        inherited Sha256Hash field is accepted for client compatibility but is not read. To look up a version by
+        Selects one Reference by ReferenceId. To look up a version by
         SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
       allOf:
         - $ref: '#/BranchQueryParameters'
@@ -188,8 +185,7 @@
       description: >-
         Selects a branch root whose ordered Reference boundary accompanies Connect materialization. The route selects by
         DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, it selects the later of the latest
-        Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. The
-        inherited Sha256Hash field is accepted for client compatibility but is not read.
+        Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
       allOf:
         - $ref: '#/BranchQueryParameters'
         - type: object
@@ -235,9 +231,6 @@
         - $ref: '#/BranchParameters'
         - type: object
           properties:
-            FullSha:
-              type: boolean
-              example: false
             MaxCount:
               type: integer
               format: int32
@@ -309,7 +302,7 @@
     GetBranchParameters:
       description: >-
         Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or
-        BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client
+        BranchName only. ReferenceId and IncludeDeleted are accepted for client
         compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion,
         /branch/listContents, or /branch/getRecursiveSize.
       allOf:

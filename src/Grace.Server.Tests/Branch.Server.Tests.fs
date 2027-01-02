@@ -3925,13 +3925,13 @@ type BranchServer() =
                     $"{exportName} BranchHashQueryParameters must declare Blake3Hash."
                 )
 
-                let queryAllOf = blockAt schemas [ "    BranchQueryParameters:"; "      allOf:" ]
+                let hashProperties = blockUnder hashAllOf "          properties:"
+                Assert.That(hasLine hashProperties "            Sha256Hash:", Is.True, $"{exportName} must support SHA-256 lookup.")
 
-                Assert.That(
-                    hasLine (blockUnder queryAllOf "          properties:") "            Sha256Hash:",
-                    Is.True,
-                    $"{exportName} BranchQueryParameters must declare Sha256Hash."
-                )
+                let queryAllOf = blockAt schemas [ "    BranchQueryParameters:"; "      allOf:" ]
+                let queryProperties = blockUnder queryAllOf "          properties:"
+                Assert.That(hasLine queryProperties "            ReferenceId:", Is.True, $"{exportName} must keep ReferenceId.")
+                Assert.That(hasLine queryProperties "            Sha256Hash:", Is.False, $"{exportName} must omit SHA-256 on ID-only requests.")
 
             use routeClassification = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(openApiRoot, "RouteClassification.json")))
 

@@ -72,5 +72,3 @@ module Reminder =
         member val public ReminderType = String.Empty with get, set
         /// When the reminder should fire (ISO8601 format).
         member val public FireAt = String.Empty with get, set
-        /// Optional JSON payload for the reminder state.
-        member val public StateJson = String.Empty with get, set

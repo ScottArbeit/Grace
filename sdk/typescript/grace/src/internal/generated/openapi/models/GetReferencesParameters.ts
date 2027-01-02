@@ -81,12 +81,6 @@ export interface GetReferencesParameters {
     BranchName?: string;
     /**
      *
-     * @type {boolean}
-     * @memberof GetReferencesParameters
-     */
-    FullSha?: boolean;
-    /**
-     *
      * @type {number}
      * @memberof GetReferencesParameters
      */
@@ -126,7 +120,6 @@ export function GetReferencesParametersFromJSONTyped(json: any, ignoreDiscrimina
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
-        'FullSha': json['FullSha'] == null ? undefined : json['FullSha'],
         'MaxCount': json['MaxCount'] == null ? undefined : json['MaxCount'],
         'TagName': json['TagName'] == null ? undefined : json['TagName'],
     };
@@ -153,7 +146,6 @@ export function GetReferencesParametersToJSONTyped(value?: GetReferencesParamete
         'RepositoryName': value['RepositoryName'],
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
-        'FullSha': value['FullSha'],
         'MaxCount': value['MaxCount'],
         'TagName': value['TagName'],
     };

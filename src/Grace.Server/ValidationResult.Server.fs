@@ -25,17 +25,6 @@ module ValidationResult =
     /// Validates is valid steps computation attempt inputs before server processing continues.
     let internal isValidStepsComputationAttempt (stepsComputationAttempt: int) = stepsComputationAttempt > 0
 
-    /// Reads the authenticated principal name for validation-result audit metadata.
-    let private getPrincipal (context: HttpContext) =
-        if
-            isNull context.User
-            || isNull context.User.Identity
-            || String.IsNullOrWhiteSpace(context.User.Identity.Name)
-        then
-            Grace.Shared.Constants.GraceSystemUser
-        else
-            context.User.Identity.Name
-
     /// Accepts absent validation scope identifiers while rejecting malformed non-empty GUID values.
     let private parseOptionalGuid (rawValue: string) = if String.IsNullOrWhiteSpace(rawValue) then None else Some(Guid.Parse(rawValue))
 
@@ -141,14 +130,13 @@ module ValidationResult =
                             ValidationName = parameters.ValidationName
                             ValidationVersion = parameters.ValidationVersion
                             Output = { Status = validationStatus; Summary = parameters.Summary; ArtifactIds = artifactIds }
-                            OnBehalfOf = [ UserId(getPrincipal context) ]
                             CreatedAt = getCurrentInstant ()
                         }
 
                     let actorProxy = ValidationResult.CreateActorProxy validationResultId graceIds.RepositoryId correlationId
                     let metadata = createMetadata context
 
-                    let! handleResult = actorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata
+                    let! handleResult = actorProxy.Handle (Attribution.recordValidationResult context.User validationResultDto) metadata
 
                     match handleResult with
                     | Error graceError -> return! context |> result400BadRequest graceError

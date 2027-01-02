@@ -572,18 +572,6 @@ module Application =
         let requireBranchWrite: HttpHandler =
             composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext)
 
-        /// Implements approval policy resource from context for the server request pipeline.
-        let approvalPolicyResourceFromContext (context: HttpContext) =
-            task {
-                context.Request.EnableBuffering()
-                let! parameters = context.BindJsonAsync<Approval.ApprovalPolicyParameters>()
-
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
-
-                let scope = ApprovalCommon.scopeFromPolicyParameters parameters
-                return ApprovalCommon.resourceFromApprovalScope scope
-            }
-
         /// Implements approval request list resource from context for the server request pipeline.
         let approvalRequestListResourceFromContext (context: HttpContext) =
             task {
@@ -621,8 +609,7 @@ module Application =
             }
 
         /// Handles the Grace Server require approval policy manage request.
-        let requireApprovalPolicyManage: HttpHandler =
-            AuthorizationMiddleware.requiresPermission Operation.ApprovalPolicyManage approvalPolicyResourceFromContext
+        let requireApprovalPolicyManage: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolvePolicyForManage
 
         /// Handles the Grace Server require approval policy show request.
         let requireApprovalPolicyShow: HttpHandler =

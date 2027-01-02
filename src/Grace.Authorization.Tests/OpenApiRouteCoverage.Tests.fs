@@ -135,9 +135,7 @@ type OpenApiRouteCoverageTests() =
         else
             let name =
                 if matchItem.Groups["single"].Success then
-                    matchItem
-                        .Groups[ "single" ]
-                        .Value.Replace("''", "'")
+                    matchItem.Groups["single"].Value.Replace("''", "'")
                 elif matchItem.Groups["double"].Success then
                     matchItem.Groups["double"].Value
                 else
@@ -145,11 +143,7 @@ type OpenApiRouteCoverageTests() =
 
             let dashWidth = if matchItem.Groups["dash"].Success then 2 else 0
 
-            Some(
-                name,
-                matchItem.Groups["indent"].Value.Length
-                + dashWidth
-            )
+            Some(name, matchItem.Groups["indent"].Value.Length + dashWidth)
 
     /// Returns the lines nested under the line at index.
     let childLines (lines: string array) index =
@@ -157,24 +151,18 @@ type OpenApiRouteCoverageTests() =
 
         let bodyEnd =
             seq { index + 1 .. lines.Length - 1 }
-            |> Seq.tryFind (fun i ->
-                not (String.IsNullOrWhiteSpace lines[i])
-                && indentOf lines[i] <= indent)
+            |> Seq.tryFind (fun i -> not (String.IsNullOrWhiteSpace lines[i]) && indentOf lines[i] <= indent)
             |> Option.defaultValue lines.Length
 
         lines[index + 1 .. bodyEnd - 1]
 
     /// Returns the body of one bundled components.<section> entry, such as a schema or a response.
     let bundledComponent (lines: string array) (section: string) (name: string) =
-        match lines
-              |> Array.tryFindIndex (fun line -> line = $"  {section}:")
-            with
+        match lines |> Array.tryFindIndex (fun line -> line = $"  {section}:") with
         | None -> None
         | Some sectionIndex ->
             seq { sectionIndex + 1 .. lines.Length - 1 }
-            |> Seq.takeWhile (fun i ->
-                String.IsNullOrWhiteSpace lines[i]
-                || indentOf lines[i] > 2)
+            |> Seq.takeWhile (fun i -> String.IsNullOrWhiteSpace lines[i] || indentOf lines[i] > 2)
             |> Seq.tryFind (fun i -> yamlKey lines[i] = Some(name, 4))
             |> Option.map (childLines lines)
 
@@ -187,9 +175,11 @@ type OpenApiRouteCoverageTests() =
                 let refIndent = matchItem.Groups["indent"].Value.Length
                 let isListItem = matchItem.Groups["dash"].Success
 
-                if matchItem.Success
-                   && ((not isListItem && refIndent = baseIndent)
-                       || (isListItem && refIndent = baseIndent + 2)) then
+                if
+                    matchItem.Success
+                    && ((not isListItem && refIndent = baseIndent)
+                        || (isListItem && refIndent = baseIndent + 2))
+                then
                     Some matchItem.Groups["name"].Value
                 else
                     None)
@@ -207,16 +197,10 @@ type OpenApiRouteCoverageTests() =
                 let nameIndent = snd (yamlKey line).Value + 2
 
                 body[index + 1 ..]
-                |> Array.takeWhile (fun child ->
-                    String.IsNullOrWhiteSpace child
-                    || indentOf child >= nameIndent)
+                |> Array.takeWhile (fun child -> String.IsNullOrWhiteSpace child || indentOf child >= nameIndent)
                 |> Array.choose (fun child ->
                     match yamlKey child with
-                    | Some (name, indent) when
-                        indent = nameIndent
-                        && not (child.TrimStart().StartsWith("- "))
-                        ->
-                        Some name
+                    | Some(name, indent) when indent = nameIndent && not (child.TrimStart().StartsWith("- ")) -> Some name
                     | _ -> None))
             |> Set.ofArray
 
@@ -243,8 +227,7 @@ type OpenApiRouteCoverageTests() =
                 |> Array.tryPick (fun line ->
                     let matchItem = pointerRegex.Match(line)
 
-                    if matchItem.Success
-                       && matchItem.Groups["indent"].Value.Length = currentIndent then
+                    if matchItem.Success && matchItem.Groups["indent"].Value.Length = currentIndent then
                         Some matchItem.Groups["pointer"].Value
                     else
                         None)
@@ -254,11 +237,7 @@ type OpenApiRouteCoverageTests() =
             | Some pointer when not (pointer.StartsWith(prefix, StringComparison.Ordinal)) ->
                 invalidOp $"{location} requestBody $ref '{pointer}' is not a local components.requestBodies pointer."
             | Some pointer ->
-                let name =
-                    pointer
-                        .Substring(prefix.Length)
-                        .Replace("~1", "/")
-                        .Replace("~0", "~")
+                let name = pointer.Substring(prefix.Length).Replace("~1", "/").Replace("~0", "~")
 
                 if visited.Contains name then
                     invalidOp $"{location} requestBody $ref chain has a cycle through '{name}'."
@@ -300,9 +279,7 @@ type OpenApiRouteCoverageTests() =
         bundledComponent lines "schemas" schemaName
         |> Option.bind (fun block ->
             block
-            |> Array.tryFindIndex (fun line ->
-                yamlKey line = Some(propertyName, 8)
-                || yamlKey line = Some(propertyName, 12))
+            |> Array.tryFindIndex (fun line -> yamlKey line = Some(propertyName, 8) || yamlKey line = Some(propertyName, 12))
             |> Option.map (fun index ->
                 childLines block index
                 |> String.concat " "
@@ -310,17 +287,11 @@ type OpenApiRouteCoverageTests() =
 
     /// Reads the JSON types a schema body allows: its own "type" (scalar, flow list, or block list) or a whole-schema $ref's.
     let rec schemaBodyTypes (lines: string array) (body: string array) (baseIndent: int) : Set<string> =
-        let typeIndex =
-            body
-            |> Array.tryFindIndex (fun line -> yamlKey line = Some("type", baseIndent))
+        let typeIndex = body |> Array.tryFindIndex (fun line -> yamlKey line = Some("type", baseIndent))
 
         match typeIndex with
         | Some index ->
-            let inlineValue =
-                body[index]
-                    .Trim()
-                    .Substring("type:".Length)
-                    .Trim()
+            let inlineValue = body[index].Trim().Substring("type:".Length).Trim()
 
             let values =
                 if inlineValue = String.Empty then
@@ -329,17 +300,17 @@ type OpenApiRouteCoverageTests() =
                 else
                     inlineValue.Trim('[', ']').Split(',')
 
-            values
-            |> Array.map (fun value -> value.Trim().Trim('\'', '"'))
-            |> Set.ofArray
+            values |> Array.map (fun value -> value.Trim().Trim('\'', '"')) |> Set.ofArray
         | None ->
             body
             |> Array.tryPick (fun line ->
                 let matchItem = schemaRefRegex.Match(line)
 
-                if matchItem.Success
-                   && not matchItem.Groups["dash"].Success
-                   && matchItem.Groups["indent"].Value.Length = baseIndent then
+                if
+                    matchItem.Success
+                    && not matchItem.Groups["dash"].Success
+                    && matchItem.Groups["indent"].Value.Length = baseIndent
+                then
                     bundledComponent lines "schemas" matchItem.Groups["name"].Value
                     |> Option.map (fun schemaBody -> schemaBodyTypes lines schemaBody 6)
                 else
@@ -358,9 +329,11 @@ type OpenApiRouteCoverageTests() =
         |> Array.tryPick (fun line ->
             let matchItem = schemaRefRegex.Match(line)
 
-            if matchItem.Success
-               && not matchItem.Groups["dash"].Success
-               && matchItem.Groups["indent"].Value.Length = baseIndent then
+            if
+                matchItem.Success
+                && not matchItem.Groups["dash"].Success
+                && matchItem.Groups["indent"].Value.Length = baseIndent
+            then
                 bundledComponent lines "schemas" matchItem.Groups["name"].Value
                 |> Option.map (fun schemaBody -> schemaBody, 6)
             else
@@ -395,8 +368,7 @@ type OpenApiRouteCoverageTests() =
         | JsonValueKind.Null -> types.Contains "null"
         | JsonValueKind.Number ->
             types.Contains "number"
-            || (types.Contains "integer"
-                && fst (element.TryGetInt64()))
+            || (types.Contains "integer" && fst (element.TryGetInt64()))
         | JsonValueKind.Array -> types.Contains "array"
         | JsonValueKind.Object -> types.Contains "object"
         | _ -> false
@@ -406,11 +378,7 @@ type OpenApiRouteCoverageTests() =
         body
         |> Array.tryFindIndex (fun line -> yamlKey line = Some("required", baseIndent))
         |> Option.map (fun index ->
-            let inlineValue =
-                body[index]
-                    .Trim()
-                    .Substring("required:".Length)
-                    .Trim()
+            let inlineValue = body[index].Trim().Substring("required:".Length).Trim()
 
             if inlineValue = String.Empty then
                 childLines body index
@@ -425,11 +393,7 @@ type OpenApiRouteCoverageTests() =
         body
         |> Array.tryFindIndex (fun line -> yamlKey line = Some("enum", baseIndent))
         |> Option.map (fun index ->
-            let inlineValue =
-                body[index]
-                    .Trim()
-                    .Substring("enum:".Length)
-                    .Trim()
+            let inlineValue = body[index].Trim().Substring("enum:".Length).Trim()
 
             if inlineValue = String.Empty then
                 childLines body index
@@ -442,18 +406,14 @@ type OpenApiRouteCoverageTests() =
     let compositionBranches (body: string array) (keyword: string) (baseIndent: int) =
         match childKeyBody body keyword baseIndent with
         | None -> None
-        | Some (listLines, _) ->
+        | Some(listLines, _) ->
             listLines
             |> Array.indexed
-            |> Array.filter (fun (_, line) ->
-                line.TrimStart().StartsWith("- ")
-                && indentOf line = baseIndent + 2)
+            |> Array.filter (fun (_, line) -> line.TrimStart().StartsWith("- ") && indentOf line = baseIndent + 2)
             |> Array.map (fun (index, line) ->
                 let dash = indentOf line
 
-                let itemLine =
-                    String(' ', dash + 2)
-                    + line.TrimStart().Substring(2)
+                let itemLine = String(' ', dash + 2) + line.TrimStart().Substring(2)
 
                 Array.append [| itemLine |] (childLines listLines index), dash + 2)
             |> Some
@@ -468,9 +428,7 @@ type OpenApiRouteCoverageTests() =
             if types.IsEmpty || jsonValueConforms types element then
                 []
             else
-                [
-                    $"{location} is {element.ValueKind}; the schema allows {types}"
-                ]
+                [ $"{location} is {element.ValueKind}; the schema allows {types}" ]
 
         let enumViolations =
             let actual =
@@ -487,13 +445,14 @@ type OpenApiRouteCoverageTests() =
             | _ -> []
 
         let maxItemsViolations =
-            match element.ValueKind,
-                  resolvedBody
-                  |> Array.tryPick (fun line ->
-                      match yamlKey line with
-                      | Some ("maxItems", indent) when indent = resolvedIndent -> Some(int (line.Trim().Substring("maxItems:".Length).Trim()))
-                      | _ -> None)
-                with
+            match
+                element.ValueKind,
+                resolvedBody
+                |> Array.tryPick (fun line ->
+                    match yamlKey line with
+                    | Some("maxItems", indent) when indent = resolvedIndent -> Some(int (line.Trim().Substring("maxItems:".Length).Trim()))
+                    | _ -> None)
+            with
             | JsonValueKind.Array, Some maxItems when element.GetArrayLength() > maxItems ->
                 [
                     $"{location} has {element.GetArrayLength()} items; the schema allows at most {maxItems}"
@@ -553,7 +512,7 @@ type OpenApiRouteCoverageTests() =
                             |> Option.orElse additional
 
                         match propertySchema with
-                        | Some (propertyBody, propertyIndent) ->
+                        | Some(propertyBody, propertyIndent) ->
                             yield! schemaViolations lines propertyBody propertyIndent $"{location}.{property.Name}" property.Value
                         | None when closed -> yield $"{location}.{property.Name} is not allowed; the schema declares additionalProperties: false"
                         | None -> ()
@@ -561,7 +520,7 @@ type OpenApiRouteCoverageTests() =
 
         let arrayViolations =
             match element.ValueKind, childKeyBody resolvedBody "items" resolvedIndent with
-            | JsonValueKind.Array, Some (itemsBody, itemsIndent) ->
+            | JsonValueKind.Array, Some(itemsBody, itemsIndent) ->
                 element.EnumerateArray()
                 |> Seq.indexed
                 |> Seq.collect (fun (index, item) -> schemaViolations lines itemsBody itemsIndent $"{location}[{index}]" item)
@@ -570,9 +529,10 @@ type OpenApiRouteCoverageTests() =
 
         typeViolations
         @ enumViolations
-          @ maxItemsViolations
-            @ compositionViolations
-              @ objectViolations @ arrayViolations
+        @ maxItemsViolations
+        @ compositionViolations
+        @ objectViolations
+        @ arrayViolations
 
     /// Builds the success envelope Branch.Server.fs processQuery returns for a branch query, using Grace's own types,
     /// parameter echo, and serializer options.
@@ -584,7 +544,7 @@ type OpenApiRouteCoverageTests() =
                 .enhance("OrganizationId", Guid.Parse("e35d64a9-b990-44f5-bf02-32ad7d15630c"))
                 .enhance("RepositoryId", Guid.Parse("ab6f35ef-6e01-440b-8f9b-c343a5272095"))
                 .enhance("BranchId", Guid.Parse("de7bf47d-23ae-4599-af68-68a317ea390d"))
-                .enhance ("Path", path)
+                .enhance("Path", path)
 
         JsonSerializer.Serialize(envelope, Constants.JsonSerializerOptions)
 
@@ -606,9 +566,7 @@ type OpenApiRouteCoverageTests() =
 
         let metadataRegex = Regex(@"route ""(?<path>/[A-Za-z]+)""[^\r\n]*\r?\n\s*\|> addMetadata typeof<Branch\.(?<type>[A-Za-z]+)>", RegexOptions.Multiline)
 
-        let branchParameterAssembly =
-            typeof<Grace.Shared.Parameters.Branch.BranchParameters>
-                .Assembly
+        let branchParameterAssembly = typeof<Grace.Shared.Parameters.Branch.BranchParameters>.Assembly
 
         metadataRegex.Matches(text)
         |> Seq.map (fun matchItem ->
@@ -623,10 +581,7 @@ type OpenApiRouteCoverageTests() =
 
     /// Lists the JSON request properties a bound Grace.Shared parameter type accepts.
     let boundPropertyNames (parameterType: Type) =
-        parameterType.GetProperties(
-            Reflection.BindingFlags.Public
-            ||| Reflection.BindingFlags.Instance
-        )
+        parameterType.GetProperties(Reflection.BindingFlags.Public ||| Reflection.BindingFlags.Instance)
         |> Array.filter (fun property -> property.CanWrite)
         |> Array.map (fun property -> property.Name)
         |> Set.ofArray
@@ -644,24 +599,33 @@ type OpenApiRouteCoverageTests() =
                 Path = "/branch/getVersion"
                 OmittedUnreadFields = Map.empty
                 ExportedLegacyUnreadFields =
-                    Map.ofList [ "IncludeDeleted",
-                                 "GetBranchVersionParameters already exported it and Branch.GetVersion never reads it; removing it would break generated client source." ]
+                    Map.ofList
+                        [
+                            "IncludeDeleted",
+                            "GetBranchVersionParameters already exported it and Branch.GetVersion never reads it; removing it would break generated client source."
+                        ]
             }
             {
                 Path = "/branch/listContents"
                 OmittedUnreadFields =
-                    Map.ofList [ "Pattern", neverReadByListContents
-                                 "ShowDirectories", neverReadByListContents
-                                 "ShowFiles", neverReadByListContents ]
+                    Map.ofList
+                        [
+                            "Pattern", neverReadByListContents
+                            "ShowDirectories", neverReadByListContents
+                            "ShowFiles", neverReadByListContents
+                        ]
                 ExportedLegacyUnreadFields = Map.empty
             }
             {
                 Path = "/branch/getRecursiveSize"
                 OmittedUnreadFields =
-                    Map.ofList [ "Pattern", neverReadByRecursiveSize
-                                 "ShowDirectories", neverReadByRecursiveSize
-                                 "ShowFiles", neverReadByRecursiveSize
-                                 "ForceRecompute", "Only Branch.ListContents honors ForceRecompute; Branch.GetRecursiveSize never reads it." ]
+                    Map.ofList
+                        [
+                            "Pattern", neverReadByRecursiveSize
+                            "ShowDirectories", neverReadByRecursiveSize
+                            "ShowFiles", neverReadByRecursiveSize
+                            "ForceRecompute", "Only Branch.ListContents honors ForceRecompute; Branch.GetRecursiveSize never reads it."
+                        ]
                 ExportedLegacyUnreadFields = Map.empty
             }
         ]
@@ -698,8 +662,7 @@ type OpenApiRouteCoverageTests() =
 
         routes
         |> Seq.toList
-        |> List.append [ route "GET" "/metrics"
-                         route "GET" "/notifications" ]
+        |> List.append [ route "GET" "/metrics"; route "GET" "/notifications" ]
 
     /// Gets required string.
     let getRequiredString (parent: JsonElement) (propertyName: string) =
@@ -714,15 +677,10 @@ type OpenApiRouteCoverageTests() =
     let routeClassificationGroups () =
         use document = JsonDocument.Parse(File.ReadAllText(routeClassificationRegistryPath))
 
-        document
-            .RootElement
-            .GetProperty("classifications")
-            .EnumerateArray()
+        document.RootElement.GetProperty("classifications").EnumerateArray()
         |> Seq.map (fun classificationElement ->
             let traceIds =
-                classificationElement
-                    .GetProperty("traceIds")
-                    .EnumerateArray()
+                classificationElement.GetProperty("traceIds").EnumerateArray()
                 |> Seq.map (fun traceIdElement ->
                     let traceId = traceIdElement.GetString()
 
@@ -733,9 +691,7 @@ type OpenApiRouteCoverageTests() =
                 |> Seq.toList
 
             let routes =
-                classificationElement
-                    .GetProperty("routes")
-                    .EnumerateArray()
+                classificationElement.GetProperty("routes").EnumerateArray()
                 |> Seq.map (fun routeElement -> { Method = getRequiredString routeElement "method"; Path = getRequiredString routeElement "path" })
                 |> Seq.toList
 
@@ -751,9 +707,7 @@ type OpenApiRouteCoverageTests() =
     let assertRouteSecurity method_ path (expectedSecurity: EndpointSecurity) =
         let matchingDefinitions =
             definitions
-            |> List.filter (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
 
         match matchingDefinitions with
         | [ definition ] ->
@@ -788,21 +742,14 @@ type OpenApiRouteCoverageTests() =
         let missing = expectedStorageRoutes - openApiPaths ()
 
         if missing.Count > 0 then
-            let missingText =
-                missing
-                |> Seq.sort
-                |> String.concat Environment.NewLine
+            let missingText = missing |> Seq.sort |> String.concat Environment.NewLine
 
             Assert.Fail($"OpenAPI is missing ADR-0001 storage routes:{Environment.NewLine}{missingText}")
 
     /// Verifies that bundled OpenAPI branch request schemas remain unique under components schemas.
     [<Test>]
     member _.BundledOpenApiBranchRequestSchemasRemainUniqueUnderComponentsSchemas() =
-        for artifactPath in
-            [
-                openApiBundlePath
-                openApiProjectionPath
-            ] do
+        for artifactPath in [ openApiBundlePath; openApiProjectionPath ] do
             assertBundledSchemaIsUnique artifactPath "GetReferencesParameters"
             assertBundledSchemaIsUnique artifactPath "AnnotateParameters"
 
@@ -820,11 +767,7 @@ type OpenApiRouteCoverageTests() =
             Assert.That(openApiPaths().Contains path, Is.True, $"Main.OpenAPI.yaml must publish POST {path}.")
             Assert.That(nonPublicRoutes.Contains(route "POST" path), Is.False, $"POST {path} must not stay classified as non-public.")
 
-            for artifactPath in
-                [
-                    openApiBundlePath
-                    openApiProjectionPath
-                ] do
+            for artifactPath in [ openApiBundlePath; openApiProjectionPath ] do
                 Assert.That(File.ReadAllLines(artifactPath), Does.Contain($"  {path}:"), $"{Path.GetFileName artifactPath} must export POST {path}.")
 
     /// Verifies that each exported hash lookup request schema carries both hash locators and only fields its route reads.
@@ -832,11 +775,7 @@ type OpenApiRouteCoverageTests() =
     member _.BranchHashLookupRequestSchemasMatchTheParametersTheRoutesBind() =
         let boundTypes = startupBranchRequestTypes ()
 
-        for artifactPath in
-            [
-                openApiBundlePath
-                openApiProjectionPath
-            ] do
+        for artifactPath in [ openApiBundlePath; openApiProjectionPath ] do
             let lines = File.ReadAllLines(artifactPath)
             let artifact = Path.GetFileName artifactPath
 
@@ -853,12 +792,7 @@ type OpenApiRouteCoverageTests() =
                 | None, _
                 | _, None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
                 | Some schemaName, Some exported ->
-                    for locator in
-                        [
-                            "Sha256Hash"
-                            "Blake3Hash"
-                            "ReferenceId"
-                        ] do
+                    for locator in [ "Sha256Hash"; "Blake3Hash"; "ReferenceId" ] do
                         Assert.That(bound, Does.Contain(locator), $"POST {path} must bind {locator}.")
                         Assert.That(exported, Does.Contain(locator), $"{artifact} {schemaName} must export {locator} for POST {path}.")
 
@@ -868,10 +802,7 @@ type OpenApiRouteCoverageTests() =
                         $"{artifact} {schemaName} exports fields POST {path} does not bind; a generated client would send ignored input."
                     )
 
-                    let omitted =
-                        lookupRoute.OmittedUnreadFields
-                        |> Map.keys
-                        |> Set.ofSeq
+                    let omitted = lookupRoute.OmittedUnreadFields |> Map.keys |> Set.ofSeq
 
                     Assert.That(
                         bound - exported,
@@ -879,7 +810,7 @@ type OpenApiRouteCoverageTests() =
                         $"{artifact} {schemaName} must export every field POST {path} binds except the deliberately omitted unread fields ({describe lookupRoute.OmittedUnreadFields})."
                     )
 
-                    for KeyValue (field, reason) in lookupRoute.ExportedLegacyUnreadFields do
+                    for KeyValue(field, reason) in lookupRoute.ExportedLegacyUnreadFields do
                         Assert.That(bound, Does.Contain(field), $"POST {path} must still bind legacy field {field} ({reason}).")
                         Assert.That(exported, Does.Contain(field), $"{artifact} {schemaName} must keep legacy field {field} ({reason}).")
 
@@ -892,16 +823,12 @@ type OpenApiRouteCoverageTests() =
                                 $"{artifact} {schemaName}.{field} must say POST {path} does not read it ({reason})."
                             )
 
-    /// Verifies that ID-only branch routes keep their inherited SHA-256 field for client compatibility but gain no BLAKE3 locator.
+    /// Verifies that ID-only branch routes exclude both hash locators.
     [<Test>]
-    member _.IdOnlyBranchRoutesKeepInheritedSha256AndGainNoBlake3Locator() =
+    member _.IdOnlyBranchRoutesExcludeHashLocators() =
         let boundTypes = startupBranchRequestTypes ()
 
-        for artifactPath in
-            [
-                openApiBundlePath
-                openApiProjectionPath
-            ] do
+        for artifactPath in [ openApiBundlePath; openApiProjectionPath ] do
             let lines = File.ReadAllLines(artifactPath)
             let artifact = Path.GetFileName artifactPath
 
@@ -916,14 +843,12 @@ type OpenApiRouteCoverageTests() =
                 | None, _
                 | _, None -> Assert.Fail($"{artifact} must declare a JSON request schema for POST {path}.")
                 | Some schemaName, Some exported ->
-                    Assert.That(exported, Does.Contain("Sha256Hash"), $"{artifact} {schemaName} must keep its inherited Sha256Hash for client compatibility.")
+                    Assert.That(exported, Does.Not.Contain("Sha256Hash"), $"{artifact} {schemaName} must not expose a SHA-256 locator.")
+                    Assert.That(boundPropertyNames boundTypes[path], Does.Not.Contain("Sha256Hash"), $"POST {path} must not bind a SHA-256 locator.")
 
-                    let schemaText =
-                        bundledComponent lines "schemas" schemaName
-                        |> Option.map (fun block -> Regex.Replace(String.concat " " block, @"\s+", " "))
-                        |> Option.defaultValue String.Empty
-
-                    Assert.That(schemaText, Does.Contain("not read"), $"{artifact} {schemaName} must say POST {path} does not read its inherited Sha256Hash.")
+                    if path.StartsWith("/branch/getReference", StringComparison.Ordinal) then
+                        Assert.That(exported, Does.Contain("ReferenceId"))
+                        Assert.That(boundPropertyNames boundTypes[path], Does.Contain("ReferenceId"))
 
                     Assert.That(
                         exported,
@@ -1034,23 +959,14 @@ type OpenApiRouteCoverageTests() =
                 serializeBranchQueryEnvelope
                     "/branch/getVersion"
                     versionParameters
-                    (Collections.Generic.List<Guid>(
-                        [
-                            Guid.Parse("1686fe2c-954c-4f7d-b630-8db88ffc5982")
-                        ]
-                    ))
+                    (Collections.Generic.List<Guid>([ Guid.Parse("1686fe2c-954c-4f7d-b630-8db88ffc5982") ]))
                 "/branch/listContents", serializeBranchQueryEnvelope "/branch/listContents" contentsParameters [| activeItem; deletedItem |]
                 "/branch/getRecursiveSize", serializeBranchQueryEnvelope "/branch/getRecursiveSize" sizeParameters 4096L
                 // A ReferenceId that names no Reference reaches the never-created default DirectoryVersionDto when the
                 // storage lookup succeeds (Branch.Server.fs ListContents, DirectoryVersion.Actor.fs
                 // GetRecursiveDirectoryVersions); the schema publishes it as BranchContentsMissingDirectoryVersion.
                 "/branch/listContents",
-                serializeBranchQueryEnvelope
-                    "/branch/listContents"
-                    contentsParameters
-                    [|
-                        Grace.Types.DirectoryVersion.DirectoryVersionDto.Default
-                    |]
+                serializeBranchQueryEnvelope "/branch/listContents" contentsParameters [| Grace.Types.DirectoryVersion.DirectoryVersionDto.Default |]
             ]
 
         /// Builds a never-created DirectoryVersionDto that has picked up one non-default field, which neither the real
@@ -1072,7 +988,7 @@ type OpenApiRouteCoverageTests() =
 
             let returnValue = envelope["ReturnValue"]
             let returnedItem = returnValue[0]
-            let directoryVersion = returnedItem[ "DirectoryVersion" ].AsObject()
+            let directoryVersion = returnedItem["DirectoryVersion"].AsObject()
             directoryVersion.Remove("Size") |> ignore
             envelope.ToJsonString()
 
@@ -1094,23 +1010,9 @@ type OpenApiRouteCoverageTests() =
         use version = JsonDocument.Parse(snd envelopes[0])
         let versionProperties = version.RootElement.GetProperty("Properties")
 
-        Assert.That(
-            versionProperties
-                .GetProperty(
-                    "parameter:IncludeDeleted"
-                )
-                .ValueKind,
-            Is.EqualTo(JsonValueKind.False)
-        )
+        Assert.That(versionProperties.GetProperty("parameter:IncludeDeleted").ValueKind, Is.EqualTo(JsonValueKind.False))
 
-        Assert.That(
-            versionProperties
-                .GetProperty(
-                    "parameter:Principal"
-                )
-                .ValueKind,
-            Is.EqualTo(JsonValueKind.Null)
-        )
+        Assert.That(versionProperties.GetProperty("parameter:Principal").ValueKind, Is.EqualTo(JsonValueKind.Null))
 
         use contents = JsonDocument.Parse(snd envelopes[1])
         let items = contents.RootElement.GetProperty("ReturnValue")
@@ -1133,97 +1035,41 @@ type OpenApiRouteCoverageTests() =
 
         Assert.That(
             has (deleted.GetProperty("DirectoryVersion")) "Size"
-            && deleted
-                .GetProperty("DirectoryVersion")
-                .GetProperty("Size")
-                .GetInt64() = 0L,
+            && deleted.GetProperty("DirectoryVersion").GetProperty("Size").GetInt64() = 0L,
             Is.True,
             "A directory version with Size 0 writes Size as 0."
         )
 
         Assert.That(has (deleted.GetProperty("DirectoryVersion")) "HashesValidated", Is.False, "An unvalidated directory version omits HashesValidated.")
 
-        Assert.That(
-            active.GetProperty("DirectoryVersion").GetProperty(
-                "HashesValidated"
-            )
-                .ValueKind,
-            Is.EqualTo(JsonValueKind.True)
-        )
+        Assert.That(active.GetProperty("DirectoryVersion").GetProperty("HashesValidated").ValueKind, Is.EqualTo(JsonValueKind.True))
 
-        let files =
-            active
-                .GetProperty("DirectoryVersion")
-                .GetProperty("Files")
+        let files = active.GetProperty("DirectoryVersion").GetProperty("Files")
 
         Assert.That(has (files[0]) "IsBinary", Is.False, "A text file omits IsBinary.")
         Assert.That(files[1].GetProperty("IsBinary").ValueKind, Is.EqualTo(JsonValueKind.True), "A binary file writes IsBinary.")
         Assert.That(has (files[2]) "Size", Is.False, "An empty file omits Size.")
 
-        Assert.That(
-            files[3]
-                .GetProperty("RelativeDirectory")
-                .GetString(),
-            Is.EqualTo("."),
-            "A root-level file has RelativeDirectory \".\"."
-        )
+        Assert.That(files[3].GetProperty("RelativeDirectory").GetString(), Is.EqualTo("."), "A root-level file has RelativeDirectory \".\".")
 
-        Assert.That(
-            files[0]
-                .GetProperty("ContentReference")
-                .GetProperty("ReferenceType")
-                .GetString(),
-            Is.EqualTo("wholeFileContent")
-        )
+        Assert.That(files[0].GetProperty("ContentReference").GetProperty("ReferenceType").GetString(), Is.EqualTo("wholeFileContent"))
 
-        Assert.That(
-            files[4]
-                .GetProperty("ContentReference")
-                .GetProperty("ReferenceType")
-                .GetString(),
-            Is.EqualTo("fileManifest")
-        )
+        Assert.That(files[4].GetProperty("ContentReference").GetProperty("ReferenceType").GetString(), Is.EqualTo("fileManifest"))
 
-        Assert.That(
-            files[4].GetProperty(
-                "ContentReference"
-            )
-                .GetProperty(
-                "Manifest"
-            )
-                .ValueKind,
-            Is.EqualTo(JsonValueKind.Object)
-        )
+        Assert.That(files[4].GetProperty("ContentReference").GetProperty("Manifest").ValueKind, Is.EqualTo(JsonValueKind.Object))
 
         use recursiveSize = JsonDocument.Parse(snd envelopes[2])
 
-        Assert.That(
-            recursiveSize
-                .RootElement
-                .GetProperty(
-                    "ReturnValue"
-                )
-                .ValueKind,
-            Is.EqualTo(JsonValueKind.Number)
-        )
+        Assert.That(recursiveSize.RootElement.GetProperty("ReturnValue").ValueKind, Is.EqualTo(JsonValueKind.Number))
 
         use missing = JsonDocument.Parse(snd envelopes[3])
         let missingItems = missing.RootElement.GetProperty("ReturnValue")
-        let missingDirectoryVersion = missingItems[ 0 ].GetProperty("DirectoryVersion")
+        let missingDirectoryVersion = missingItems[0].GetProperty("DirectoryVersion")
         Assert.That(fst (missingDirectoryVersion.TryGetProperty("DirectoryVersionId")), Is.False, "The never-created DirectoryVersion omits its empty id.")
 
-        Assert.That(
-            missingDirectoryVersion
-                .GetProperty("Sha256Hash")
-                .GetString(),
-            Is.EqualTo(String.Empty)
-        )
+        Assert.That(missingDirectoryVersion.GetProperty("Sha256Hash").GetString(), Is.EqualTo(String.Empty))
 
-        for artifactPath in
-            [
-                openApiBundlePath
-                openApiProjectionPath
-            ] do
+        for artifactPath in [ openApiBundlePath; openApiProjectionPath ] do
             let lines = File.ReadAllLines(artifactPath)
             let artifact = Path.GetFileName artifactPath
 
@@ -1234,11 +1080,12 @@ type OpenApiRouteCoverageTests() =
             | Some detailBody ->
                 Assert.That(schemaRequired detailBody 6, Does.Contain("Size"), $"{artifact} BranchContentsDirectoryVersionDetail must require Size.")
 
-                match childKeyBody detailBody "properties" 6
-                      |> Option.bind (fun (properties, indent) -> childKeyBody properties "Size" indent)
-                    with
+                match
+                    childKeyBody detailBody "properties" 6
+                    |> Option.bind (fun (properties, indent) -> childKeyBody properties "Size" indent)
+                with
                 | None -> Assert.Fail($"{artifact} BranchContentsDirectoryVersionDetail must declare Size.")
-                | Some (sizeBody, sizeIndent) ->
+                | Some(sizeBody, sizeIndent) ->
                     let keys = sizeBody |> Array.choose yamlKey
 
                     Assert.That(
@@ -1257,7 +1104,7 @@ type OpenApiRouteCoverageTests() =
                 match
                     bundledSuccessResponseSchemaName lines path
                     |> Option.bind (bundledComponent lines "schemas")
-                    with
+                with
                 | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST {path}.")
                 | Some schemaBody ->
                     use document = JsonDocument.Parse(json)
@@ -1268,7 +1115,7 @@ type OpenApiRouteCoverageTests() =
             match
                 bundledSuccessResponseSchemaName lines "/branch/listContents"
                 |> Option.bind (bundledComponent lines "schemas")
-                with
+            with
             | None -> Assert.Fail($"{artifact} must declare a 200 response schema for POST /branch/listContents.")
             | Some schemaBody ->
                 for description, json in invalidContents do
@@ -1354,16 +1201,12 @@ type OpenApiRouteCoverageTests() =
             startupRoutes
             |> Set.filter (fun route -> not (openApiPaths.Contains(openApiComparablePath route.Path)))
 
-        let missingRegistryClassifications =
-            implementedRoutesAbsentFromOpenApi
-            - registryNonPublicRoutes
+        let missingRegistryClassifications = implementedRoutesAbsentFromOpenApi - registryNonPublicRoutes
 
         if missingRegistryClassifications.Count > 0 then
             failWithRoutes "Implemented non-OpenAPI routes need explicit RouteClassification.json exclusion reasons" missingRegistryClassifications
 
-        let registryRoutesNotImplemented =
-            registryNonPublicRoutes
-            - implementedRoutesAbsentFromOpenApi
+        let registryRoutesNotImplemented = registryNonPublicRoutes - implementedRoutesAbsentFromOpenApi
 
         if registryRoutesNotImplemented.Count > 0 then
             failWithRoutes "RouteClassification.json non-public routes must match implemented non-OpenAPI routes" registryRoutesNotImplemented
@@ -1396,10 +1239,7 @@ type OpenApiRouteCoverageTests() =
         let missingStaleClassifications = staleOpenApiPaths - staleRegistryPaths
 
         if missingStaleClassifications.Count > 0 then
-            let missingText =
-                missingStaleClassifications
-                |> Seq.sort
-                |> String.concat Environment.NewLine
+            let missingText = missingStaleClassifications |> Seq.sort |> String.concat Environment.NewLine
 
             Assert.Fail($"OpenAPI paths not implemented by Startup.Server.fs must be classified as stale:{Environment.NewLine}{missingText}")
 
@@ -1413,9 +1253,7 @@ type OpenApiRouteCoverageTests() =
 
         let debugAdminRoutes =
             groups
-            |> List.collect (fun group ->
-                group.Routes
-                |> List.map (fun route -> group.Classification, route))
+            |> List.collect (fun group -> group.Routes |> List.map (fun route -> group.Classification, route))
             |> List.choose (fun (classification, route) ->
                 if
                     classification = "debugTestOnlyRoute"
@@ -1438,17 +1276,13 @@ type OpenApiRouteCoverageTests() =
     member _.InternalManifestContributionRouteRequiresSystemAdminAndStaysOutOfOpenApi(path: string) =
         let route = route "POST" path
 
-        let classifiedRoutes =
-            routeClassificationGroups ()
-            |> List.collect (fun group -> group.Routes)
+        let classifiedRoutes = routeClassificationGroups () |> List.collect (fun group -> group.Routes)
 
         Assert.That(openApiPaths().Contains route.Path, Is.False, $"{formatRoute route} must stay out of public OpenAPI.")
 
         Assert.That(
             classifiedRoutes
-            |> List.exists (fun candidate ->
-                candidate.Method = route.Method
-                && candidate.Path = route.Path),
+            |> List.exists (fun candidate -> candidate.Method = route.Method && candidate.Path = route.Path),
             Is.True,
             $"{formatRoute route} must retain an explicit non-public classification."
         )

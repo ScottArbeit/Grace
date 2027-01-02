@@ -23,17 +23,6 @@ module ValidationSet =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> ValidationParameters> = 'T -> ValueTask<Result<unit, ValidationSetError>> array
 
-    /// Reads the authenticated principal name for validation-set audit metadata.
-    let private getPrincipal (context: HttpContext) =
-        if
-            isNull context.User
-            || isNull context.User.Identity
-            || String.IsNullOrWhiteSpace(context.User.Identity.Name)
-        then
-            Grace.Shared.Constants.GraceSystemUser
-        else
-            context.User.Identity.Name
-
     /// Treats `new` as an empty validation-set id and otherwise requires a valid GUID.
     let private parseValidationSetIdOrNew (rawValidationSetId: string) =
         if String.IsNullOrWhiteSpace(rawValidationSetId) then
@@ -166,11 +155,10 @@ module ValidationSet =
                                 TargetBranchId = targetBranchId
                                 Rules = parameters.Rules
                                 Validations = parameters.Validations
-                                CreatedBy = UserId(getPrincipal context)
                                 CreatedAt = getCurrentInstant ()
                             }
 
-                        let command = ValidationSetCommand.Create validationSetDto
+                        let command = Attribution.createValidationSet context.User validationSetDto
                         return! processCommand context parameters validations validationSetId command
             }
 

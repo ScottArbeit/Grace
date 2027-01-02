@@ -612,6 +612,20 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events.
         abstract member Handle: command: ApprovalRequestCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestDecisionResult>>
 
+    /// Holds every approval policy of one Repository. The grain key is the RepositoryId.
+    [<Interface>]
+    type IApprovalPoliciesActor =
+        inherit IGrainWithGuidKey
+
+        /// Returns every policy, including disabled and deleted policies. Raises when the saved policies can't be read, so a
+        /// caller can't mistake a failed read for a Repository with no policies.
+        abstract member GetAll: correlationId: CorrelationId -> Task<ApprovalPolicy array>
+
+        /// Saves one change and returns the policy as saved, or None when the Repository has no policy with that ID. Raises
+        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
+        /// is applied again, even over a later change.
+        abstract member Handle: command: ApprovalPolicyCommand -> correlationId: CorrelationId -> Task<ApprovalPolicy option>
+
     /// Holds every webhook rule of one Repository. The grain key is the RepositoryId.
     [<Interface>]
     type IWebhookRulesActor =

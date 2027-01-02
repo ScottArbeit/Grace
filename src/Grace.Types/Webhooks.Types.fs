@@ -280,7 +280,7 @@ module Webhooks =
             }
 
     /// Represents approval policy.
-    [<CLIMutable; GenerateSerializer>]
+    [<CLIMutable>]
     type ApprovalPolicy =
         {
             Class: string
@@ -313,6 +313,16 @@ module Webhooks =
                 CreatedAt = Constants.DefaultTimestamp
                 UpdatedAt = None
             }
+
+    /// Changes one policy in a Repository. Like ApprovalRequest, policies and commands use the Orleans JSON fallback.
+    [<KnownType("GetKnownTypes")>]
+    type ApprovalPolicyCommand =
+        | Create of policy: ApprovalPolicy
+        | Update of policy: ApprovalPolicy
+        | SetStatus of approvalPolicyId: ApprovalPolicyId * status: ApprovalPolicyStatus * updatedAt: Instant
+
+        /// Returns nested cases for serialization.
+        static member GetKnownTypes() = GetKnownTypes<ApprovalPolicyCommand>()
 
     // ApprovalRequestDecision, ApprovalRequest and ApprovalRequestCommand use Grace's Orleans JSON fallback.
     // Without field IDs the generated Orleans codecs and copiers omit every record field and lose the command's case.

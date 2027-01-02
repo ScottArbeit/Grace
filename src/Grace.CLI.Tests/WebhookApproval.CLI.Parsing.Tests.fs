@@ -153,6 +153,16 @@ module WebhookApprovalCommandParsingTests =
             | "evaluate" -> [| "approval"; "policy"; "evaluate"; "--subject"; Guid.NewGuid().ToString() |]
             | other -> [| "approval"; "policy"; other; "--policy"; policyId |]
 
+        let nameOnly = GraceCommand.fullRootCommand.Value.Parse(Array.append args [| "--repository-name"; "other" |])
+
+        nameOnly.Errors
+        |> Seq.exists (fun error -> error.Message.Contains("--repository-id"))
+        |> should equal true
+
+        assertDoesNotParse (Array.append args [| "--repository-id"; Guid.Empty.ToString() |])
+        assertParses (Array.append args [| "--repository-name"; "other" |])
+        let configured = GraceCommand.fullRootCommand.Value.Parse(args)
+        configured.Errors |> should be Empty
         assertParses args
 
         if verb = "create" || verb = "update" then

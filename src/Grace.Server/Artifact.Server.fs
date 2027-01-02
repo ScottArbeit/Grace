@@ -73,27 +73,13 @@ module Artifact =
         else
             ArtifactType.Other rawArtifactType
 
-    /// Reads the authenticated principal name, falling back to the Grace system user for unauthenticated server work.
-    let private getPrincipal (context: HttpContext) =
-        if
-            isNull context.User
-            || isNull context.User.Identity
-            || String.IsNullOrWhiteSpace(context.User.Identity.Name)
-        then
-            Grace.Shared.Constants.GraceSystemUser
-        else
-            context.User.Identity.Name
-
     /// Reads a non-empty GUID query parameter and maps invalid or missing values to the supplied artifact error.
     let private parseGuidQueryParameter (context: HttpContext) (queryParameterName: string) (error: ArtifactError) =
         match context.TryGetQueryStringValue queryParameterName with
         | Some rawValue when not (String.IsNullOrWhiteSpace rawValue) ->
             let mutable parsed = Guid.Empty
 
-            if
-                Guid.TryParse(rawValue, &parsed)
-                && parsed <> Guid.Empty
-            then
+            if Guid.TryParse(rawValue, &parsed) && parsed <> Guid.Empty then
                 Ok parsed
             else
                 Error error
@@ -158,7 +144,6 @@ module Artifact =
                                     Some(Sha256Hash parameters.Sha256)
                             BlobPath = blobPath
                             CreatedAt = createdAt
-                            CreatedBy = UserId(getPrincipal context)
                             WorkItemId =
                                 if String.IsNullOrWhiteSpace parameters.WorkItemId then
                                     None
@@ -169,7 +154,7 @@ module Artifact =
                     let metadata = createMetadata context
                     let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
 
-                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactDto)) metadata with
+                    match! artifactActorProxy.Handle (Attribution.createArtifact context.User artifactDto) metadata with
                     | Error graceError -> return! context |> result400BadRequest graceError
                     | Ok _ ->
                         let response: ArtifactCreateResult = { ArtifactId = artifactId; UploadUri = uploadUri; BlobPath = blobPath }
@@ -181,16 +166,14 @@ module Artifact =
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                 .enhance(nameof ArtifactId, artifactId)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
 
                         return! context |> result200Ok graceReturnValue
                 else
                     let! validationError = validations |> getFirstError
                     let errorMessage = ArtifactError.getErrorMessage (validationError: ArtifactError option)
 
-                    return!
-                        context
-                        |> result400BadRequest (GraceError.Create errorMessage correlationId)
+                    return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
             }
 
     /// Gets a read uri for an artifact.
@@ -243,13 +226,7 @@ module Artifact =
 
     /// Keeps declared bytes and distinct identities attached to verified scope and the non-atomic read window.
     type ArtifactSizeDiagnostic =
-        {
-            Scope: UsageScope
-            DeclaredArtifactBytes: int64
-            DistinctArtifactCount: int64
-            EnumerationStartedAt: Instant
-            EnumerationFinishedAt: Instant
-        }
+        { Scope: UsageScope; DeclaredArtifactBytes: int64; DistinctArtifactCount: int64; EnumerationStartedAt: Instant; EnumerationFinishedAt: Instant }
 
     /// Rejects name selectors and incomplete identifiers before reading repository state.
     let internal validateArtifactSizeDiagnosticParameters (parameters: Grace.Shared.Parameters.Repository.GetRepositoryParameters) =
@@ -262,11 +239,7 @@ module Artifact =
         if isNull (box parameters) then
             Error "A repository scope is required."
         elif
-            [
-                parameters.OwnerName
-                parameters.OrganizationName
-                parameters.RepositoryName
-            ]
+            [ parameters.OwnerName; parameters.OrganizationName; parameters.RepositoryName ]
             |> List.exists (String.IsNullOrEmpty >> not)
         then
             Error "Use explicit owner, organization and repository IDs; name selectors are not supported."
@@ -295,15 +268,15 @@ module Artifact =
         task {
             let repositoryActor = Repository.CreateActorProxy scope.RepositoryId correlationId
 
-            let! repository =
-                (repositoryActor.Get correlationId)
-                    .WaitAsync(token)
+            let! repository = (repositoryActor.Get correlationId).WaitAsync(token)
 
-            if repository.RepositoryId <> scope.RepositoryId
-               || repository.OwnerId <> scope.OwnerId
-               || repository.OrganizationId <> scope.OrganizationId
-               || repository.UpdatedAt.IsNone
-               || repository.DeletedAt.IsSome then
+            if
+                repository.RepositoryId <> scope.RepositoryId
+                || repository.OwnerId <> scope.OwnerId
+                || repository.OrganizationId <> scope.OrganizationId
+                || repository.UpdatedAt.IsNone
+                || repository.DeletedAt.IsSome
+            then
                 raise (InvalidDataException "Repository is missing, deleted or outside the requested scope.")
         }
 
@@ -313,8 +286,7 @@ module Artifact =
         let clusterOptions = context.GetService<IOptions<ClusterOptions>>()
         let artifactActor = Artifact.CreateActorProxy artifactId scope.RepositoryId correlationId
 
-        DefaultDocumentIdProvider(clusterOptions)
-            .GetId(Grace.Actors.Constants.StateName.Artifact, GrainExtensions.GetGrainId artifactActor)
+        DefaultDocumentIdProvider(clusterOptions).GetId(Grace.Actors.Constants.StateName.Artifact, GrainExtensions.GetGrainId artifactActor)
 
     /// Serves a fresh declaration scan after route-level SystemAdmin authorization, without publishing partial quantities.
     /// `POST /admin/artifact-size/diagnose` requires SystemAdmin before parsing and reuses explicit three-ID repository
