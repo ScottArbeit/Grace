@@ -1036,6 +1036,9 @@ module internal LibrarySynchronization =
                             if
                                 change.Item.ItemId = item.ItemId
                                 && item.ItemKind = ItemKind.Directory
+                                // A prepared restore has no live source. Keep its tombstone so capture
+                                // still recognizes pending descendants until the restore completes.
+                                && item.Namespace.IsSome
                                 && change.Item.Tombstone.IsNone
                                 && ancestry items change.Item = operation.ExpectedAncestry
                                 && not (Directory.Exists(fullPath configuration (itemPath items item)))
@@ -1577,7 +1580,16 @@ module internal LibrarySynchronization =
                 |> Array.tryPick (fun (op, _) -> if pathsEqual op.SourcePath source then Some op.Kind else None)
                 |> Option.defaultValue Grace.Types.Common.ItemKind.Directory
 
-            match kind source, kind destination with
+            // The replacement may own a same-named child as well as its parent. Its bytes
+            // stay there. Only the pending path changes; the accepted create publishes later.
+            let ownedChild =
+                rows
+                |> Array.exists (fun (op, _) -> pathsEqual op.SourcePath source && (creationParent op).IsSome)
+                && items
+                   |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
+
+            match (if ownedChild then None else kind source), kind destination with
+            | None, Some _ when ownedChild -> invalidOp "The restored Library child destination is occupied."
             | Some actual, None when actual = expected ->
                 if not (LibraryFilesystem.moveRetainedEntry held expected (path source) (path destination)) then
                     invalidOp "The retained Library entry changed during recovery."
