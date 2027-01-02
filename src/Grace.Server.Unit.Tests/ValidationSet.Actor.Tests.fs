@@ -17,6 +17,69 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
+/// Check the requirements Apply collects across pages and the Pass results that satisfy them.
+[<TestFixture>]
+type ValidationRequirementTests() =
+    /// Final sigma and ordinary sigma match in result names. Keep the newest spelling across pages.
+    [<Test>]
+    member _.ApplyUsesTheSameNameComparisonForRequirementsAndPasses() =
+        let branch = Guid.NewGuid()
+        let promotion = Guid.NewGuid()
+        let check = { Name = "ος"; Version = "V1"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+
+        let older = { ValidationSetDto.Default with TargetBranchId = branch; Validations = [ { check with Name = "ΟΣ"; Version = "v1" } ] }
+
+        let newer = { older with CreatedAt = older.CreatedAt + NodaTime.Duration.FromSeconds(1L); Validations = [ check ] }
+
+        let collect = Grace.Actors.Services.collectRequirements branch
+
+        let requirements = collect (collect [] [ newer ]) [ older ] |> List.map (fun (_, _, v) -> v)
+
+        let result = ValidationResultDto.Default
+
+        let passing =
+            { result with
+                PromotionSetId = Some promotion
+                StepsComputationAttempt = Some 1
+                ValidationName = "ΟΣ"
+                ValidationVersion = "v1"
+                Output = { result.Output with Status = ValidationStatus.Pass }
+            }
+
+        Assert.That(Grace.Actors.Services.remainingValidations promotion 1 requirements [ passing ], Is.Empty)
+        Assert.That(requirements, Is.EqualTo([ check ]))
+        let padded = { passing with ValidationName = " ΟΣ " }
+        Assert.That(Grace.Actors.Services.remainingValidations promotion 1 requirements [ padded ], Is.EqualTo([ check ]))
+
+    /// The Kelvin sign lowercases to k, but a Pass for K cannot satisfy a requirement for K.
+    [<Test>]
+    member _.ApplyKeepsNamesThatNeedSeparatePasses() =
+        let branch = Guid.NewGuid()
+        let check = { Name = "K"; Version = "1"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+        let kelvin = { check with Name = "K" }
+        let row = { ValidationSetDto.Default with TargetBranchId = branch; Validations = [ check; kelvin ] }
+
+        let requirements =
+            Grace.Actors.Services.collectRequirements branch [] [ row ]
+            |> List.map (fun (_, _, v) -> v)
+
+        Assert.That(requirements, Is.EqualTo([ check; kelvin ]))
+
+    /// Keep version normalization separate from name comparison and trim only when collecting requirements.
+    [<Test>]
+    member _.ApplyPreservesVersionAndWhitespaceRules() =
+        let branch = Guid.NewGuid()
+        let check = { Name = " Build "; Version = " Σ "; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+        let other = { check with Version = "ς" }
+
+        let row = { ValidationSetDto.Default with TargetBranchId = branch; Validations = [ check; { check with Name = "BUILD"; Version = "σ" }; other ] }
+
+        let requirements =
+            Grace.Actors.Services.collectRequirements branch [] [ row ]
+            |> List.map (fun (_, _, v) -> v)
+
+        Assert.That(requirements, Is.EqualTo([ check; other ]))
+
 /// Holds a ValidationSet actor's events in memory, and counts the writes the actor asks for.
 type ValidationSetTestState(stored: seq<ValidationSetEvent>) =
     let storedEvents = List<ValidationSetEvent>(stored)
@@ -62,16 +125,7 @@ type ValidationSetTestGrainContext() =
 
 /// What the ValidationSet actor answered to one command, and what it held and had written afterwards.
 type ValidationSetCommandOutcome =
-    {
-        Answer: string
-        AnswerCorrelationId: string
-        Exists: bool
-        IsDeleted: bool
-        TargetBranchId: Guid
-        HeldEvents: int
-        StoredEvents: int
-        Writes: int
-    }
+    { Answer: string; AnswerCorrelationId: string; Exists: bool; IsDeleted: bool; TargetBranchId: Guid; HeldEvents: int; StoredEvents: int; Writes: int }
 
 /// Sends commands to the real ValidationSet actor inside a child process of this test assembly (see
 /// Program.fs). Building the actor loads Grace.Actors' process-wide context, which reads Grace.Shared's Azure settings
@@ -120,17 +174,10 @@ module ValidationSetActorChild =
             let actor = ValidationSetActor(state)
 
             typeof<Grain>
-                .GetProperty(
-                    "GrainContext",
-                    BindingFlags.Instance
-                    ||| BindingFlags.Public
-                    ||| BindingFlags.NonPublic
-                )
+                .GetProperty("GrainContext", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
                 .SetValue(actor, DispatchProxy.Create<IGrainContext, ValidationSetTestGrainContext>())
 
-            do!
-                (actor :> IGrainBase)
-                    .OnActivateAsync(CancellationToken.None)
+            do! (actor :> IGrainBase).OnActivateAsync(CancellationToken.None)
 
             return actor :> IValidationSetActor
         }
@@ -219,20 +266,11 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
-                | UpdateBeforeCreate ->
-                    (beforeCreateAsync (ValidationSetCommand.Update(validationSet updatedBranchId)))
-                        .GetAwaiter()
-                        .GetResult()
-                | DeleteBeforeCreate ->
-                    (beforeCreateAsync (ValidationSetCommand.DeleteLogical(false, "test")))
-                        .GetAwaiter()
-                        .GetResult()
+                | UpdateBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.Update(validationSet updatedBranchId))).GetAwaiter().GetResult()
+                | DeleteBeforeCreate -> (beforeCreateAsync (ValidationSetCommand.DeleteLogical(false, "test"))).GetAwaiter().GetResult()
                 | CreateUpdateDelete -> createUpdateDeleteAsync().GetAwaiter().GetResult()
                 | StaleUpdate
-                | UpdateDeleted ->
-                    (updateAfterDeleteAsync scenario)
-                        .GetAwaiter()
-                        .GetResult()
+                | UpdateDeleted -> (updateAfterDeleteAsync scenario).GetAwaiter().GetResult()
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -241,8 +279,7 @@ module ValidationSetActorChild =
             )
 
             0
-        with
-        | ex ->
+        with ex ->
             Console.WriteLine($"ERROR {ex}")
             2
 
@@ -271,13 +308,9 @@ type ValidationSetActorTests() =
             then
                 startInfo.Environment.Remove(name) |> ignore
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.DebugEnvironment
-        ] <- "Local"
+        startInfo.Environment[Constants.EnvironmentVariables.DebugEnvironment] <- "Local"
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.AzureStorageConnectionString
-        ] <- "BlobEndpoint=http://127.0.0.1:9/grace-unit-tests;"
+        startInfo.Environment[Constants.EnvironmentVariables.AzureStorageConnectionString] <- "BlobEndpoint=http://127.0.0.1:9/grace-unit-tests;"
 
         use child = Diagnostics.Process.Start(startInfo)
         let standardOutput = child.StandardOutput.ReadToEndAsync()
