@@ -132,7 +132,12 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse) =
+type RecomputeRepository
+    (
+        blobServer: InMemoryBlobServer,
+        ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse,
+        ?conflictModel: IConflictResolutionModelProvider
+    ) =
     let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
@@ -566,7 +571,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResol
                 let previousServices = Grace.Actors.Context.hostServiceProvider
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(model).BuildServiceProvider()
+                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(defaultArg conflictModel model).BuildServiceProvider()
 
                 try
                     Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -1235,6 +1240,191 @@ type PromotionSetRecomputeTreesTests() =
                     :> Task)
         }
 
+    /// A corrected model configuration must let the same PromotionSet finish without submitting its inputs again.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeUsesSavedInputsAfterModelConfigurationIsCorrected() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts true
+            let path = "notes.txt"
+
+            /// Produce a short text conflict that requires a model proposal.
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+            let configuration = ConfigurationBuilder().AddInMemoryCollection().Build()
+            configuration["Grace:PromotionSetModels:Provider"] <- "OpenRouter"
+            configuration["Grace:PromotionSetModels:OpenRouter:Model"] <- "fake"
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let previous = Grace.Actors.Context.hostServiceProvider
+                        let model = previous.GetRequiredService<IConflictResolutionModelProvider>()
+
+                        /// Rebuild the singleton from configuration. Only the test model may supply a proposal.
+                        let run command correlation =
+                            task {
+                                let selected =
+                                    match createProvider configuration with
+                                    | :? OpenRouterConflictResolutionModelProvider -> model
+                                    | :? NullConflictResolutionModelProvider as unavailable -> unavailable :> IConflictResolutionModelProvider
+                                    | _ -> failwith "Unexpected conflict resolution model provider."
+
+                                use services = ServiceCollection().AddSingleton<IConflictResolutionModelProvider>(selected).BuildServiceProvider()
+
+                                try
+                                    Grace.Actors.Context.setHostServiceProvider services
+                                    let! actor = repository.ActivatePromotionSet factory
+                                    let! result = actor.Handle command (EventMetadata.New correlation "alice")
+                                    let! current = actor.Get "read"
+                                    return result, current
+                                finally
+                                    Grace.Actors.Context.setHostServiceProvider previous
+                            }
+
+                        let! first, unavailable = run (PromotionSetCommand.UpdateInputPromotions [ pointer ]) "submit"
+                        Assert.That(unavailable.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        Assert.That(unavailable.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                        let originalStep = List.exactlyOne unavailable.Steps
+                        let expectedMessage = $"Model resolution failed at step {originalStep.StepId}. Configure ApiKeyEnvVar."
+                        Assert.That(unavailable.StepsComputationError, Is.EqualTo(Some expectedMessage))
+
+                        match first with
+                        | Error error -> Assert.That(error.Error, Is.EqualTo expectedMessage)
+                        | Ok _ -> Assert.Fail("Expected the missing setting to block Recompute.")
+
+                        let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                        match saved.Event with
+                        | PromotionSetEventType.Blocked(reason, _) ->
+                            Assert.That(reason, Is.EqualTo(ModelApiKeyEnvVarMissing originalStep.StepId))
+                            use serializers = CounterOrleansSerialization.productionServices ()
+                            Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                        | _ -> Assert.Fail("Expected a saved Blocked event.")
+
+                        configuration["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- "SYNTHETIC_KEY_NAME"
+                        let! retry, ready = run (PromotionSetCommand.RecomputeStepsIfStale Option.None) "retry"
+                        Assert.That(Result.isOk retry, Is.True, $"%A{retry}")
+                        Assert.That(ready.PromotionSetId, Is.EqualTo unavailable.PromotionSetId)
+                        Assert.That(ready.Status, Is.EqualTo PromotionSetStatus.Ready)
+                        Assert.That(ready.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                        Assert.That(ready.StepsComputationError.IsNone, Is.True)
+                        let step = List.exactlyOne ready.Steps
+                        Assert.That(step.StepId, Is.EqualTo originalStep.StepId)
+                        Assert.That(step.OriginalPromotion, Is.EqualTo pointer)
+                        Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                        let expected = repository.ExpectedFiles(Map.ofList [ path, "resolved main incoming" ])
+                        Assert.That(repository.SavedFiles step.AppliedDirectoryVersionId, Is.EqualTo expected)
+
+                        let submissions =
+                            repository.PromotionSetDocument.Activate().State
+                            |> Seq.choose (fun stored ->
+                                match stored.Event with
+                                | PromotionSetEventType.InputPromotionsUpdated inputs -> Some inputs
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(submissions, Is.EqualTo [ [ pointer ] ])
+                    }
+                    :> Task)
+        }
+
+    /// Only an explicit provider refusal identifies a conflict. The shared sentence must never contain either path or provider details.
+    [<TestCase("error")>]
+    [<TestCase("exception")>]
+    [<TestCase("unrelated")>]
+    [<TestCase("success")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecomputeUsesProviderInputDecision(scenario: string) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let path = "private.txt"
+            let text side = String('x', 16000) + side
+            let requests = ResizeArray<ConflictResolutionModelRequest>()
+
+            let model =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = "fake"
+
+                    member _.SuggestResolution request =
+                        requests.Add request
+
+                        match request.FilePath = path, scenario with
+                        | true, "error" -> Task.FromResult(Error "Prompt is too long for private.txt at provider.example")
+                        | true, "exception" -> raise (InvalidOperationException("Input too long for private.txt at provider.example"))
+                        | true, "unrelated" -> Task.FromResult(Error "Response too long for private.txt at provider.example")
+                        | _ -> Task.FromResult(Ok { ProposedContent = Some(text "merged"); ShouldDelete = false; Confidence = 1.0; Explanation = Option.None })
+                }
+
+            let repository = RecomputeRepository(blobs, conflictModel = model)
+            repository.AllowConflicts true
+            let promote basedOn side = repository.Promote(repository.SaveTree(Map.ofList [ "first.txt", side; path, text side ], true), basedOn)
+            let original = promote Option.None "base"
+            repository.Main <- promote (Some original) "ours"
+            let incoming = promote (Some original) "theirs"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "input" "alice")
+                        let! dto = actor.Get "after"
+                        let step = List.exactlyOne dto.Steps
+                        Assert.That(requests.Count, Is.EqualTo 2)
+                        let request = requests[1]
+                        Assert.That(request.FilePath, Is.EqualTo path)
+                        Assert.That(request.BaseContent, Is.EqualTo(Some(text "base")))
+                        Assert.That(request.OursContent, Is.EqualTo(Some(text "ours")))
+                        Assert.That(request.TheirsContent, Is.EqualTo(Some(text "theirs")))
+
+                        if scenario = "success" then
+                            Assert.That(Result.isOk result, Is.True)
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Ready)
+
+                            Assert.That(
+                                repository.SavedFiles step.AppliedDirectoryVersionId,
+                                Is.EqualTo(repository.ExpectedFiles(Map.ofList [ "first.txt", text "merged"; path, text "merged" ]))
+                            )
+                        else
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+
+                            let expected =
+                                if scenario = "unrelated" then
+                                    $"Model resolution failed at step {step.StepId}."
+                                else
+                                    $"The model input for conflict 2 at step {step.StepId} is too long. Find item 2 in grace promotion-set conflicts show --promotion-set <id> --all and supply override content."
+
+                            Assert.That(dto.StepsComputationError, Is.EqualTo(Some expected))
+
+                            match result with
+                            | Error error -> Assert.That(error.Error, Is.EqualTo expected)
+                            | Ok _ -> Assert.Fail("Expected a blocked step.")
+
+                            let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                            match saved.Event with
+                            | PromotionSetEventType.Blocked(reason, _) ->
+                                Assert.That(reason.Message, Is.EqualTo expected)
+                                use serializers = CounterOrleansSerialization.productionServices ()
+                                Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                            | _ -> Assert.Fail("Expected the saved Blocked event.")
+
+                            let! inspection = actor.InspectConflicts { BlockedCorrelationId = ""; Offset = 0; PageSize = 100; Path = "" } "inspect"
+                            let page = Option.get inspection
+                            Assert.That(page.Reason, Is.EqualTo expected)
+                            Assert.That(page.Entries[1].RelativePath, Is.EqualTo path)
+                    }
+                    :> Task)
+        }
+
     /// A fresh activation must use the inspected report even if a second model answer would change the file.
     [<TestCase("text")>]
     [<TestCase("empty")>]
@@ -1436,14 +1626,26 @@ type PromotionSetRecomputeTreesTests() =
                     :> Task)
         }
 
-    /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
-    [<Test>]
+    /// A manual override must complete the step and preserve every byte after either policy or the provider blocks it.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ManualOverrideCompletesStepWithWholeFile() =
+    member _.ManualOverrideCompletesStepWithWholeFile(useModel: bool) =
         task {
             use! blobs = InMemoryBlobServer.Start()
-            let repository = RecomputeRepository blobs
-            repository.AllowConflicts false
+            let mutable attempts = 0
+
+            let model =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = "fake"
+
+                    member _.SuggestResolution _ =
+                        attempts <- attempts + 1
+                        Task.FromResult(Error "Input is too long.")
+                }
+
+            let repository = RecomputeRepository(blobs, conflictModel = model)
+            repository.AllowConflicts useModel
             let path = "notes.txt"
 
             /// Promote one version of the same text file.
@@ -1491,6 +1693,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(file.RelativePath, Is.EqualTo path)
                         Assert.That(repository.ReadTextBytes file, Is.EqualTo bytes)
                         Assert.That(file.Size, Is.EqualTo bytes.LongLength)
+                        Assert.That(attempts, Is.EqualTo(if useModel then 1 else 0))
                     }
                     :> Task)
         }
