@@ -140,7 +140,7 @@ function New-LabRedisMaterial {
         $caPem = $caCertificate.ExportCertificatePem()
         $serverPem = $serverCertificate.ExportCertificatePem()
         $serverKeyPem = $serverKey.ExportPkcs8PrivateKeyPem()
-        $acl = "user default off`nuser $username on >$password ~* +@all`n"
+        $acl = "user default off`nuser $username on >$password ~* &grace:live:v1:* +@all`n"
 
         return [pscustomobject]@{
             Username = $username
