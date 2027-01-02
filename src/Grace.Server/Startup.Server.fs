@@ -2337,6 +2337,8 @@ module Application =
                 .AddRouting()
                 .AddLogging()
                 .AddHostedService<ReminderService>()
+                .AddSingleton<Notification.NotificationRelay>()
+                .AddHostedService<Notification.Subscriber.RedisNotifications>()
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
                 .AddSingleton<WebhookDispatch.RetryTopicConnection>()
@@ -2494,12 +2496,6 @@ module Application =
 
             services
                 .AddSignalR(fun options -> options.EnableDetailedErrors <- true)
-                //.AddStackExchangeRedis(
-                //    "localhost:6379",
-                //    fun options ->
-                //        options.Configuration.ChannelPrefix <- StackExchange.Redis.RedisChannel.Literal("grace-server")
-                //        options.Configuration.AbortOnConnectFail <- false
-                //)
                 .AddJsonProtocol(fun options -> options.PayloadSerializerOptions <- Constants.JsonSerializerOptions)
             |> ignore
 

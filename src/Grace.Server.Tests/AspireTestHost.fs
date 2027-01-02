@@ -2054,7 +2054,7 @@ module AspireTestHost =
 
     /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
     /// its own cleanup choice, application and topic.
-    let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
+    let private startHostOnceAsync (operations: RunOperations) withoutRedis withPeer (bootstrapUserId: string) =
         Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
 
         if not unfinishedRuns.IsEmpty then
@@ -2134,6 +2134,9 @@ module AspireTestHost =
                 .WithEnvironment(Constants.EnvironmentVariables.AzureServiceBusSubscription, serviceBusSubscription)
                 .WithEnvironment(descriptionClearPreAppendTestGatePortEnvironmentVariable, string descriptionClearPreAppendTestGatePort)
                 .WithEnvironment(fun (context: EnvironmentCallbackContext) ->
+                    if withoutRedis then
+                        context.EnvironmentVariables[Constants.EnvironmentVariables.RedisHost] <- String.Empty
+
                     let name = Constants.EnvironmentVariables.GraceContributorOwnedWorkEnabled
 
                     match contributorOwnedWorkEnabledAtStart with
@@ -2397,7 +2400,7 @@ module AspireTestHost =
 
     /// Starts a new test host with the given Docker and Azure operations.
     let internal startNewHostWithOperationsAsync operations withPeer bootstrapUserId =
-        retryOnceAfterSqlServerExitAsync (fun () -> startHostOnceAsync operations withPeer bootstrapUserId)
+        retryOnceAfterSqlServerExitAsync (fun () -> startHostOnceAsync operations false withPeer bootstrapUserId)
 
     /// Starts a new host with the Docker CLI and the Azure Service Bus test namespace.
     let private startNewHostAsync withPeer bootstrapUserId = startNewHostWithOperationsAsync liveOperations withPeer bootstrapUserId
@@ -2437,7 +2440,7 @@ module AspireTestHost =
         | _ -> listener.Stop()
 
     /// Starts a fresh host owned only by an explicitly selected measurement fixture.
-    let private startDedicatedAsync withPeer (bootstrapUserId: string) =
+    let private startDedicatedAsync withoutRedis withPeer (bootstrapUserId: string) =
         task {
             do! sharedStateLock.WaitAsync()
 
@@ -2447,14 +2450,17 @@ module AspireTestHost =
             finally
                 sharedStateLock.Release() |> ignore
 
-            return! startNewHostAsync withPeer bootstrapUserId
+            return! retryOnceAfterSqlServerExitAsync (fun () -> startHostOnceAsync liveOperations withoutRedis withPeer bootstrapUserId)
         }
 
     /// Keep measurement runs on their original single server.
-    let startIsolatedAsync bootstrapUserId = startDedicatedAsync false bootstrapUserId
+    let startIsolatedAsync bootstrapUserId = startDedicatedAsync false false bootstrapUserId
+
+    /// Leave the Redis host unset on one dedicated server.
+    let internal startWithoutRedisAsync bootstrapUserId = startDedicatedAsync true false bootstrapUserId
 
     /// Only the explicit peer fixture owns this pair.
-    let internal startPairAsync bootstrapUserId = startDedicatedAsync true bootstrapUserId
+    let internal startPairAsync bootstrapUserId = startDedicatedAsync false true bootstrapUserId
 
     /// Stops and disposes the test host before removing its cloud topic, with the given Docker and Azure operations.
     let internal stopWithOperationsAsync operations (state: TestHostState) =

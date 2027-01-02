@@ -377,7 +377,7 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(id, referenceId) = record "Repository" id referenceId
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
-                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
+                member _.NotifyLibraryCatalogChanged id = record "Catalog" id Guid.Empty
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
                 member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(branch, parent, id, referenceId) = recordBranch "Commit" branch parent id referenceId
@@ -2815,6 +2815,115 @@ type NotificationServerTests() =
                     ]
                 )
             )
+        }
+
+    /// A peer still decides Watch delivery from its own current registrations and source binding.
+    [<Test>]
+    member _.RelayedWatchUsesLocalReadersAndPublisher() =
+        task {
+            let repo, branchId, referenceId, processId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let source, reader, revoked, moved = string processId, string (Guid.NewGuid()), string (Guid.NewGuid()), string (Guid.NewGuid())
+
+            let services =
+                servicesOf
+                    [
+                        typeof<IGracePermissionEvaluator>, box (countingEvaluator (repositoryReaders [ "reader" ]) (ConcurrentQueue()))
+                    ]
+
+            let branch, reference = deliverySource repo branchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "reader"
+            let sends, parents, received = ResizeArray(), ResizeArray(), ResizeArray()
+
+            let hub =
+                recordingHubContext sends parents (fun p ->
+                    received.Add p
+                    Task.CompletedTask)
+
+            let payload =
+                { CurrentBranchReferenceNotification.Default with
+                    RepositoryId = repo
+                    BranchId = branchId
+                    ReferenceId = referenceId
+                    CorrelationId = "remote"
+                }
+
+            let load _ _ _ =
+                registerCurrentBranchRecipient moved (watchPrincipal "reader") repo (Guid.NewGuid())
+                Task.FromResult branch
+
+            let receive = Subscriber.receiveNotification services hub load (fun _ _ _ -> Task.FromResult reference)
+
+            try
+                for connection in [ source; reader; moved ] do
+                    registerCurrentBranchRecipient connection (watchPrincipal "reader") repo branchId
+
+                registerCurrentBranchRecipient revoked (watchPrincipal "revoked") repo branchId
+                registerWatchSourceSubscription source processId repo branchId
+                prepareWatchPublicationSource processId repo branchId referenceId |> ignore
+                do! receive (LiveNotification.Current payload)
+                Assert.That(received.ToArray(), Is.EqualTo([| payload |]))
+                Assert.That(sends.ToArray(), Is.EqualTo([| "Clients", "", [| reader |] |]))
+                unregisterCurrentBranchRecipient source
+                do! receive (LiveNotification.Parent(repo, branchId, "remote"))
+                Assert.That(parents.ToArray(), Is.EqualTo([| repo, branchId |]))
+                Assert.That(sends.ToArray(), Is.EqualTo(Array.replicate 2 ("Clients", "", [| reader |])))
+            finally
+                unregisterWatchSourceSubscription source
+
+                for connection in [ source; reader; revoked; moved ] do
+                    unregisterCurrentBranchRecipient connection
+        }
+
+    /// Check the client arguments and groups used on the receiving server, including both Branch names.
+    [<Test>]
+    member _.RelayedGroupsPreserveTheClientCalls() =
+        task {
+            let id, reference = Guid.NewGuid(), Guid.NewGuid()
+            let groups, calls = ResizeArray(), ResizeArray()
+            let hub = recordingPublisherContext groups calls
+            let unused _ _ _ = failwith "Group sends do not read Watch registrations"
+            let receive = Subscriber.receiveNotification null hub unused unused
+            do! receive (LiveNotification.Repository(id, reference))
+
+            for kind in [ ReferenceType.Commit; ReferenceType.Save; ReferenceType.Checkpoint ] do
+                do! receive (LiveNotification.Child(kind, BranchName "child", BranchName "parent", id, reference))
+
+            do! receive (LiveNotification.Catalog id)
+
+            let envelope =
+                AutomationEventEnvelope.Create
+                    AutomationEventType.PromotionSetCreated
+                    Instant.MinValue
+                    "remote"
+                    subscriberOwnerId
+                    subscriberOrganizationId
+                    id
+                    "actor"
+                    "{}"
+
+            do! receive (LiveNotification.Automation envelope)
+
+            Assert.That(
+                calls.ToArray(),
+                Is.EqualTo(
+                    [|
+                        "Repository", id, reference
+                        "Commit", id, reference
+                        "Save", id, reference
+                        "Checkpoint", id, reference
+                        "Catalog", id, Guid.Empty
+                        "Automation", id, Guid.Empty
+                    |]
+                )
+            )
+
+            let repo, parent = repositoryGroupKey id, parentBranchGroupKey id
+            Assert.That(groups.ToArray(), Is.EqualTo([| repo; parent; parent; parent; repo; repo |]))
+            let libraryGroups, payloads = ResizeArray(), ResizeArray()
+            let library = libraryWakeHubContext false libraryGroups payloads
+            let content = LibraryContentAvailable.Create(id, "cursor", Guid.NewGuid(), Instant.FromUnixTimeSeconds 1L, "remote")
+            do! Subscriber.receiveNotification null library unused unused (LiveNotification.Content content)
+            Assert.That(libraryGroups.ToArray(), Is.EqualTo([| libraryGroupKey id |]))
+            Assert.That(payloads.ToArray(), Is.EqualTo([| content |]))
         }
 
     /// #1244: no SignalR group name in the notification server is written inline; each comes from a group-key helper,
