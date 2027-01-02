@@ -523,6 +523,85 @@ module LibrarySynchronizationWindowsServerTests =
             return result.StandardOutput
         }
 
+    /// Switches to the hosted initial Promotion and compares it from a fresh CLI process after a local Library edit.
+    [<Test>]
+    let ``hosted Switch and Diff preserve local Library files`` () =
+        task {
+            let! repository, branch = ReferenceLibraryAnchorServerTests.createLibraryRepositoryAsync ()
+            let reference = branch.LatestPromotion
+            Assert.That(reference.ReferenceId, Is.Not.EqualTo Guid.Empty)
+            use proxy = new AuthenticatedProxy(graceServerBaseAddress, testUserId)
+            // Switch requires a complete predecessor tree. The initial Promotion has no tracked files to materialize.
+            let getTree = DirectoryVersion.GetParameters()
+            LibraryHttp.scope repository getTree
+            getTree.DirectoryVersionId <- string reference.DirectoryId
+            getTree.CorrelationId <- generateCorrelationId ()
+            let! tree, _ = LibraryHttp.post<Grace.Types.DirectoryVersion.DirectoryVersionDto array> "/directory/GetDirectoryVersionsRecursive" getTree
+
+            let status =
+                Branch.validatedSelectedTreeStatus GraceStatus.Default tree
+                |> Result.defaultWith invalidOp
+
+            Assert.That(status.RootDirectoryId, Is.EqualTo reference.DirectoryId)
+            Assert.That(status.Index.Count, Is.EqualTo 1)
+            Assert.That(status.Index[status.RootDirectoryId].Files, Is.Empty)
+
+            for selector, value in
+                [
+                    "--reference-id", string reference.ReferenceId
+                    "--sha256-hash", string reference.Sha256Hash
+                    "--blake3-hash", string reference.Blake3Hash
+                    "--to-branch-name", string branch.BranchName
+                    "--to-branch-id", string branch.BranchId
+                ] do
+                TestContext.Progress.WriteLine(selector)
+                // Each selector starts with its own working copy and completion history.
+                let root = Directory.CreateTempSubdirectory("grace-switch-library-").FullName
+                let directory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+                let configuration = GraceConfiguration()
+                configuration.OwnerId <- Guid.Parse ownerId
+                configuration.OrganizationId <- Guid.Parse organizationId
+                configuration.RepositoryId <- Guid.Parse repository
+                configuration.BranchId <- branch.BranchId
+                configuration.BranchName <- branch.BranchName
+                configuration.ServerUri <- proxy.BaseAddress
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) configuration
+
+                let! _ = Grace.CLI.LocalStateDb.replaceStatusSnapshot (Path.Combine(directory.FullName, Constants.GraceLocalStateDbFileName)) status
+                let library = Directory.CreateDirectory(Path.Combine(root, "Library"))
+                let file = Path.Combine(library.FullName, "private.bin")
+
+                /// Record the filesystem's timestamp precision and check both contents and modification time.
+                let writeAndCapture (bytes: byte array) =
+                    File.WriteAllBytes(file, bytes)
+                    File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1.0))
+                    let timestamp = File.GetLastWriteTimeUtc file
+
+                    fun () ->
+                        Assert.That(File.ReadAllBytes file, Is.EqualTo bytes)
+                        Assert.That(File.GetLastWriteTimeUtc file, Is.EqualTo timestamp)
+
+                let run = requireGraceSuccessAsync root proxy.BaseAddress
+                let beforeSwitch = writeAndCapture [| 0uy; 255uy |]
+                let! _ = run [| "branch"; "switch"; selector; value |]
+                beforeSwitch ()
+                let beforeDiff = writeAndCapture [| 17uy |]
+
+                let! output =
+                    run
+                        [|
+                            "diff"
+                            "directoryid"
+                            "--directory-version-id-1"
+                            string reference.DirectoryId
+                        |]
+
+                beforeDiff ()
+                Assert.That(output, Does.Contain "No differences found.")
+                Assert.That(output, Does.Not.Contain "private.bin")
+        }
+
     /// Counts durable WDU completions to prove Library synchronization did not create a fourth caller.
     let private countWduCompletions root =
         let path = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
