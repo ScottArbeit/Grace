@@ -133,7 +133,7 @@ type StoragePoolRoutingServerTests() =
             { StorageAccountName = "cas-shard-a"; StorageContainerName = StorageContainerName " "; ObjectKeyPrefix = String.Empty }
 
         match StoragePoolRouting.validateShard "corr-missing-shard-container" shard with
-        | Ok () -> Assert.Fail("Expected missing shard container to fail closed.")
+        | Ok() -> Assert.Fail("Expected missing shard container to fail closed.")
         | Error error ->
             Assert.That(error.Error, Is.EqualTo("StorageShard.StorageContainerName is required."))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-missing-shard-container"))
@@ -149,7 +149,7 @@ type StoragePoolRoutingServerTests() =
             }
 
         match StoragePoolRouting.validateShardForSharedKeySas "corr-same-account-shared-key" shard with
-        | Ok () -> Assert.Pass()
+        | Ok() -> Assert.Pass()
         | Error error -> Assert.Fail($"Expected same-account shared-key shard to be accepted, got {error.Error}.")
 
     /// Verifies that cross Account Shared Key Shard Fails Before Sas Minting.
@@ -163,7 +163,7 @@ type StoragePoolRoutingServerTests() =
             }
 
         match StoragePoolRouting.validateShardForSharedKeySas "corr-cross-account-shared-key" shard with
-        | Ok () -> Assert.Fail("Expected cross-account shared-key shard to fail before SAS minting.")
+        | Ok() -> Assert.Fail("Expected cross-account shared-key shard to fail before SAS minting.")
         | Error error ->
             Assert.That(error.Error, Does.Contain("cannot be signed with the configured shared-key account"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-cross-account-shared-key"))
@@ -206,7 +206,7 @@ type StoragePoolRoutingServerTests() =
         let event =
             {
                 Event =
-                    RepositoryEventType.Created(
+                    RepositoryEventType.Initialized(
                         RepositoryName "whole-file-repo",
                         repositoryId,
                         Guid.Parse("88888888-8888-8888-8888-888888888888"),

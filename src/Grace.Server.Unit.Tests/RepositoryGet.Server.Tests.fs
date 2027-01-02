@@ -185,7 +185,7 @@ type RepositoryGetRecordCheck() =
 type RepositoryCreatedNameCheck() =
 
     /// The first event of a repository created with `name`.
-    let created (name: string) = Created(RepositoryName name, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
+    let created (name: string) = Initialized(RepositoryName name, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage)
 
     /// Runs the check the Repository grain applies before answering a request by name.
     let matches (events: RepositoryEventType list) (name: string) =
@@ -230,5 +230,5 @@ type RepositoryCreatedNameCheck() =
 
     /// A current name alone cannot establish that this record was created.
     [<Test>]
-    member _.``a history that does not start with Created does not match``() =
+    member _.``a history that does not start with Initialized does not match``() =
         Assert.That(matches [ NameSet(RepositoryName "old-repo"); created "old-repo" ] "old-repo", Is.False)

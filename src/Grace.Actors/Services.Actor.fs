@@ -1471,10 +1471,10 @@ module Services =
                             """
                                 SELECT c.State
                                 FROM c
-                                WHERE (STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                WHERE (STRINGEQUALS(c.State[0].Event.initialized.repositoryName, @repositoryName, true)
                                     OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @repositoryName, true)))
-                                    AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
-                                    AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                    AND STRINGEQUALS(c.State[0].Event.initialized.organizationId, @organizationId, true)
+                                    AND STRINGEQUALS(c.State[0].Event.initialized.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                """
                         )
@@ -1828,9 +1828,9 @@ module Services =
                             """
                             SELECT c.State
                             FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
-                                AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                AND c.State[0].Event.created.repositoryName != ''
+                            WHERE STRINGEQUALS(c.State[0].Event.initialized.organizationId, @organizationId, true)
+                                AND STRINGEQUALS(c.State[0].Event.initialized.ownerId, @ownerId, true)
+                                AND c.State[0].Event.initialized.repositoryName != ''
                                 AND c.PartitionKey2 = @grainType
                             """
                         )
@@ -1885,8 +1885,8 @@ module Services =
                                 $"""
                                 SELECT TOP @maxCount c.State
                                 FROM c
-                                WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
-                                    AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                WHERE STRINGEQUALS(c.State[0].Event.initialized.organizationId, @organizationId, true)
+                                    AND STRINGEQUALS(c.State[0].Event.initialized.ownerId, @ownerId, true)
                                     {organizationOrRepositoryClause includeDeleted}
                                     AND c.PartitionKey2 = @grainType
                                 """
