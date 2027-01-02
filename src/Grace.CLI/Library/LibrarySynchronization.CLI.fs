@@ -196,7 +196,8 @@ module internal LibrarySynchronization =
         | _ -> None
 
     /// #1144: where an item sits on disk now, through deleted folders too. A deleted folder that still holds a kept save
-    /// stays at its last name, so a path is each folder's current name if it's live and its last name if it isn't.
+    /// may move to a provisional name. This walk uses last namespaces for delete checks. For actual
+    /// retained locations, follow the pending SourcePath prefixes in retainedAncestors.
     let rec private diskPath (items: LibraryItemDto array) (item: LibraryItemDto) =
         item.Namespace
         |> Option.orElse (item.Tombstone |> Option.map (fun tombstone -> tombstone.LastNamespace))
@@ -954,6 +955,55 @@ module internal LibrarySynchronization =
         else
             []
 
+    /// A new item has no materialized base. Its placement identifies the parent even after a rename.
+    let private creationParent (operation: PendingOperation) =
+        match operation.Work with
+        | OperationWork.DirectoryCreate(intent, _) -> Some intent.Placement.Parent
+        | OperationWork.SavedFile({ Base = SavedBase.NewFile placement | SavedBase.PendingCreate(_, placement) }, _) -> Some placement.Parent
+        | _ -> None
+
+    /// A saved edit follows its item, while a create follows its placement.
+    let private retainedParent (pending: PendingOperation) =
+        if pending.Direction <> "local" || pending.Terminal || pending.Rename then
+            None
+        else
+            creationParent pending
+            |> Option.orElseWith (fun () ->
+                pending.MaterializedBase
+                |> Option.bind (fun item -> item.Namespace |> Option.map (fun ns -> ns.Parent)))
+
+    /// Pair each still-deleted ancestor with its actual prefix, including a provisional name.
+    let private retainedAncestors find (pending: PendingOperation) =
+        let rec walk (parent: LibraryParentDto) (path: string) =
+            match parent.ItemId |> Option.bind find with
+            | Some(item: LibraryItemDto) when item.Tombstone.IsSome && path.Contains('/') ->
+                let last = item.Tombstone.Value.LastNamespace
+                let prefix = path.Substring(0, path.LastIndexOf('/'))
+                (item.ItemId, last, prefix) :: walk last.Parent prefix
+            | _ -> []
+
+        retainedParent pending
+        |> Option.map (fun parent -> walk parent pending.SourcePath)
+        |> Option.defaultValue []
+
+    /// Keep the entire suffix for each operation, even when children span several levels.
+    let private retainedPathRows (operations: PendingOperation array) (source: string) (destination: string) =
+        operations
+        |> Array.choose (fun op ->
+            if
+                retainedParent op |> Option.isSome
+                && (pathsEqual op.SourcePath source
+                    || op.SourcePath.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase))
+            then
+                let path = destination + op.SourcePath.Substring(source.Length)
+
+                if path = op.SourcePath then
+                    None
+                else
+                    Some(op, LibraryConflictCopyMove.withSourcePath path op)
+            else
+                None)
+
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
     /// and protected; already-captured positive sources and exact submitted requests are retained. A save of a deleted
@@ -986,6 +1036,9 @@ module internal LibrarySynchronization =
                             if
                                 change.Item.ItemId = item.ItemId
                                 && item.ItemKind = ItemKind.Directory
+                                // A prepared restore has no live source. Keep its tombstone so capture
+                                // still recognizes pending descendants until the restore completes.
+                                && item.Namespace.IsSome
                                 && change.Item.Tombstone.IsNone
                                 && ancestry items change.Item = operation.ExpectedAncestry
                                 && not (Directory.Exists(fullPath configuration (itemPath items item)))
@@ -1030,26 +1083,27 @@ module internal LibrarySynchronization =
         let directoryAt = indexPaths (fun item -> item.ItemKind = ItemKind.Directory)
         let itemAt = indexPaths (fun _ -> true)
 
-        // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
+        // Don't capture a deleted ancestor kept for a pending edit or creation as a new folder.
         let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
         // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
         // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
         let keptSaves =
             let latest = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let parents = ResizeArray<LibraryParentDto>()
 
             for operation in operations do
-                if
-                    operation.Direction = "local"
-                    && not operation.Terminal
-                    && operation.SourceObject.IsSome
-                then
-                    operation.MaterializedBase
-                    |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                if operation.Direction = "local" && not operation.Terminal then
+                    match creationParent operation with
+                    | Some parent -> parents.Add(parent)
+                    | None when operation.SourceObject.IsSome ->
+                        operation.MaterializedBase
+                        |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                    | None -> ()
 
             let byPath = Collections.Generic.Dictionary<string, ResizeArray<PendingOperation>>(StringComparer.OrdinalIgnoreCase)
 
-            if latest.Count > 0 then
+            if latest.Count > 0 || parents.Count > 0 then
                 let byId = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
 
                 for item in pathItems do
@@ -1067,7 +1121,7 @@ module internal LibrarySynchronization =
                         | _ -> None
                     | _ -> None
 
-                /// Records each deleted folder above a kept save; only the topmost one still has a live path.
+                /// Only the topmost deleted ancestor has a live parent where capture could queue it again.
                 let rec keepFolders (parent: LibraryParentDto) =
                     let folder =
                         parent.ItemId
@@ -1085,6 +1139,19 @@ module internal LibrarySynchronization =
 
                         keepFolders last.Parent
                     | _ -> ()
+
+                // After a move, the old namespace alone no longer identifies the retained tree.
+                let find id =
+                    match byId.TryGetValue(id) with
+                    | true, item -> Some item
+                    | _ -> None
+
+                for pending in operations do
+                    for _, _, path in retainedAncestors find pending do
+                        keptFolders.Add(path) |> ignore
+
+                for parent in parents do
+                    keepFolders parent
 
                 for KeyValue(itemId, save) in latest do
                     match byId.TryGetValue(itemId) with
@@ -1324,15 +1391,243 @@ module internal LibrarySynchronization =
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
 
+    /// Ordinary live renames need no extra transaction. Only rebasing a retained tree
+    /// requires changing its pending paths before the next capture.
+    let private retainedRenameRows (items: LibraryItemDto array) operations source destination =
+        let rows = retainedPathRows operations source destination
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        if
+            rows
+            |> Array.exists (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+        then
+            rows
+        else
+            [||]
+
+    /// The incoming row survives a crash before the SourcePath transaction. Recompute
+    /// the move from the first submitted child and the accepted parent identities.
+    let private retainedMove priorStillThere (items: LibraryItemDto array) (operations: PendingOperation array) =
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        operations
+        |> Array.tryPick (fun incoming ->
+            match incoming.Work with
+            | OperationWork.Incoming(change, _, previous, _) when not incoming.Terminal && change.Item.Namespace.IsSome ->
+                let item = change.Item
+                let ns = item.Namespace.Value
+
+                tryParentPath items ns.Parent
+                |> Option.bind (fun parent ->
+                    let destination = parent + "/" + ns.Name
+
+                    operations
+                    |> Array.tryPick (fun pending ->
+                        let ancestors = retainedAncestors find pending
+
+                        let acceptedParent =
+                            pending.Accepted
+                            |> Option.bind (fun accepted -> accepted.Item.Namespace)
+                            |> Option.bind (fun placement -> placement.Parent.ItemId)
+
+                        // An older attempt may already have prepared the rename before it
+                        // noticed the obstruction. Only displace while the live source remains.
+                        let rename = previous |> Option.exists (fun old -> old.Namespace.IsSome)
+                        // Recreating a parent changes its ID without moving the retained tree.
+                        // Match the prefix actually on disk, even below another deleted ancestor.
+                        let obstruction = ancestors |> List.tryFind (fun (_, _, source) -> pathsEqual source destination)
+
+                        let displace =
+                            item.ItemKind = ItemKind.File
+                            || (rename
+                                && obstruction.IsSome
+                                && not (pathsEqual incoming.SourcePath destination)
+                                && (not incoming.Prepared || priorStillThere incoming.SourcePath))
+
+                        if displace then
+                            obstruction
+                            |> Option.map (fun (_, last, source) ->
+                                let rec vacant attempt =
+                                    if attempt >= 100000 then
+                                        invalidOp "No vacant Library conflict name."
+
+                                    let name = conflictName parent last.Name pending.OperationId attempt
+
+                                    if
+                                        sameNameIdentity name ns.Name
+                                        || (items
+                                            |> Array.exists (fun other ->
+                                                other.Namespace
+                                                |> Option.exists (fun live -> live.Parent = ns.Parent && sameNameIdentity live.Name name)))
+                                    then
+                                        vacant (attempt + 1)
+                                    else
+                                        parent + "/" + name
+
+                                source, vacant 0, None, false)
+                        elif
+                            rename
+                            && (not incoming.Prepared
+                                || (acceptedParent = Some item.ItemId
+                                    && not ancestors.IsEmpty
+                                    && priorStillThere incoming.SourcePath))
+                        then
+                            // The receipt identifies the live parent, even when the retained tree
+                            // moved for a file on a previous page. Never merge whole directories.
+                            let live = itemPath items previous.Value
+
+                            match ancestors, pending.Accepted |> Option.bind (fun accepted -> accepted.Item.Namespace) with
+                            | (_, _, provisional) :: _, Some accepted when
+                                accepted.Parent.ItemId = Some item.ItemId
+                                && not (pathsEqual live provisional)
+                                && not (pathsEqual live destination)
+                                && not (
+                                    items
+                                    |> Array.exists (fun other -> other.Namespace.IsSome && pathsEqual (itemPath items other) provisional)
+                                )
+                                ->
+                                let cleanup =
+                                    if
+                                        operations
+                                        |> Array.exists (fun op ->
+                                            op.Direction = "local"
+                                            && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName provisional))
+                                    then
+                                        Some provisional
+                                    else
+                                        None
+
+                                Some(pending.SourcePath, live + "/" + accepted.Name, cleanup, false)
+                            | _ -> None
+                        elif rename then
+                            // A prepared rename may have reached disk before local completion.
+                            let source = itemPath items previous.Value
+
+                            if
+                                incoming.Prepared
+                                && not (pathsEqual source destination)
+                                && not (Array.isEmpty (retainedRenameRows items operations source destination))
+                                && not (priorStillThere source)
+                            then
+                                Some(source, destination, None, false)
+                            else
+                                None
+                        else
+                            ancestors
+                            |> List.tryFind (fun (id, _, _) ->
+                                id = item.ItemId
+                                || (Some id = (retainedParent pending |> Option.bind (fun p -> p.ItemId))
+                                    && acceptedParent = Some item.ItemId))
+                            |> Option.bind (fun (ancestorId, _, source) ->
+                                if pathsEqual source destination then
+                                    None
+                                elif
+                                    items
+                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
+                                then
+                                    // A replacement carried our child along when it was renamed. Leave its
+                                    // other contents there. Each restored parent takes only its direct children
+                                    // once normal publication has created the destination directory.
+                                    if
+                                        incoming.Prepared
+                                        && (retainedParent pending |> Option.bind (fun p -> p.ItemId)) = Some ancestorId
+                                        && priorStillThere destination
+                                    then
+                                        // Only this return can leave a live replacement child in place.
+                                        // A prepared rename still lists its old source until completion.
+                                        let ownedChild =
+                                            items
+                                            |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) pending.SourcePath)
+
+                                        let name =
+                                            pending.Accepted
+                                            |> Option.bind (fun accepted -> accepted.Item.Namespace)
+                                            |> Option.map (fun placement -> placement.Name)
+                                            |> Option.defaultValue (Path.GetFileName pending.SourcePath)
+
+                                        Some(pending.SourcePath, destination + "/" + name, None, ownedChild)
+                                    else
+                                        None
+                                else
+                                    let cleanup =
+                                        ancestors
+                                        |> List.tryPick (fun (_, _, ancestor) ->
+                                            if
+                                                source.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase)
+                                                && not (destination.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase))
+                                                && (operations
+                                                    |> Array.exists (fun op ->
+                                                        op.Direction = "local"
+                                                        && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName ancestor)))
+                                                && not (
+                                                    items
+                                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) ancestor)
+                                                )
+                                            then
+                                                Some ancestor
+                                            else
+                                                None)
+
+                                    Some(source, destination, cleanup, false))))
+            | _ -> None)
+
+    /// Move by directory kind, never by the bytes of a child which may have changed.
+    /// If both paths disappeared, the accepted changes will materialize the contents.
+    let private finishRetainedMove afterMove record (configuration: GraceConfiguration) items operations =
+        let priorStillThere source =
+            use held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
+            LibraryFilesystem.conflictCopyEntryKind held (fullPath configuration source) = Some Grace.Types.Common.ItemKind.Directory
+
+        match retainedMove priorStillThere items operations with
+        | None -> false
+        | Some(source, destination, cleanup, ownedChild) ->
+            let rows = retainedPathRows operations source destination
+            use held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
+            let path = fullPath configuration
+            let kind relative = LibraryFilesystem.conflictCopyEntryKind held (path relative)
+
+            // A direct child can be a file. An ancestor move always requires a directory.
+            let expected =
+                rows
+                |> Array.tryPick (fun (op, _) -> if pathsEqual op.SourcePath source then Some op.Kind else None)
+                |> Option.defaultValue Grace.Types.Common.ItemKind.Directory
+
+            // No physical rename means children captured under the live replacement keep their paths.
+            let rows =
+                if ownedChild then
+                    let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+                    rows
+                    |> Array.filter (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+                else
+                    rows
+
+            match (if ownedChild then None else kind source), kind destination with
+            | None, Some _ when ownedChild -> invalidOp "The restored Library child destination is occupied."
+            | Some actual, None when actual = expected ->
+                if not (LibraryFilesystem.moveRetainedEntry held expected (path source) (path destination)) then
+                    invalidOp "The retained Library entry changed during recovery."
+            | None, Some actual when actual = expected -> ()
+            | None, None -> ()
+            | _ -> invalidOp "The retained Library directory or its destination is occupied."
+
+            afterMove ()
+
+            cleanup
+            |> Option.iter (fun old -> LibraryFilesystem.removeEmptyRetainedDirectory held (path old))
+
+            record configuration.GraceStatusFile configuration.RepositoryId rows
+            true
+
     /// #1148: finishes every conflict-copy move this copy owes. A local create or save that came back as a conflict copy
     /// while its own entry still sits at the original name, where a stored incoming change brings the other kind
     /// (LibraryConflictCopyMove.provenOppositeKind), moves to the receipt's exact name, never over anything, and
     /// the move is then recorded (LibraryLocalState.recordConflictCopyMove); a move an interruption left unrecorded is
     /// recorded. Each step comes from LibraryConflictCopyMove.planConflictCopyStep over what's on disk after the last,
-    /// so a pass interrupted anywhere resumes from what's there. One working root is held for the pass, and nothing is
+    /// so a pass interrupted anywhere resumes from what's there. Each retained move holds its own root. Nothing is
     /// opened when no move is owed. Sync runs it at run start before capture, and in apply once the incoming change's row
     /// is stored.
-    let internal finishConflictCopyMovesWith record (configuration: GraceConfiguration) =
+    let internal finishConflictCopyMovesObserving afterMove record (configuration: GraceConfiguration) =
         let mutable root: LibraryFilesystem.ConflictCopyRoot option = None
 
         try
@@ -1345,6 +1640,11 @@ module internal LibrarySynchronization =
                 let parentPath = tryParentPath items
 
                 match LibraryConflictCopyMove.conflictCopyProbes parentPath operations with
+                | _ when finishRetainedMove afterMove record configuration items operations ->
+                    steps <- steps + 1
+
+                    if steps > operations.Length then
+                        invalidOp "Retained Library moves did not settle."
                 | [] -> finished <- true
                 | paths ->
                     steps <- steps + 1
@@ -1375,6 +1675,9 @@ module internal LibrarySynchronization =
                     | LibraryConflictCopyMove.ConflictCopyStep.Record(_, rows) -> record configuration.GraceStatusFile configuration.RepositoryId rows
         finally
             root |> Option.iter (fun held -> (held :> IDisposable).Dispose())
+
+    /// Run without a stop between the retained rename and empty-directory cleanup.
+    let internal finishConflictCopyMovesWith record configuration = finishConflictCopyMovesObserving ignore record configuration
 
     /// #1148: finishes every conflict-copy move this copy owes (finishConflictCopyMovesWith).
     let internal finishConflictCopyMoves configuration = finishConflictCopyMovesWith recordConflictCopyMove configuration
@@ -1736,6 +2039,28 @@ module internal LibrarySynchronization =
 
             parent <- Path.GetDirectoryName(parent)
 
+    /// A pull can capture a new child after the submission pass. Return to that pass
+    /// before consuming a possible replacement, keeping this page charged to the run.
+    exception private SubmitRetainedChild
+
+    /// Only ready work can interrupt a page. A chained create still waiting for its
+    /// predecessor must allow that predecessor to apply.
+    let private needsSubmission (items: LibraryItemDto array) (operations: PendingOperation array) (change: LibraryChangeDto) destination =
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        change.Item.Namespace.IsSome
+        && operations
+           |> Array.exists (fun pending ->
+               pending.Direction = "local"
+               && not pending.Terminal
+               && pending.Accepted.IsNone
+               && Result.isOk (editBase operations pending)
+               && retainedAncestors find pending
+                  |> List.exists (fun (id, last, path) ->
+                      pathsEqual path destination
+                      || (change.Item.ItemKind = ItemKind.Directory
+                          && (change.Item.ItemId = id || change.Item.Namespace.Value.Parent = last.Parent))))
+
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
     let internal applyChangeUsing
         (checkCatalog: GraceConfiguration -> string -> RepositoryState -> System.Threading.Tasks.Task<unit>)
@@ -1803,6 +2128,9 @@ module internal LibrarySynchronization =
                 )
 
             let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
+
+            if needsSubmission items operations change targetRelative then
+                raise SubmitRetainedChild
 
             let existing =
                 operations
@@ -1907,9 +2235,8 @@ module internal LibrarySynchronization =
                     change.Item.Tombstone.IsSome
                     && previous |> Option.exists (LibraryConflictCopyMove.entryMovedAway operations)
 
-                // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
-                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
-                // save is found where its item sits on disk now, through renamed and deleted folders above it.
+                // Keep ancestors for pending creations (including empty directories) and existing file edits.
+                // Their own submissions restore the deleted ancestors.
                 let keptFolder =
                     change.Item.Tombstone.IsSome
                     && change.Item.ItemKind = ItemKind.Directory
@@ -1919,12 +2246,22 @@ module internal LibrarySynchronization =
 
                            pending.Direction = "local"
                            && not pending.Terminal
-                           && pending.SourceObject.IsSome
-                           && (inside pending.SourcePath
-                               || pending.MaterializedBase
-                                  |> Option.exists (fun materialized ->
-                                      items
-                                      |> Array.exists (fun item -> item.ItemId = materialized.ItemId && diskPath items item |> Option.exists inside))))
+                           && (match creationParent pending with
+                               | Some parent ->
+                                   // A replacement can occupy the retained path without owning the creation.
+                                   inside pending.SourcePath
+                                   || parent.ItemId
+                                      |> Option.exists (fun id ->
+                                          id = change.Item.ItemId
+                                          || items
+                                             |> Array.exists (fun item -> item.ItemId = id && diskPath items item |> Option.exists inside))
+                               | None ->
+                                   pending.SourceObject.IsSome
+                                   && (inside pending.SourcePath
+                                       || pending.MaterializedBase
+                                          |> Option.exists (fun materialized ->
+                                              items
+                                              |> Array.exists (fun item -> item.ItemId = materialized.ItemId && diskPath items item |> Option.exists inside)))))
 
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then
@@ -2170,6 +2507,18 @@ module internal LibrarySynchronization =
                             Directory.Move(priorTarget, target)
                         else
                             Directory.CreateDirectory(target) |> ignore
+
+                    // A live replacement can still own the source directory. Finish the child moves
+                    // before completing the restore, while its incoming row still supports replay.
+                    if previous |> Option.exists (fun old -> old.Tombstone.IsSome) then
+                        finishConflictCopyMoves configuration
+
+                    // Watch must compare a retained child at its new path before the next capture.
+                    if differentPath then
+                        let rows = retainedRenameRows items operations priorPath targetRelative
+
+                        if rows.Length > 0 then
+                            recordConflictCopyMove configuration.GraceStatusFile configuration.RepositoryId rows
                 else
                     if LibraryFilesystem.fingerprint target <> expectedContent then
                         let! bytes = verifiedContent change.Item
@@ -2450,8 +2799,11 @@ module internal LibrarySynchronization =
                             && (submitted
                                 || lastCapture.Captured
                                 || before.AppliedCursor <> (state configuration).AppliedCursor)
-                    with :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun ->
-                        catalogAdded <- true
+                    with
+                    | SubmitRetainedChild ->
+                        caughtUp <- false
+                        again <- pagesLeft.Value > 0
+                    | :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun -> catalogAdded <- true
 
                     // A Library was added while this run was working. Everything done so far is durable and idempotent,
                     // so switch to the new catalog and go around again.

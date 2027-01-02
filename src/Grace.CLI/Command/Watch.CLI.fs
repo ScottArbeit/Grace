@@ -3524,12 +3524,25 @@ module Watch =
     /// Restores the evidence-retirement interleaving probe after deterministic Watch resync transition tests.
     let internal resetBeforeGraceWatchResyncEvidenceRetirementProbeForWatchTests () = beforeGraceWatchResyncEvidenceRetirementProbe <- fun () -> ()
 
+    /// Capture deletion generations before reading the working tree.
+    let private snapshotStatusTriggers () =
+        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+
+    /// A later deletion at the same path must survive the completed scan.
+    let private retireStatusTriggers (snapshot: StatusUpdateTriggerSnapshot array) =
+        for trigger in snapshot do
+            let pair = KeyValuePair(trigger.RelativePath, trigger.Generation)
+
+            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
+            |> ignore
+
     /// Atomically retires recovery evidence and resumes incremental mode only while this exact attempt still owns recovery.
-    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths =
+    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths scannedTriggers =
         lock graceWatchResyncTransitionLock (fun () ->
             if isGraceWatchResyncAttemptActive attempt then
                 retireFileRecoveryEvidenceForPaths recoveredEvidencePaths
                 removeUploadedFileVersionsForPaths recoveredEvidencePaths
+                retireStatusTriggers scannedTriggers
                 setGraceWatchRuntimeMode GraceWatchRuntimeMode.HealthyIncremental
                 true
             else
@@ -5347,9 +5360,7 @@ module Watch =
         |> Seq.toArray
 
     /// Coordinates status only trigger snapshot behavior for this CLI command path.
-    let private statusOnlyTriggerSnapshot () =
-        directoriesToProcess.Keys.ToArray(),
-        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+    let private statusOnlyTriggerSnapshot () = directoriesToProcess.Keys.ToArray(), snapshotStatusTriggers ()
 
     /// Coordinates drain status only triggers behavior for this CLI command path.
     let private drainStatusOnlyTriggers (directorySnapshot: string array) (statusTriggerSnapshot: StatusUpdateTriggerSnapshot array) =
@@ -5358,11 +5369,7 @@ module Watch =
         for directory in directorySnapshot do
             directoriesToProcess.TryRemove(directory, &removedPendingDirectory) |> ignore
 
-        for statusTrigger in statusTriggerSnapshot do
-            let pair = KeyValuePair(statusTrigger.RelativePath, statusTrigger.Generation)
-
-            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
-            |> ignore
+        retireStatusTriggers statusTriggerSnapshot
 
     /// Drains the watch work proven by either a scan-derived update or the matched pre-derived differences.
     let private drainAppliedStatusWork
@@ -8761,6 +8768,7 @@ module Watch =
 
     /// Publish only after the complete set of DirectoryVersions has been built.
     let private saveBuiltStatus
+        (statusChanges: List<FileSystemDifference>)
         (clients: WatchSaveClients)
         (resyncAttempt: int64 option, reportFailure)
         graceStatus
@@ -8974,7 +8982,7 @@ module Watch =
                             | _ -> do! clients.UpdateObjectCache finalOutcome.NewDirectoryVersions
 
                             // Apply incremental changes to the Grace Status DB.
-                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
+                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions statusChanges
 
                             match localReferenceIntent.Value, completedLocalReferenceId with
                             | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
@@ -9008,10 +9016,12 @@ module Watch =
         task {
             printDifferences differences
 
+            let statusChanges = changesForStatus (currentLibraries ()) graceStatus differences
+
             let! built =
                 task {
                     try
-                        let! result = clients.BuildUpdatedGraceStatus graceStatus differences
+                        let! result = clients.BuildUpdatedGraceStatus graceStatus statusChanges
                         return Some result
                     with :? WorkingFileReadException as ex ->
                         if statusSideEffectStillAllowed "working-file retry queueing" then
@@ -9023,7 +9033,7 @@ module Watch =
 
             match built with
             | None -> return None
-            | Some result -> return! saveBuiltStatus clients (resyncAttempt, reportFailure) graceStatus differences correlationId result
+            | Some result -> return! saveBuiltStatus statusChanges clients (resyncAttempt, reportFailure) graceStatus differences correlationId result
         }
 
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
@@ -9729,6 +9739,7 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
+                            let scannedTriggers = snapshotStatusTriggers ()
                             let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
@@ -9760,7 +9771,7 @@ module Watch =
 
                                 beforeGraceWatchResyncEvidenceRetirementProbe ()
 
-                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths then
+                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths scannedTriggers then
                                     let materializationPendingLatchOwned = hasManualPendingWatchWorkStatusFlag ()
 
                                     if materializationPendingLatchOwned then

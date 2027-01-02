@@ -573,6 +573,18 @@ module Repository =
                             | AzureBlobStorage ->
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
 
+                                let! libraries =
+                                    getCurrentLibraries
+                                        parameters.OwnerId
+                                        parameters.OwnerName
+                                        parameters.OrganizationId
+                                        parameters.OrganizationName
+                                        parameters.RepositoryId
+                                        parameters.RepositoryName
+                                        parameters.CorrelationId
+
+                                use _policy = beginLibraryPolicy libraries
+
                                 match parseResult |> hasOutput with
                                 | showProgress ->
                                     let! graceStatus =

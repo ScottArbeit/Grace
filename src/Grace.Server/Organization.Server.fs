@@ -229,7 +229,10 @@ module Organization =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                let! response = context |> result500ServerError graceError
+                let route = Middleware.ValidateIdsDecisions.endpointPath (context.GetEndpoint()) "/organization"
+                do! logRequestFailure context route (ex.GetType().Name)
+                return response
         }
 
     /// Generic processor for Organization queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -416,9 +419,12 @@ module Organization =
                     // The documented answer is the RepositoryId -> RepositoryName map itself.
                     return! processRawQuery context parameters validations 1 query
                 with ex ->
-                    return!
+                    let! response =
                         context
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+
+                    do! logRequestFailure context "/organization/listRepositories" (ex.GetType().Name)
+                    return response
             }
 
     /// Delete an organization.
@@ -492,13 +498,13 @@ module Organization =
 
                     return result
                 with ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
                     let graceError =
                         (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance("Path", context.Request.Path.Value)
 
-                    return! context |> result500ServerError graceError
+                    let! response = context |> result500ServerError graceError
+                    do! logRequestFailure context "/organization/get" (ex.GetType().Name)
+                    return response
             }

@@ -19046,6 +19046,71 @@ module WatchTests =
             Watch.requestGraceWatchExplicitResyncForWatchTests "superseding recovery cancellation"
             Task.FromResult(List<FileSystemDifference>()))
 
+    /// A replayed replacement can report both deletion and change. Only the scanned deletion is covered.
+    [<TestCase(false); TestCase(true); Category("CurrentBranchMaterializationPublication")>]
+    let ``resync retires only the scanned deletion after replacement upload`` (deleteAgain: bool) =
+        withTempRepo (fun root ->
+            use _scope = Watch.usePathRootForWatchTests root
+            let path = Path.Combine(root, "note.txt")
+            let status = graceStatusTracking [| "note.txt" |] Array.empty<string>
+            let readStatus () = Task.FromResult(status)
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests readStatus
+            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests readStatus
+            Watch.setGraceWatchPendingWorkStatusFlagForWatchTests true
+            Watch.requestGraceWatchExplicitResyncForWatchTests "replacement during replay"
+            Watch.enqueueStatusUpdateTriggerFrom root path |> should equal true
+            File.WriteAllText(path, "changed")
+            Watch.OnChanged(changedEvent path)
+            let mutable uploads = 0
+            let mutable scans = 0
+
+            let upload _ file =
+                File.ReadAllText(file) |> should equal "changed"
+                uploads <- uploads + 1
+                recordUploadedFileVersion file
+                Task.FromResult(())
+
+            let scan _ =
+                scans <- scans + 1
+
+                if deleteAgain && scans = 1 then
+                    Watch.enqueueStatusUpdateTriggerFrom root path |> should equal true
+
+                Task.FromResult(List<FileSystemDifference>())
+
+            let recover () =
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun _ _ -> failwith "unexpected incremental Save")
+                    scan
+                    (fun _ _ _ -> failwith "unexpected duplicate Save")
+                    (fun _ _ _ -> Task.FromResult(()))
+                    Services.updateGraceWatchInterprocessFile)
+                    .GetAwaiter()
+                    .GetResult()
+
+            recover ()
+            uploads |> should equal 1
+            scans |> should equal 1
+
+            if deleteAgain then
+                Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+
+                Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+                |> should equal [| "note.txt" |]
+
+                recover ()
+
+            Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+            |> should be Empty
+
+            Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+            Watch.hasManualPendingWatchWorkStatusFlagForWatchTests () |> should equal false
+            uploads |> should equal 1)
+
     /// Verifies successful active resync retains its pending anchors until clean IPC is republished and verified.
     [<Test; Category("CurrentBranchMaterializationPublication")>]
     let ``successful resync clears materialization pending latch only after verified clean publication`` () =

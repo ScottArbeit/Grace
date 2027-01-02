@@ -180,7 +180,7 @@ module Common =
             }
 
         /// Defines structured data exchanged by CLI helpers.
-        type DoctorCheckDto = { Id: string; Category: string; Title: string; Description: string; DefaultEnabled: bool; SupportsOffline: bool }
+        type DoctorCheckDto = { Id: string; Category: string; Title: string; Description: string; DefaultEnabled: bool }
 
         /// Defines structured data exchanged by CLI helpers.
         type DoctorCheckResultDto = { Id: string; Category: string; Title: string; Status: string; Severity: string; Summary: string }
@@ -195,7 +195,6 @@ module Common =
                 Status: string
                 ExitCode: int
                 Full: bool
-                Offline: bool
                 Strict: bool
                 ListOnly: bool
                 RequestedChecks: string array
