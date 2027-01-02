@@ -5122,7 +5122,7 @@ module Watch =
         |> Option.iter deferTransitionConfigurationReload
 
     /// Combines status differences without applying the same filesystem observation twice.
-    let private mergeStatusDifferences (first: List<FileSystemDifference>) (second: List<FileSystemDifference>) =
+    let internal mergeStatusDifferences (first: List<FileSystemDifference>) (second: List<FileSystemDifference>) =
         let merged = List<FileSystemDifference>()
         let mutable index: HashSet<FileSystemDifference> option = None
 
@@ -5176,8 +5176,22 @@ module Watch =
         |> Seq.exists (fun uploadedFileVersion ->
             String.Equals(normalizeRelativePath uploadedFileVersion.RelativePath, normalizedRelativePath, watchPathComparison))
 
+    /// A matching current event keeps the original pending record. Only the remaining processed paths need a live upload check.
+    let private pathsRequiringUploadCheck (processedPaths: string array) (events: List<FileSystemDifference>) comparison differenceType =
+        let paths = HashSet<string>(processedPaths, stringComparerForWatchPathComparison comparison)
+
+        for difference in events do
+            if
+                difference.FileSystemEntryType = FileSystemEntryType.File
+                && difference.DifferenceType = differenceType
+            then
+                paths.Remove(normalizeRelativePath difference.RelativePath) |> ignore
+
+        paths
+
     /// Combines retryable pending differences with the current event-derived result for the same watch pass.
-    let private mergeCurrentStatusDifferences
+    let internal mergeCurrentStatusDifferences
+        (hasUploadedFileVersionForPath: RelativePath -> bool)
         (processedFilePaths: RelativePath seq)
         (pendingDifferences: List<FileSystemDifference>)
         (eventDerivedDifferences: List<FileSystemDifference>)
@@ -5186,17 +5200,55 @@ module Watch =
 
         let processedUploadedPaths = processedFilePaths |> Seq.map normalizeRelativePath |> Seq.toArray
 
+        let indexes =
+            if pendingDifferences.Count <= 8 || processedUploadedPaths.Length = 0 then
+                None
+            else
+                Some(Dictionary<struct (StringComparison * DifferenceType), HashSet<string>>())
+
+        /// Scan small retries directly, using the current comparison for each path.
+        let scanForUploadCheck (difference: FileSystemDifference) path =
+            processedUploadedPaths
+            |> Array.exists (fun processedPath -> String.Equals(path, processedPath, watchPathComparison))
+            && not (eventDerivedDifferences.Exists(statusDifferenceMatches difference))
+
+        /// Index only the file kinds and comparison policies encountered in this pass.
+        let needsUploadCheck (difference: FileSystemDifference) path comparison =
+            match indexes with
+            | None -> scanForUploadCheck difference path
+            | Some byComparisonAndKind ->
+                let key = struct (comparison, difference.DifferenceType)
+
+                let paths =
+                    match byComparisonAndKind.TryGetValue(key) with
+                    | true, paths -> paths
+                    | false, _ ->
+                        let paths = pathsRequiringUploadCheck processedUploadedPaths eventDerivedDifferences comparison difference.DifferenceType
+                        byComparisonAndKind.Add(key, paths)
+                        paths
+
+                // A configuration reload can change the policy while the index is being built.
+                if watchPathComparison = comparison then
+                    paths.Contains(path)
+                else
+                    scanForUploadCheck difference path
+
         for pendingDifference in pendingDifferences do
             let supersededUploadedDifference =
-                isUploadedFileAddOrChangeDifference pendingDifference
-                && hasUploadedFileVersionForPath pendingDifference.RelativePath
-                && processedUploadedPaths
-                   |> Array.exists (fun processedPath ->
-                       String.Equals(normalizeRelativePath pendingDifference.RelativePath, processedPath, watchPathComparison))
-                && not (
-                    eventDerivedDifferences
-                    |> Seq.exists (statusDifferenceMatches pendingDifference)
-                )
+                if
+                    isUploadedFileAddOrChangeDifference pendingDifference
+                    && processedUploadedPaths.Length > 0
+                then
+                    let path = normalizeRelativePath pendingDifference.RelativePath
+                    let comparison = watchPathComparison
+
+                    // Uploads can be retired during resync. Recheck membership if the path policy changed during the live lookup.
+                    needsUploadCheck pendingDifference path comparison
+                    && hasUploadedFileVersionForPath pendingDifference.RelativePath
+                    && (comparison = watchPathComparison
+                        || needsUploadCheck pendingDifference path watchPathComparison)
+                else
+                    false
 
             if not supersededUploadedDifference then
                 retainedPendingDifferences.Add(pendingDifference)
@@ -9905,7 +9957,11 @@ module Watch =
                             splitApplicableStatusDifferences
                                 graceStatus
                                 statusTriggerSnapshot
-                                (mergeCurrentStatusDifferences processedFileRelativePathsForStatus startupPendingDifferences eventDerivedDifferences)
+                                (mergeCurrentStatusDifferences
+                                    hasUploadedFileVersionForPath
+                                    processedFileRelativePathsForStatus
+                                    startupPendingDifferences
+                                    eventDerivedDifferences)
 
                         let statusApplicationModeStillTrusted () =
                             let runtimeModeBeforeStatusApplication = currentGraceWatchRuntimeMode ()

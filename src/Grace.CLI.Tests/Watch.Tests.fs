@@ -14146,6 +14146,106 @@ module WatchTests =
 
             afterProcessing.StatusUpdateTriggers |> should equal Array.empty<string>)
 
+    /// A failed apply leaves current events pending. A later upload can supersede another observation on retry.
+    [<Test>]
+    let ``indexed Watch differences preserve event order across a pending upload retry`` () =
+        /// Builds a synthetic file observation without touching the working tree.
+        let file kind path = FileSystemDifference.Create kind FileSystemEntryType.File path
+
+        let pending =
+            List<FileSystemDifference>(
+                [
+                    file Add "same.txt"
+                    file Change "replace.txt"
+                    file Delete "gone.txt"
+                    file Add "waiting.txt"
+                    file Change "same.txt"
+                    file Change "unprocessed.txt"
+                    file Add "retired.txt"
+                    file Change "keep.txt"
+                    file Add "last.txt"
+                ]
+            )
+
+        let processed =
+            [
+                "same.txt"
+                "replace.txt"
+                "waiting.txt"
+                "retired.txt"
+                "keep.txt"
+                "new.txt"
+            ]
+
+        let events =
+            List<FileSystemDifference>(
+                [
+                    file Change "keep.txt"
+                    file Add "replace.txt"
+                    file Add "same.txt"
+                    file Add "new.txt"
+                ]
+            )
+
+        let uploaded =
+            HashSet<string>(
+                [
+                    "same.txt"
+                    "replace.txt"
+                    "retired.txt"
+                    "keep.txt"
+                    "new.txt"
+                    "unprocessed.txt"
+                ]
+            )
+
+        let lookups = List<string>()
+
+        /// Records live upload queries so an unnecessary scan also fails the test.
+        let hasUpload path =
+            lookups.Add(path)
+            uploaded.Contains(path)
+
+        let first = Watch.mergeCurrentStatusDifferences hasUpload processed pending events
+
+        first.ToArray()
+        |> should
+            equal
+            [|
+                file Add "same.txt"
+                file Delete "gone.txt"
+                file Add "waiting.txt"
+                file Change "unprocessed.txt"
+                file Change "keep.txt"
+                file Add "last.txt"
+                file Add "replace.txt"
+                file Add "new.txt"
+            |]
+
+        Assert.That(first[0], Is.SameAs(pending[0]))
+        Assert.That(first[4], Is.SameAs(pending[7]))
+        Assert.That(lookups, Is.EquivalentTo([| "replace.txt"; "waiting.txt"; "same.txt"; "retired.txt" |]))
+
+        // Until apply succeeds, Watch keeps both the original observations and the new events.
+        let retryPending = Watch.mergeStatusDifferences pending events
+        lookups.Clear()
+        uploaded.Add("waiting.txt") |> ignore
+        let retry = Watch.mergeCurrentStatusDifferences hasUpload processed retryPending events
+        Assert.That(lookups, Is.EquivalentTo([| "replace.txt"; "waiting.txt"; "same.txt"; "retired.txt" |]))
+
+        retry.ToArray()
+        |> should
+            equal
+            [|
+                file Add "same.txt"
+                file Delete "gone.txt"
+                file Change "unprocessed.txt"
+                file Change "keep.txt"
+                file Add "last.txt"
+                file Add "replace.txt"
+                file Add "new.txt"
+            |]
+
     /// Verifies that live file observations do not apply a stale startup delete for the same recreated path.
     [<Test>]
     let ``startup live change suppresses stale delete for same path without scan`` () =
