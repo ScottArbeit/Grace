@@ -534,8 +534,13 @@ module Reference =
                 | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion _ when
                     reminder.ReminderTime > getCurrentInstant ()
                     && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+                    && state.State.Exists(fun event ->
+                        match event.Event with
+                        | ReferenceEventType.LogicalDeleted _ -> true
+                        | _ -> false)
                     ->
-                    // An earlier query may have selected this ID before Undelete renewed its expiry.
+                    // A queued delivery can race renewal from the first logical delete onward, including
+                    // before Undelete commits. An untouched Save or Checkpoint still permits explicit early delivery.
                     return Error(GraceError.Create "Automatic expiry is not due yet." reminder.CorrelationId)
                 | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                     referenceDto.DeletedAt.IsSome
