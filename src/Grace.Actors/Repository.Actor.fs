@@ -857,10 +857,14 @@ module Repository =
                 this.correlationId <- correlationId
                 repositoryDto.UpdatedAt.IsSome |> returnTask
 
-            /// Reports whether the repository has any persisted domain events.
+            /// A new Repository and its child Branches remain eligible for init until another Reference is stored.
             member this.IsEmpty correlationId =
-                this.correlationId <- correlationId
-                repositoryDto.InitializedAt.IsNone |> returnTask
+                task {
+                    this.correlationId <- correlationId
+                    let repositoryId = repositoryDto.RepositoryId
+                    let! hasContent = repositoryHasContent repositoryId (initialPromotionReferenceId repositoryId)
+                    return not hasContent
+                }
 
             /// Reports whether this Repository actor state is marked logically deleted.
             member this.IsDeleted correlationId =

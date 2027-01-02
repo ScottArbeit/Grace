@@ -564,6 +564,8 @@ module Repository =
                                 CorrelationId = parameters.CorrelationId
                             )
 
+                        // The initial Promotion and automatic child Branch Rebases allow init. Any other stored Reference
+                        // blocks it. Uploading DirectoryVersions without creating a Reference leaves init retryable.
                         let! repositoryIsEmpty = environment.IsRepositoryEmpty isEmptyParameters
 
                         match checkInitResponse parameters.CorrelationId repositoryIsEmpty with
@@ -937,14 +939,6 @@ module Repository =
 
                                     return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
                             | provider -> return Error(GraceError.Create (unsupportedStorageMessage provider) (getCorrelationId parseResult))
-                    // Take functionality from grace maint update... most of it is already there.
-                    // We need to double-check that we have the correct owner/organization/repository because we're
-                    //   going to be uploading files to object storage placed in containers named after the owner/organization/repository.
-                    // Test on small, medium, and large repositories.
-                    // Test on repositories with multiple branches - should fail.
-                    // Test on repositories with only initial branch and no references - should succeed.
-                    // Test on repositories with only initial branch and references - should fail.
-                    // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
             with
