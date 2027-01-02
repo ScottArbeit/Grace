@@ -571,6 +571,103 @@ module HelpDoesNotReadConfigTests =
             graceIds.HasRepository |> should equal false
             graceIds.HasBranch |> should equal false)
 
+    /// Runs the list-roles action with one in-memory SDK reply and captures both console streams.
+    let private runListRoles (format: string) select (reply: GraceResult<Grace.Types.Authorization.RoleDefinition list>) expectedExit =
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--correlation-id"
+                    "roles-request"
+                    "--output"
+                    format
+                    "authorize"
+                    "list-roles"
+                    if select then
+                        yield! [| "--select"; "RoleId" |]
+                |]
+            )
+
+        parsed.Errors.Count |> should equal 0
+        let calls = ResizeArray<string>()
+
+        let command =
+            Command.Access.ListRoles(fun parameters ->
+                calls.Add(parameters.CorrelationId)
+                System.Threading.Tasks.Task.FromResult reply)
+
+        let stdout, stderr =
+            captureStdoutAndStderr (fun () ->
+                // Spectre's default enrichers can turn ANSI codes back on in GitHub Actions.
+                let settings =
+                    AnsiConsoleSettings(
+                        Ansi = AnsiSupport.No,
+                        ColorSystem = ColorSystemSupport.NoColors,
+                        Out = AnsiConsoleOutput(Console.Out),
+                        Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
+                    )
+
+                AnsiConsole.Console <- AnsiConsole.Create(settings)
+                AnsiConsole.Profile.Width <- 512
+
+                command
+                    .InvokeAsync(parsed, CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+                |> should equal expectedExit)
+
+        Seq.toList calls |> should equal [ "roles-request" ]
+        stderr |> should equal String.Empty
+        stdout
+
+    /// A refusal keeps the server's message and correlation ID even when the caller requested a field.
+    [<TestCase("Normal", false)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Silent", false)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Verbose", false)>]
+    [<TestCase("Normal", true)>]
+    [<TestCase("Verbose", true)>]
+    let ``authorize list-roles reports a refusal once`` (format: string, select: bool) =
+        let message = "Cannot list roles [read]."
+        let error = (GraceError.Create message "roles-reply").enhance ("StatusCode", "Forbidden")
+        let output = runListRoles format select (Error error) -1
+
+        /// Parse the whole document so extra progress, diagnostics or a second error fail the test.
+        let assertError json =
+            use document = parseJsonOutput json
+            let root = document.RootElement
+            root.GetProperty("Error").GetString() |> should equal message
+            root.GetProperty("CorrelationId").GetString() |> should equal "roles-reply"
+            root.GetProperty("Properties").GetProperty("StatusCode").GetString() |> should equal "Forbidden"
+
+        match format with
+        | _ when select -> assertError output
+        | "Json" -> assertError output
+        | "Silent" -> output |> should equal String.Empty
+        | "Verbose" ->
+            let details = output.IndexOf('{')
+            details |> should be (greaterThan 0)
+            let summary = output.Substring(0, details)
+            summary.Split(message).Length |> should equal 2
+            summary |> should not' (contain "Sending command")
+            assertError (output.Substring(details))
+        | _ -> output.Trim() |> should equal message
+
+    /// Selecting an object property from a list must report the projection error without printing the list first.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``authorize list-roles keeps selection errors JSON only`` format =
+        let output = runListRoles format true (Ok(GraceReturnValue.Create [] "roles-reply")) -1
+        use document = parseJsonOutput output
+        document.RootElement.GetProperty("Error").GetString() |> should contain "cannot read 'RoleId'"
+        document.RootElement.GetProperty("CorrelationId").GetString() |> should equal "roles-reply"
+
+    /// Normal success still prints the empty list message.
+    [<Test>]
+    let ``authorize list-roles shows an empty result`` () =
+        let output = runListRoles "Normal" false (Ok(GraceReturnValue.Create [] "roles-reply")) 0
+        output |> should contain "No roles found."
+
     /// Verifies that a system permission preflight does not require repository-local Grace configuration.
     [<Test>]
     let ``authz check system scope does not require graceconfig`` () =
