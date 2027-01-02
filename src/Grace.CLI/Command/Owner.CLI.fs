@@ -46,16 +46,15 @@ module Owner =
         let mutable returnedId = Guid.Empty
         let mutable requestedGuid = Guid.Empty
 
-        if not (returnValue.Properties.TryGetValue(propertyName, &value))
-           || not (Guid.TryParse($"{value}", &returnedId))
-           || returnedId = Guid.Empty then
+        if
+            not (returnValue.Properties.TryGetValue(propertyName, &value))
+            || not (Guid.TryParse($"{value}", &returnedId))
+            || returnedId = Guid.Empty
+        then
             Error $"The command succeeded, but the server didn't return a usable {propertyName}. Your local configuration wasn't changed."
         elif
             not (String.IsNullOrEmpty requestedId)
-            && not (
-                Guid.TryParse(requestedId, &requestedGuid)
-                && requestedGuid = returnedId
-            )
+            && not (Guid.TryParse(requestedId, &requestedGuid) && requestedGuid = returnedId)
         then
             Error
                 $"The command succeeded, but the server returned {propertyName} {returnedId} instead of {requestedId}. Your local configuration wasn't changed."
@@ -215,8 +214,11 @@ module Owner =
 
     // Get subcommand
     /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-    type Get() =
+    type Get internal (send: Parameters.Owner.GetOwnerParameters -> System.Threading.Tasks.Task<GraceResult<Grace.Types.Owner.OwnerDto>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = Get(fun parameters -> Grace.SDK.Owner.Get(parameters))
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -245,7 +247,7 @@ module Owner =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! result = Owner.Get(parameters)
+                                            let! result = send parameters
                                             t0.Increment(100.0)
                                             return result
                                         })
@@ -258,7 +260,7 @@ module Owner =
                                 return Ok graceReturnValue |> renderOutput parseResult
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                         else
-                            let! result = Owner.Get(parameters)
+                            let! result = send parameters
 
                             match result with
                             | Ok graceReturnValue ->
@@ -322,7 +324,7 @@ module Owner =
                         match result with
                         | Ok returnValue ->
                             match saveRenamedOwner Current updateConfigurationForCommand parameters.OwnerId parameters.NewName returnValue with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
                         | Error _ -> ()
 

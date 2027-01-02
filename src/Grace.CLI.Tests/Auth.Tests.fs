@@ -9,6 +9,7 @@ open Grace.Shared.Parameters.Auth
 open Grace.Shared.Parameters.Storage
 open Grace.Types
 open Grace.Types.Common
+open Microsoft.Identity.Client.Extensions.Msal
 open NodaTime
 open NUnit.Framework
 open Spectre.Console
@@ -628,6 +629,108 @@ module AuthTests =
         |> should equal "2024-01-01T00:00:00Z"
 
         interactive.GetProperty("Subject").GetString() |> should equal subject
+
+    /// Passes the saved sign-in read result to the command's status builder.
+    let private statusFromRead (bundle: Auth.TokenBundle option, error: string option) graceTokenValid =
+        Auth.buildAuthStatus
+            { defaultStatusContext (Instant.FromUtc(2024, 1, 1, 0, 0)) with
+                GraceTokenPresent = graceTokenValid
+                GraceTokenValid = graceTokenValid
+                InteractiveConfigured = true
+                InteractiveTokenPresent = bundle.IsSome
+                SecureStoreAvailable = error.IsNone
+                SecureStoreError = error
+            }
+
+    /// Supplies synthetic bytes or exceptions without opening a token store.
+    let private savedSignInStatus read graceTokenValid = statusFromRead (Auth.readSavedSignIn read) graceTokenValid
+
+    /// MSAL can return an empty array when Windows denies a read of an existing cache.
+    [<TestCase(FileShare.None)>]
+    [<TestCase(FileShare.ReadWrite)>]
+    [<Platform("Win")>]
+    let ``authenticate status distinguishes a locked Windows cache from an absent or empty cache`` (sharing: FileShare) =
+        task {
+            let scratch = Directory.CreateTempSubdirectory("grace-status-")
+
+            try
+                let properties = StorageCreationPropertiesBuilder("synthetic.bin", scratch.FullName).Build()
+                let! helper = MsalCacheHelper.CreateAsync(properties, null)
+                let path = properties.CacheFilePath
+
+                /// Exercise the same Windows read and status decisions as the command.
+                let status valid = statusFromRead (Auth.readSavedSignInForStatus properties helper) valid
+
+                (status false).Status |> should equal "Not authenticated"
+                File.WriteAllBytes(path, Array.empty)
+                (status false).Status |> should equal "Not authenticated"
+                File.WriteAllText(path, "synthetic-token")
+                use _locked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, sharing)
+                let result = status false
+                result.Status |> should equal "Unable to determine sign-in status"
+                result.Authenticated.IsNone |> should equal true
+                result.Sources.Interactive.TokenPresent.IsNone |> should equal true
+
+                result.Diagnostics
+                |> Array.map _.Message
+                |> should equal [| "An I/O error prevented reading the saved sign-in." |]
+
+                let json = (assertSerializedAuthStatusJson result).GetRawText()
+                json.Contains("synthetic-token") |> should equal false
+                json.Contains("synthetic.bin") |> should equal false
+                json.Contains(scratch.Name) |> should equal false
+                (status true).Authenticated |> should equal (Some true)
+            finally
+                scratch.Delete(true)
+        }
+
+    /// A failed read must explain why the sign-in state is unknown without echoing private details.
+    [<TestCase("denied", "Access to the saved sign-in was denied.")>]
+    [<TestCase("io", "An I/O error prevented reading the saved sign-in.")>]
+    [<TestCase("invalid", "The saved sign-in has an invalid format.")>]
+    [<TestCase("null", "The saved sign-in has an invalid format.")>]
+    [<TestCase("other", "Secure storage could not read the saved sign-in.")>]
+    let ``authenticate status reports saved sign-in read failures safely`` (failure: string, reason: string) =
+        let details = "synthetic-token C:\\private\\cache"
+
+        let status =
+            savedSignInStatus
+                (fun () ->
+                    match failure with
+                    | "denied" -> raise (UnauthorizedAccessException(details))
+                    | "io" -> raise (IOException(details))
+                    | "invalid" -> Encoding.UTF8.GetBytes(details)
+                    | "null" -> Encoding.UTF8.GetBytes("null")
+                    | _ -> raise (InvalidOperationException(details)))
+                false
+
+        status.Status |> should equal "Unable to determine sign-in status"
+        status.Authenticated.IsNone |> should equal true
+        status.Sources.Interactive.TokenPresent.IsNone |> should equal true
+        status.Sources.Interactive.Error |> should equal (Some reason)
+        status.Diagnostics |> Array.map _.Message |> should equal [| reason |]
+        let json = (assertSerializedAuthStatusJson status).GetRawText()
+        json.Contains("synthetic-token") |> should equal false
+        json.Contains("private") |> should equal false
+
+    /// An empty store still means there is no cached sign-in.
+    [<Test>]
+    let ``authenticate status preserves an empty saved sign-in`` () =
+        for bytes in [ null; Array.empty<byte> ] do
+            let status = savedSignInStatus (fun () -> bytes) false
+            status.Status |> should equal "Not authenticated"
+            status.Authenticated |> should equal (Some false)
+            status.ActiveSource |> should equal "Interactive (no cached token)"
+            status.Sources.Interactive.TokenPresent |> should equal (Some false)
+            status.Diagnostics.Length |> should equal 0
+
+    /// A saved sign-in read failure does not override a valid environment token.
+    [<Test>]
+    let ``authenticate status keeps the environment token active when the saved sign-in read fails`` () =
+        let status = savedSignInStatus (fun () -> raise (IOException())) true
+        status.Authenticated |> should equal (Some true)
+        status.ActiveSource |> should equal "Environment (GRACE_TOKEN)"
+        status.Sources.Interactive.Error.IsSome |> should equal true
 
     /// Verifies that auth status json reports expired interactive cache as unauthenticated.
     [<Test>]

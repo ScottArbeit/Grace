@@ -38,21 +38,16 @@ type DirectoryVersionWriteTests() =
 
         try
             operation ()
-        with
-        | ex -> caught <- Some ex
+        with ex ->
+            caught <- Some ex
 
-        caught
-        |> Option.defaultWith (fun () -> failwith "Expected a failed write.")
+        caught |> Option.defaultWith (fun () -> failwith "Expected a failed write.")
 
     /// Substitute a faulted task for the SDK call.
     let run ex = executor.ExecuteOperation(Func<unit, Task<string>>(fun () -> Task.FromException<string>(ex)), (), CancellationToken.None)
 
     /// Observe the exception before the persistence provider applies its general wrapper.
-    let rejected event report ex =
-        capture (fun () ->
-            (DirectoryVersionWrite.write event report (fun () -> run ex :> Task))
-                .GetAwaiter()
-                .GetResult())
+    let rejected event report ex = capture (fun () -> (DirectoryVersionWrite.write event report (fun () -> run ex :> Task)).GetAwaiter().GetResult())
 
     /// Use the same rethrow as the provider and the same error handler as ApplyEvent.
     let wrapped ex = capture (fun () -> WrappedException.CreateAndRethrow ex)
@@ -60,22 +55,19 @@ type DirectoryVersionWriteTests() =
 
     /// Return the actor's missing-child result without starting a silo.
     let missingChildren (parent: DirectoryVersion) : GraceResult<string> =
-        match (Grace.Actors.DirectoryVersion.collectChildDirectoryVersionsForValidation (fun _ -> Task.FromResult None) "synthetic" parent)
-            .GetAwaiter()
-            .GetResult()
-            with
+        match
+            (Grace.Actors.DirectoryVersion.collectChildDirectoryVersionsForValidation (fun _ -> Task.FromResult None) "synthetic" parent)
+                .GetAwaiter()
+                .GetResult()
+        with
         | Ok _ -> failwith "Expected a missing child."
         | Error failure -> Error failure
 
     /// Use the attempted IDs, since the actor's error describes its previous state.
     let batchFailure (entries: (DirectoryVersion * GraceResult<string>) list) =
-        let ids =
-            entries
-            |> Seq.map (fun (version, _) -> version.DirectoryVersionId)
+        let ids = entries |> Seq.map (fun (version, _) -> version.DirectoryVersionId)
 
-        let results =
-            entries
-            |> Seq.map (fun (version, result) -> Some version, result)
+        let results = entries |> Seq.map (fun (version, result) -> Some version, result)
 
         match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "synthetic" ids results with
         | Ok _ -> failwith "The rejected save must fail."
@@ -138,12 +130,15 @@ type DirectoryVersionWriteTests() =
 
         if jsonProperties then
             let key = nameof DirectoryVersionEventType
-            rejection.Properties[ key ] <- System.Text.Json.JsonSerializer.SerializeToElement(rejection.Properties[key])
+            rejection.Properties[key] <- System.Text.Json.JsonSerializer.SerializeToElement(rejection.Properties[key])
 
         let result =
-            batchFailure [ child, Error rejection
-                           parent, missingChildren parent
-                           root, missingChildren root ]
+            batchFailure
+                [
+                    child, Error rejection
+                    parent, missingChildren parent
+                    root, missingChildren root
+                ]
 
         Assert.That(result.Error, Does.Contain("Directory 'src/thousands' has 5,000 files. That's too many for one directory"))
         Assert.That(result.Error, Does.Not.Contain("DirectoryVersion"))
@@ -167,11 +162,14 @@ type DirectoryVersionWriteTests() =
         mixed.Directories.AddRange([ child.DirectoryVersionId; absent ])
 
         let result =
-            batchFailure [ child, Error rejection
-                           other, Error(GraceError.Create "unrelated failure" "synthetic")
-                           unrelated, missingChildren unrelated
-                           dependent, missingChildren dependent
-                           mixed, missingChildren mixed ]
+            batchFailure
+                [
+                    child, Error rejection
+                    other, Error(GraceError.Create "unrelated failure" "synthetic")
+                    unrelated, missingChildren unrelated
+                    dependent, missingChildren dependent
+                    mixed, missingChildren mixed
+                ]
 
         Assert.That(result.Error, Does.Contain(rejection.Error))
         Assert.That(result.Error, Does.Contain("unrelated failure"))
@@ -206,12 +204,7 @@ type DirectoryVersionWriteTests() =
 
         Assert.That(rejected (RecursiveSizeSet 1L) reports.Add raw, Is.SameAs(raw))
 
-        Assert.That(
-            (error (RecursiveSizeSet 1L) mapped)
-                .Exception
-                .Message,
-            Is.EqualTo(mapped.Message)
-        )
+        Assert.That((error (RecursiveSizeSet 1L) mapped).Exception.Message, Is.EqualTo(mapped.Message))
 
         Assert.That((error event raw).Exception.Message, Is.EqualTo(raw.Message))
         Assert.That(reports, Is.Empty)
@@ -227,11 +220,7 @@ type DirectoryVersionWriteTests() =
         Assert.That(reports.Count, Is.EqualTo(1))
         Assert.That(reports[0].ActivityId.IsNone, Is.True)
 
-        Assert.That(
-            (error event (rejected event (fun _ -> failwith "logger failed") raw))
-                .Error,
-            Is.EqualTo(result.Error)
-        )
+        Assert.That((error event (rejected event (fun _ -> failwith "logger failed") raw)).Error, Is.EqualTo(result.Error))
 
     /// Suspend two writes, then finish in reverse order with an unrelated call between them.
     [<Test>]
@@ -251,8 +240,7 @@ type DirectoryVersionWriteTests() =
             fun () ->
                 resume.SetResult()
 
-                capture (fun () -> pending.GetAwaiter().GetResult())
-                |> ignore
+                capture (fun () -> pending.GetAwaiter().GetResult()) |> ignore
 
                 Assert.That(reports.Count, Is.EqualTo(1))
                 Assert.That(reports[0].ActivityId, Is.EqualTo(Some id))
@@ -270,7 +258,7 @@ type DirectoryVersionWriteTests() =
         let reports = ResizeArray<DirectoryVersionWrite.Diagnostic>()
 
         let operation =
-            Func<string, Task<string>> (fun value ->
+            Func<string, Task<string>>(fun value ->
                 attempts <- attempts + 1
 
                 if attempts = 1 then
@@ -283,17 +271,164 @@ type DirectoryVersionWriteTests() =
         retry.GetAwaiter().GetResult()
         let token = CancellationToken(true)
 
-        let canceled =
-            capture (fun () ->
-                (write (fun () -> executor.ExecuteOperation(operation, "unused", token) :> Task))
-                    .GetAwaiter()
-                    .GetResult())
+        let canceled = capture (fun () -> (write (fun () -> executor.ExecuteOperation(operation, "unused", token) :> Task)).GetAwaiter().GetResult())
 
-        Assert.That(
-            (canceled :?> OperationCanceledException)
-                .CancellationToken,
-            Is.EqualTo(token)
-        )
+        Assert.That((canceled :?> OperationCanceledException).CancellationToken, Is.EqualTo(token))
 
         Assert.That(attempts, Is.EqualTo(2))
         Assert.That(reports, Is.Empty)
+
+/// Exercise the batch route's per-entry decision with serial actor turns and independently constructed requests.
+[<FixtureLifeCycle(LifeCycle.InstancePerTestCase)>]
+type DirectoryVersionReplayTests() =
+    let repository = Guid.NewGuid()
+    let id = Guid.NewGuid()
+    let events = ResizeArray<DirectoryVersionEventType>()
+    let mutable probes = 0
+    let mutable reads = 0
+    let mutable commands = 0
+    let mutable state = DirectoryVersionDto.Default
+
+    /// Keep the supplied directory hashes unchanged even when a test changes a file.
+    let version path =
+        let item =
+            DirectoryVersion(RepositoryId = repository, DirectoryVersionId = id, RelativePath = ".", Sha256Hash = String('a', 64), Blake3Hash = String('b', 64))
+
+        item.Files.Add(FileVersion(RelativePath = path, Size = 7L, CreatedAt = item.CreatedAt, Sha256Hash = String('c', 64), Blake3Hash = String('d', 64)))
+        item
+
+    /// Count actor reads independently of writes.
+    let read () =
+        reads <- reads + 1
+        Task.FromResult state
+
+    /// Simulate the existing actor's duplicate refusal and the fields it sets on a successful write.
+    let create (item: DirectoryVersion) () : Task<GraceResult<string>> =
+        commands <- commands + 1
+
+        if state.DirectoryVersion.DirectoryVersionId <> Guid.Empty then
+            Task.FromResult(Error(GraceError.Create (DirectoryVersionError.getErrorMessage DirectoryVersionError.DirectoryAlreadyExists) "test"))
+        else
+            let saved = Grace.Actors.DirectoryVersion.normalizeDirectoryVersionForSaveBoundary item
+            saved.HashesValidated <- true
+            events.Add(Created saved)
+            state <- { state with DirectoryVersion = saved }
+            Task.FromResult(Ok(GraceReturnValue.Create "created" "test"))
+
+    /// Send the result through the same aggregation as SaveDirectoryVersions.
+    let batch entries = Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "test" [ id ] (Seq.concat entries)
+
+    /// Run the route's decision with the supplied create turn.
+    let save item turn =
+        task {
+            let results = System.Collections.Concurrent.ConcurrentQueue<DirectoryVersion option * GraceResult<string>>()
+
+            let exists () =
+                probes <- probes + 1
+                Task.FromResult(state.DirectoryVersion.DirectoryVersionId <> Guid.Empty)
+
+            do! Grace.Server.DirectoryVersion.saveEntry "test" item exists turn read results
+            return results.ToArray()
+        }
+
+    /// Hold the first command until the other request has written its event.
+    [<TestCase("a", true)>]
+    [<TestCase("b", false)>]
+    member _.Overlap(path: string, expected: bool) =
+        task {
+            let pending = version path
+            let release = TaskCompletionSource<unit>()
+
+            let delayed () =
+                task {
+                    do! release.Task
+                    return! create pending ()
+                }
+
+            let first = save pending delayed
+            Assert.That(first.IsCompleted, Is.False)
+            let winner = version "a"
+            let! second = save winner (create winner)
+            release.SetResult(())
+            let! result = first
+            Assert.That(batch [ second ] |> Result.isOk, Is.True)
+            Assert.That(batch [ result ] |> Result.isOk, Is.EqualTo(expected), "overlapping save")
+            Assert.That(commands, Is.EqualTo(2))
+            Assert.That(events.Count, Is.EqualTo(1))
+            Assert.That(state.DirectoryVersion.Files[0].RelativePath, Is.EqualTo("a"))
+            Assert.That(batch [ second; result ] |> Result.isOk, Is.EqualTo(expected), "mixed batch")
+            Assert.That((probes, reads), Is.EqualTo((2, 1)))
+        }
+
+    /// Existing IDs still bypass Create and Get, including the local index conversion and deleted state.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.ExistingIndexResend(deleted: bool) =
+        task {
+            let original = version "a"
+            original.Files[0].ContentReference <- FileContentReference.FileManifest FileManifest.Default
+            let! fresh = save original (create original)
+            Assert.That(batch [ fresh ] |> Result.isOk, Is.True)
+            Assert.That((probes, commands, reads, events.Count), Is.EqualTo((1, 1, 0, 1)))
+
+            if deleted then
+                state <- { state with DeletedAt = Some original.CreatedAt }
+
+            let local = original.ToLocalDirectoryVersion DateTime.UnixEpoch
+            let resend = local.ToDirectoryVersion
+            Assert.That(resend.CreatedAt, Is.Not.EqualTo(original.CreatedAt))
+            Assert.That(resend.Files[0].ContentReference, Is.EqualTo(FileContentReference.WholeFileContent))
+
+            for item in [ version "a"; resend; version "different" ] do
+                let! result = save item (create item)
+                Assert.That(result, Is.Empty)
+                Assert.That(batch [ result ] |> Result.isOk, Is.True)
+
+            Assert.That((probes, commands, reads, events.Count), Is.EqualTo((4, 1, 0, 1)))
+            Assert.That(state.DeletedAt.IsSome, Is.EqualTo(deleted))
+            Assert.That(state.DirectoryVersion.Files[0].ContentReference, Is.EqualTo(original.Files[0].ContentReference))
+        }
+
+    /// A missing hash must still fail before Create. Changed child IDs must fail after a race.
+    [<Test>]
+    member _.ValidateAndCompareChildren() =
+        task {
+            let invalid = version "a"
+            invalid.Blake3Hash <- ""
+            let! refused = save invalid (create invalid)
+            Assert.That(batch [ refused ] |> Result.isError, Is.True)
+            Assert.That((commands, reads), Is.EqualTo((0, 0)))
+            let original = version "a"
+            let child = Guid.NewGuid()
+            original.Directories.Add(child)
+            let changed = version "a"
+            changed.Directories.Add(Guid.NewGuid())
+
+            let compete () =
+                task {
+                    let! _ = create original ()
+                    return! create changed ()
+                }
+
+            let! result = save changed compete
+            Assert.That(batch [ result ] |> Result.isError, Is.True, "changed child")
+            Assert.That(state.DirectoryVersion.Directories[0], Is.EqualTo(child))
+            Assert.That(events.Count, Is.EqualTo(1))
+        }
+
+    /// An unrelated create failure must survive even if another writer succeeds.
+    [<Test>]
+    member _.PreserveFailure() =
+        task {
+            let item = version "a"
+
+            let fail () =
+                task {
+                    let! _ = create item ()
+                    return Error(GraceError.Create "validation failed" "test")
+                }
+
+            let! result = save item fail
+            Assert.That(batch [ result ] |> Result.isError, Is.True)
+            Assert.That(reads, Is.Zero)
+        }

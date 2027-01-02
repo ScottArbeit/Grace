@@ -102,7 +102,7 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
         :> Task
 
     /// Starts the server on a free loopback port.
-    static member Start() =
+    static member Start(?observe: HttpContext -> unit) =
         task {
             let blobs = ConcurrentDictionary<string, byte array>()
             let blocks = ConcurrentDictionary<string, byte array>()
@@ -110,7 +110,13 @@ type InMemoryBlobServer private (app: WebApplication, blobs: ConcurrentDictionar
             builder.Logging.ClearProviders() |> ignore
             let app = builder.Build()
             app.Urls.Add "http://127.0.0.1:0"
-            app.Run(RequestDelegate(fun context -> InMemoryBlobServer.Answer(blobs, blocks, context)))
+
+            app.Run(
+                RequestDelegate(fun context ->
+                    observe |> Option.iter (fun record -> record context)
+                    InMemoryBlobServer.Answer(blobs, blocks, context))
+            )
+
             do! app.StartAsync()
             return new InMemoryBlobServer(app, blobs)
         }
@@ -123,7 +129,7 @@ type FileTexts = Map<string, string>
 
 /// One Repository whose real PromotionSet and DirectoryVersion grains run over JSON documents and in-memory blobs. The
 /// Repository, References and receiving Branch are stand-ins, because recomputing only reads them.
-type RecomputeRepository(blobServer: InMemoryBlobServer) =
+type RecomputeRepository(blobServer: InMemoryBlobServer, ?suggest: ConflictResolutionModelRequest -> ConflictResolutionModelResponse) =
     let mutable active = Unchecked.defaultof<IPromotionSetActor>
     let promotionSetId, branchId = Guid.NewGuid(), Guid.NewGuid()
 
@@ -159,7 +165,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         )
 
     let promotionSetDocument: StoredGrainDocument<List<StoredPromotionSetEvent>> = jsonDocument ()
-    let overrides = Dictionary<ArtifactId, Grace.Types.Artifact.ArtifactMetadata>()
+    let artifacts = Dictionary<ArtifactId, Grace.Types.Artifact.ArtifactMetadata>()
 
     /// The SHA-256 and BLAKE3 hashes of a file's text.
     let hashes (text: string) =
@@ -179,6 +185,21 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         with :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) ->
             raise ex.InnerException
 
+    /// Simulate a restart with the saved events but no report metadata in the test repository.
+    member _.ForgetReports() = artifacts.Clear()
+
+    /// A scripted reply from the test Artifact actor, before it records any metadata.
+    member val AcceptReports = true with get, set
+
+    /// Select the Repository's comparison lifetime without changing its saved files.
+    member _.DiffCacheDays
+        with set days = repository <- { repository with DiffCacheDays = days }
+
+    /// Read the saved report bytes without going through the actor's inspection projection.
+    member _.Report(id) =
+        let path = artifacts[id].BlobPath
+        Encoding.UTF8.GetString(blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{path}"])
+
     /// Scores each proposal separately when a test needs mixed confidence in one step.
     member val ScoreProposal: string -> float = fun _ -> 0.9 with get, set
 
@@ -188,7 +209,7 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
         let path = $"overrides/{id}"
         blobServer.Blobs[$"/blobs/{repository.RepositoryId}/{path}"] <- Array.copy bytes
 
-        overrides[id] <-
+        artifacts[id] <-
             { Grace.Types.Artifact.ArtifactMetadata.Default with
                 ArtifactId = id
                 RepositoryId = repository.RepositoryId
@@ -454,10 +475,23 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 |> ActorTestHarness.turnGated<IGatedReminderActor> turns grainId
                 |> box
             elif kind = typeof<IArtifactActor> then
-                ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IArtifactActor>(fun methodInfo args ->
                     match methodInfo.Name with
-                    | "Get" -> box (Task.FromResult(Some overrides[key]))
-                    | _ -> box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>)))
+                    | "Get" ->
+                        box (
+                            Task.FromResult(
+                                artifacts.TryGetValue key
+                                |> function
+                                    | true, metadata -> Some metadata
+                                    | _ -> Option.None
+                            )
+                        )
+                    | "Handle" when not this.AcceptReports -> box (Task.FromResult(Error(GraceError.Create "Report unavailable" "test"): GraceResult<string>))
+                    | "Handle" ->
+                        let command = unbox<Grace.Types.Artifact.ArtifactCommand> args[0]
+                        artifacts.Add(key, command.ToCreated().ToMetadata())
+                        box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "artifact"): GraceResult<string>))
+                    | name -> failwith $"Unexpected Artifact call {name}.")
                 |> ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
                 |> box
             else
@@ -480,20 +514,23 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 member _.ProviderName = "test"
 
                 member _.SuggestResolution request =
-                    let resolution =
-                        match request.OursContent, request.TheirsContent with
-                        | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
-                        | _ -> Option.None
+                    match suggest with
+                    | Some answer -> Task.FromResult(Ok(answer request))
+                    | Option.None ->
+                        let resolution =
+                            match request.OursContent, request.TheirsContent with
+                            | Some ours, Some theirs -> Some $"resolved {ours} {theirs}"
+                            | _ -> Option.None
 
-                    Task.FromResult(
-                        Ok
-                            {
-                                ProposedContent = resolution
-                                ShouldDelete = resolution.IsNone
-                                Confidence = this.ScoreProposal request.FilePath
-                                Explanation = Option.None
-                            }
-                    )
+                        Task.FromResult(
+                            Ok
+                                {
+                                    ProposedContent = resolution
+                                    ShouldDelete = resolution.IsNone
+                                    Confidence = this.ScoreProposal request.FilePath
+                                    Explanation = Option.None
+                                }
+                        )
             }
 
         /// Answers the newest DirectoryVersion for a path, and no Promotions, so the Branch's BasedOn supplies main.
@@ -871,6 +908,207 @@ type PromotionSetRecomputeBudgetTests() =
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
 
+    /// A fresh activation must use the inspected report even if a second model answer would change the file.
+    [<TestCase("text")>]
+    [<TestCase("empty")>]
+    [<TestCase("delete")>]
+    [<TestCase("missing")>]
+    [<TestCase("override")>]
+    [<TestCase("threshold")>]
+    [<TestCase("retry")>]
+    [<TestCase("without inputs")>]
+    [<TestCase("cached")>]
+    [<TestCase("expired")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReviewedProposalSurvivesReactivation(scenario: string) =
+        task {
+            let reads = ConcurrentQueue<string>()
+            let reports = ConcurrentQueue<string>()
+
+            /// Count storage requests without capturing signed URLs.
+            let observe (context: HttpContext) =
+                if context.Request.Path.Value.Contains("grace-artifacts/") then
+                    reports.Enqueue context.Request.Method
+                elif context.Request.Method = "HEAD" then
+                    reads.Enqueue context.Request.Method
+
+            use! blobs = InMemoryBlobServer.Start(observe)
+            let path = "notes.txt"
+            let text = if scenario = "empty" then "" else "reviewed λ  \r\nsecond line\n"
+            let proposal = if scenario = "delete" then Option.None else Some text
+            let automatic = scenario = "threshold"
+            let mutable calls = 0
+
+            /// The second suggestion would delete reviewed text or replace a reviewed deletion.
+            let suggest (request: ConflictResolutionModelRequest) =
+                Assert.That(request.FilePath, Is.EqualTo path)
+                calls <- calls + 1
+
+                let answer =
+                    if calls = 1 then proposal
+                    elif proposal.IsSome then Option.None
+                    else Some "unreviewed"
+
+                { ProposedContent = answer; ShouldDelete = answer.IsNone; Confidence = (if automatic then 0.5 else 0.25); Explanation = Some "test" }
+
+            let repository = RecomputeRepository(blobs, suggest)
+
+            if scenario = "expired" then
+                repository.DiffCacheDays <- 0.0f
+
+            repository.AllowConflicts true
+
+            /// Keep a sibling so deleting the conflict must leave the rest of the tree intact.
+            let promote basedOn content = repository.Promote(repository.SaveTree(Map.ofList [ path, content; "keep.txt", "keep" ], true), basedOn)
+
+            let original = promote Option.None "original"
+            repository.Main <- promote (Some original) "main"
+            let incoming = promote (Some original) "incoming"
+            let pointer = { BranchId = incoming.BranchId; ReferenceId = incoming.ReferenceId; DirectoryVersionId = incoming.DirectoryId }
+
+            let inputKeys = blobs.Blobs.Keys |> Seq.toArray
+            let mutable reviewed = Option.None
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! first = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "blocked" "alice")
+                        Assert.That(Result.isOk first, Is.EqualTo automatic)
+                        Assert.That(calls, Is.EqualTo 1)
+                        // Only the model needs the three inputs. Writing the report must not fetch them again.
+                        Assert.That(reads.Count, Is.LessThanOrEqualTo 3)
+                        Assert.That(reports.ToArray(), Is.EqualTo [| "PUT" |])
+
+                        if not automatic then
+                            let! reader = repository.ActivatePromotionSet factory
+                            let! blocked = reader.Get "before"
+                            Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            let! events = reader.GetEvents "history"
+
+                            match (Seq.last events).Event with
+                            | PromotionSetEventType.Blocked(_, Some id) ->
+                                reviewed <- Some id
+                                let report = repository.Report id
+                                Assert.That(report, Does.Not.Contain "reviewed λ")
+                                Assert.That(report, Does.Not.Contain "second line")
+                                Assert.That(report, Does.Not.Contain "\"incoming\"")
+                            | _ -> Assert.Fail "Missing review report."
+
+                            if scenario = "without inputs" then
+                                for key in inputKeys do
+                                    blobs.Blobs.TryRemove key |> ignore
+
+                            let request = { Path = path; Offset = 0; PageSize = 0; BlockedCorrelationId = "" }
+                            let! inspected = reader.InspectConflicts request "inspect"
+                            let page = Option.get inspected
+                            Assert.That(page.ReportStatus, Is.EqualTo "Available")
+                            Assert.That(page.BlockedCorrelationId, Is.EqualTo "blocked")
+                            let entry = List.exactlyOne page.Entries
+                            Assert.That(entry.RelativePath, Is.EqualTo path)
+                            let observed = entry.Analysis.Value.ProposedResolution.Value
+                            Assert.That(observed.ModelResolution, Is.EqualTo "test")
+                            Assert.That(observed.Confidence, Is.EqualTo 0.25)
+
+                            if scenario = "without inputs" then
+                                Assert.That(entry.Analysis.Value.OriginalHunks, Is.Empty)
+                            else
+                                let hunk = List.exactlyOne entry.Analysis.Value.OriginalHunks
+                                Assert.That(hunk.OursContent, Is.EqualTo "main")
+                                Assert.That(hunk.TheirsContent, Is.EqualTo "incoming")
+
+                            let expected =
+                                proposal
+                                |> Option.map ConflictProposal.Text
+                                |> Option.defaultValue ConflictProposal.Delete
+
+                            Assert.That(Skippable.toOption observed.Proposal, Is.EqualTo(Some expected))
+
+                            if scenario = "cached" || scenario = "expired" then
+                                for key in inputKeys do
+                                    blobs.Blobs.TryRemove key |> ignore
+
+                                let! again = reader.InspectConflicts request "read-again"
+                                let restored = (List.exactlyOne again.Value.Entries).Analysis.Value
+                                Assert.That(restored.OriginalHunks.IsEmpty, Is.EqualTo((scenario = "expired")))
+                                Assert.That(restored.ProposedResolution, Is.EqualTo(Some observed))
+
+                            if scenario = "missing" then
+                                repository.ForgetReports()
+
+                            let replacement =
+                                if scenario = "override" then
+                                    Some(repository.SupplyOverride(Encoding.UTF8.GetBytes "manual"))
+                                else
+                                    Option.None
+
+                            let decision = { FilePath = path; Accepted = true; OverrideContentArtifactId = replacement; SelectedVersion = Skippable.Skip }
+                            reads.Clear()
+                            reports.Clear()
+                            let mutable blockId = page.BlockedCorrelationId
+
+                            if scenario = "retry" then
+                                repository.AcceptReports <- false
+
+                                let! refused =
+                                    reader.Handle
+                                        (PromotionSetCommand.ResolveConflicts(page.StepId, blockId, [ decision ]))
+                                        (EventMetadata.New "first-try" "alice")
+
+                                Assert.That(Result.isError refused, Is.True)
+                                repository.AcceptReports <- true
+                                let! restarted = repository.ActivatePromotionSet factory
+                                let! retry = restarted.InspectConflicts request "inspect-again"
+                                Assert.That(retry.Value.ReportStatus, Is.EqualTo "Available")
+                                Assert.That(retry.Value.Entries, Is.EqualTo page.Entries)
+                                blockId <- retry.Value.BlockedCorrelationId
+
+                            let! resolver = repository.ActivatePromotionSet factory
+
+                            let! result =
+                                resolver.Handle
+                                    (PromotionSetCommand.ResolveConflicts(page.StepId, blockId, [ decision ]))
+                                    (EventMetadata.New "resolve" "alice")
+
+                            match result with
+                            | Error error when scenario = "missing" -> Assert.That(error.Error, Does.Contain "saved conflict proposal is unavailable")
+                            | _ -> Assert.That(Result.isOk result && scenario <> "missing", Is.True, $"%A{result}")
+
+                        let! saved = repository.ActivatePromotionSet factory
+                        let! state = saved.Get "after"
+                        Assert.That(calls, Is.EqualTo 1)
+
+                        if scenario = "text" then
+                            Assert.That(reads, Is.Empty)
+                            Assert.That(reports.ToArray(), Is.EqualTo [| "GET"; "PUT" |])
+
+                        if scenario = "missing" then
+                            Assert.That(state.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                        else
+                            Assert.That(state.Status, Is.EqualTo PromotionSetStatus.Ready)
+                            let step = List.exactlyOne state.Steps
+                            Assert.That(step.ConflictStatus, Is.EqualTo StepConflictStatus.AutoResolved)
+                            let record = repository.Report step.ConflictSummaryArtifactId.Value
+                            Assert.That(record, Does.Contain(string step.AppliedDirectoryVersionId))
+
+                            if not automatic then
+                                Assert.That(record, Does.Contain(string reviewed.Value))
+                                Assert.That(record, Does.Contain "alice")
+
+                            let files = (repository.Saved step.AppliedDirectoryVersionId).Files
+                            let names = files |> Seq.map (fun file -> file.RelativePath) |> Seq.toList
+
+                            if scenario = "delete" then
+                                Assert.That(names, Is.EqualTo [ "keep.txt" ])
+                            else
+                                let file = files |> Seq.find (fun file -> file.RelativePath = path)
+                                Assert.That(record, Does.Contain file.Blake3Hash)
+                                let expected = if scenario = "override" then "manual" else text
+                                Assert.That(repository.ReadTextBytes file, Is.EqualTo(Encoding.UTF8.GetBytes expected))
+                    }
+                    :> Task)
+        }
+
     /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -1121,13 +1359,41 @@ type PromotionSetRecomputeTreesTests() =
 
                         let acceptB = { FilePath = "B.txt"; Accepted = true; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
                         let rejectA = { FilePath = "A.txt"; Accepted = false; OverrideContentArtifactId = Option.None; SelectedVersion = Skippable.Skip }
-                        let! review = run "review" (PromotionSetCommand.ResolveConflicts(stepId, "initial", [ rejectA; acceptB ]))
+
+                        let reportId () =
+                            match (repository.PromotionSetDocument.Activate().State |> Seq.last).Event with
+                            | PromotionSetEventType.Blocked(_, Some id) -> id
+                            | _ -> failwith "Missing blocked report."
+
+                        let originalReport = reportId ()
+                        let mutable initialId = "initial"
+
+                        if useOverride && not viaHttp then
+                            repository.AcceptReports <- false
+                            let! refused = run "reject-no-report" (PromotionSetCommand.ResolveConflicts(stepId, initialId, [ rejectA; acceptB ]))
+                            let _, originalReason = block "reject-no-report" refused
+                            Assert.That(originalReason, Is.EqualTo below)
+                            Assert.That(reportId (), Is.EqualTo originalReport)
+                            Assert.That(calls, Is.Empty)
+                            initialId <- "reject-no-report"
+                            repository.AcceptReports <- true
+
+                        let! review = run "review" (PromotionSetCommand.ResolveConflicts(stepId, initialId, [ rejectA; acceptB ]))
                         let reviewedStep, rejection = block "review" review
                         Assert.That(reviewedStep, Is.EqualTo stepId)
                         Assert.That(rejection, Is.EqualTo(ProposalRejected(stepId, "A.txt")))
                         Assert.That(calls.ToArray(), Does.Not.Contain "A.txt")
                         Assert.That(rejection.Message, Does.Contain "A.txt")
                         Assert.That(rejection.Message, Does.Contain("reject").IgnoreCase)
+                        let rejectionId = reportId ()
+                        let rejectionRecord = repository.Report rejectionId
+                        Assert.That(rejectionRecord, Does.Contain(string originalReport))
+
+                        let decisions =
+                            (Grace.Shared.Utilities.deserialize<{| manualDecisions: {| filePath: string; accepted: bool |} list |}> rejectionRecord)
+                                .manualDecisions
+
+                        Assert.That(decisions |> List.map (fun d -> d.filePath, d.accepted), Is.EquivalentTo [ ("A.txt", false); ("B.txt", true) ])
 
                         let overrideText = "reviewer's A\n"
 
@@ -1140,7 +1406,18 @@ type PromotionSetRecomputeTreesTests() =
                                             OverrideContentArtifactId = Some(repository.SupplyOverride(Encoding.UTF8.GetBytes overrideText))
                                         }
 
-                                    return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "review", [ replaceA; acceptB ]))
+                                    if viaHttp then
+                                        return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "review", [ replaceA; acceptB ]))
+                                    else
+                                        let decisions = [ replaceA; acceptB; { rejectA with FilePath = null } ]
+                                        repository.AcceptReports <- false
+                                        let! refused = run "override-no-report" (PromotionSetCommand.ResolveConflicts(stepId, "review", decisions))
+                                        let _, priorReason = block "override-no-report" refused
+                                        Assert.That(priorReason, Is.EqualTo rejection)
+                                        Assert.That(reportId (), Is.EqualTo rejectionId)
+                                        Assert.That(calls, Is.Empty)
+                                        repository.AcceptReports <- true
+                                        return! run "override" (PromotionSetCommand.ResolveConflicts(stepId, "override-no-report", decisions))
                                 else
                                     let plain = PromotionSetCommand.RecomputeStepsIfStale Option.None
                                     let! retry = run "plain" plain
@@ -1157,6 +1434,9 @@ type PromotionSetRecomputeTreesTests() =
                         let step = List.exactlyOne current.Steps
 
                         if useOverride then
+                            Assert.That(repository.Report step.ConflictSummaryArtifactId.Value, Does.Contain(string rejectionId))
+                            Assert.That(calls.ToArray(), Is.Empty)
+
                             let file =
                                 (repository.Saved step.AppliedDirectoryVersionId).Files
                                 |> Seq.find (fun f -> f.RelativePath = "A.txt")

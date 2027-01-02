@@ -54,6 +54,5 @@ resource graceServerAccess 'Microsoft.Cache/redisEnterprise/databases/accessPoli
   }
 }
 
-output name string = redis.name
 output hostName string = redis.properties.hostName
 output port int = database.properties.port
