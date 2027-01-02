@@ -3085,6 +3085,107 @@ module internal BranchSaveRestartScenario =
             return verifyBothAsync
         }
 
+/// Issue #34: an Apply succeeds but its caller never reads the reply, and Grace.Server restarts before the caller retries.
+/// The retry after the restart names the terminal that the first Apply recorded (Decision 34R1A), and publishes nothing
+/// twice: the set keeps one Applied event and the receiving Branch keeps the same Promotion and References.
+module internal LostApplyReplyRestartScenario =
+
+    /// What the stores held after the first Apply, before the restart.
+    type Context = { RepositoryId: string; BranchId: string; PromotionSetId: Guid; Terminal: ReferenceId; EventCount: int; References: ReferenceId array }
+
+    /// Posts one PromotionSet route call for the fixture Repository and returns its status and body.
+    let private postPromotionSetAsync (route: string) (parameters: Parameters.PromotionSet.PromotionSetParameters) repositoryId (promotionSetId: Guid) =
+        task {
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.PromotionSetId <- $"{promotionSetId}"
+            parameters.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync(route, createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            return response.StatusCode, body
+        }
+
+    /// Reads the set's stored events through the ordinary route.
+    let private readEventsAsync repositoryId promotionSetId =
+        task {
+            let! status, body =
+                postPromotionSetAsync "/promotion-set/get-events" (Parameters.PromotionSet.GetPromotionSetEventsParameters()) repositoryId promotionSetId
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            return (deserialize<GraceReturnValue<Grace.Types.PromotionSet.PromotionSetEvent array>> body).ReturnValue
+        }
+
+    /// The terminals named by the set's Applied events.
+    let private appliedTerminals (events: Grace.Types.PromotionSet.PromotionSetEvent array) =
+        events
+        |> Array.choose (fun item ->
+            match item.Event with
+            | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminal -> Some terminal
+            | _ -> None)
+
+    /// Applies a ready public PromotionSet and drops the reply, as a caller whose connection failed would. Then records
+    /// what the stores hold, read through ordinary routes.
+    let prepareAsync () =
+        task {
+            try
+                let repositoryId = repositoryIds[0]
+                let! target, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+                let branchId = string target.BranchId
+
+                // The reply is never read: only the stores say what happened.
+                let! _ = postPromotionSetAsync "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId
+
+                let! events = readEventsAsync repositoryId promotionSetId
+                let terminal = appliedTerminals events |> Array.exactlyOne
+                let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo terminal)
+                let! references = BranchServerTestHelpers.getBranchReferencesAsync repositoryId branchId
+
+                return
+                    {
+                        RepositoryId = repositoryId
+                        BranchId = branchId
+                        PromotionSetId = promotionSetId
+                        Terminal = terminal
+                        EventCount = events.Length
+                        References = references |> Array.map (fun reference -> reference.ReferenceId) |> Array.sort
+                    }
+            with ex ->
+                return raise (InvalidOperationException("Shared Grace.Server restart lost-Apply-reply preparation failed.", ex))
+        }
+
+    /// Retries the Apply on the restarted server with a new correlation, as the caller does, and checks that it reports
+    /// the recorded terminal and changes nothing.
+    let verifyAfterRestartAsync (context: Context) =
+        task {
+            let! status, body =
+                postPromotionSetAsync "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) context.RepositoryId context.PromotionSetId
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let retried = deserialize<GraceReturnValue<string>> body
+            Assert.That(retried.ReturnValue, Does.Contain("already applied"), body)
+            Assert.That(string retried.Properties[nameof ReferenceId], Is.EqualTo(string context.Terminal), body)
+
+            let! events = readEventsAsync context.RepositoryId context.PromotionSetId
+            Assert.That(events.Length, Is.EqualTo context.EventCount, "The retry stores no PromotionSet event.")
+            Assert.That(appliedTerminals events, Is.EqualTo [| context.Terminal |])
+
+            let! branch = BranchServerTestHelpers.getBranchAsync context.RepositoryId context.BranchId
+            Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo context.Terminal)
+            let! references = BranchServerTestHelpers.getBranchReferencesAsync context.RepositoryId context.BranchId
+
+            Assert.That(
+                references |> Array.map (fun reference -> reference.ReferenceId) |> Array.sort,
+                Is.EqualTo context.References,
+                "The retry creates no Reference."
+            )
+
+            TestContext.Out.WriteLine(
+                $"#34 lost Apply reply across restart: set={context.PromotionSetId} terminal={context.Terminal} events={events.Length} references={references.Length}"
+            )
+        }
+
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
 [<TestFixture>]
 [<NonParallelizable>]
@@ -3107,6 +3208,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable branchSaveAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable branchDeletionResendContext: BranchDeletionResendRestartScenario.Context option = None
+    let mutable lostApplyReplyContext: LostApplyReplyRestartScenario.Context option = None
 
     /// Requires preparation state produced by this fixture's one-time setup.
     let requireContext scenarioName context =
@@ -3137,6 +3239,8 @@ type SharedGraceServerRestartScenarios() =
             approvalContext <- Some preparedApproval
             let! _, unprotected = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
             let! _ = EventingIntegrationHelpers.applyVisiblePromotionSetAsync unprotected
+            let! preparedLostApplyReply = LostApplyReplyRestartScenario.prepareAsync ()
+            lostApplyReplyContext <- Some preparedLostApplyReply
 
             let! preparedWebhook = WebhookRestartScenario.prepareAsync ()
             webhookContext <- Some preparedWebhook
@@ -3264,6 +3368,12 @@ type SharedGraceServerRestartScenarios() =
     [<Test>]
     member _.ActiveAgentSessionsAreProcessLocalAcrossRestart() =
         AgentSessionRestartScenario.verifyAfterRestartAsync (requireContext "Agent Session" agentSessionContext)
+
+    /// Issue #34: an Apply whose caller never read the reply reports its recorded terminal when retried after the
+    /// shared restart, and stores nothing new.
+    [<Test>]
+    member _.AnApplyWhoseReplyWasLostReportsItsRecordedTerminalAfterRestart() =
+        LostApplyReplyRestartScenario.verifyAfterRestartAsync (requireContext "#34 lost Apply reply" lostApplyReplyContext)
 
     /// Verifies Approval policies and generated requests survive across the shared restart.
     [<Test>]
