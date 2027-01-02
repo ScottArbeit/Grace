@@ -6429,6 +6429,67 @@ module LibrarySynchronizationWindowsServerTests =
                 do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] (Array.append files [| "later.txt", "after recovery" |]) expected
         }
 
+    /// A file took the deleted directory's name. Stop B after the rename on disk but before SQLite records it.
+    /// A fresh CLI must find the retained child without creating it again or overwriting A's file.
+    [<Test>]
+    let InterruptedDeletedLocationCreation () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "retained-child"
+            use proxy = createdProxy
+            let! originals, name = deleteLocationAsync copyA copyB repositoryId proxy false
+            let parent = Array.exactlyOne originals
+            let occupant = "A took the name"
+            let child = "B kept the child"
+            File.WriteAllText(Path.Combine(copyA, "Library", name), occupant)
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let incoming = liveItemNamed copyA repositoryId name
+            File.WriteAllText(Path.Combine(copyB, "Library", name, "new.txt"), child)
+
+            // Only the rewrite of the local child's path should fail. Its saved receipt must survive.
+            let originalPath = $"Library/{name}/new.txt"
+
+            localSql
+                copyB
+                $"CREATE TRIGGER interrupt_retained_path BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction='local' AND instr(NEW.operation_json,'Library/{name}.conflict-')>0 AND instr(OLD.operation_json,'Library/{name}.conflict-')=0 BEGIN SELECT RAISE(ABORT,'retained path interrupted'); END;"
+            |> ignore
+
+            let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+            let pending = localSaves copyB repositoryId |> Array.exactlyOne
+            Assert.That(pending.SourcePath, Is.EqualTo originalPath)
+            Assert.That(pending.Terminal, Is.False)
+            let accepted = pending.Receipt.Value.Change.Value.Item
+            let provisional = conflictCopyName name pending.OperationId
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", provisional, "new.txt")), Is.EqualTo child)
+            localSql copyB "DROP TRIGGER interrupt_retained_path;" |> ignore
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let finished = localSaves copyB repositoryId |> Array.exactlyOne
+            Assert.That(finished.OperationId, Is.EqualTo pending.OperationId)
+            Assert.That(finished.Receipt, Is.EqualTo pending.Receipt)
+            Assert.That(finished.Terminal, Is.True)
+
+            let restored =
+                Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
+                |> Array.find (fun item -> item.ItemId = parent.ItemId)
+
+            let restoredName = restored.Namespace.Value.Name
+            Assert.That(restoredName, Is.EqualTo provisional)
+            let files = [| name, occupant; $"{restoredName}/new.txt", child |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] files [| restoredName |]
+
+            for copy in [| copyA; copyB |] do
+                Assert.That((liveItemNamed copy repositoryId name).ItemId, Is.EqualTo incoming.ItemId)
+                Assert.That((liveItemNamed copy repositoryId restoredName).ItemId, Is.EqualTo parent.ItemId)
+                let saved = liveItemNamed copy repositoryId "new.txt"
+                Assert.That(saved.ItemId, Is.EqualTo accepted.ItemId)
+                Assert.That(saved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some parent.ItemId))
+        }
+
     /// Issue #1687. Only API callers send Move. The same refusal must leave the source and deleted parent alone.
     [<Test>]
     let DeletedLocationMove () =
