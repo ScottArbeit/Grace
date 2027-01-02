@@ -180,7 +180,6 @@ module Owner =
                                     let newConfig = Current()
                                     newConfig.OwnerId <- Guid.Parse($"{returnValue.Properties[nameof OwnerId]}")
                                     newConfig.OwnerName <- $"{returnValue.Properties[nameof OwnerName]}"
-                                    logToAnsiConsole Colors.Verbose $"newConfig: {serialize newConfig}."
                                     updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult
@@ -195,7 +194,6 @@ module Owner =
                                     let newConfig = Current()
                                     newConfig.OwnerId <- Guid.Parse($"{returnValue.Properties[nameof OwnerId]}")
                                     newConfig.OwnerName <- $"{returnValue.Properties[nameof OwnerName]}"
-                                    logToAnsiConsole Colors.Verbose $"newConfig: {serialize newConfig}."
                                     updateConfigurationForCommand newConfig
 
                                 return result |> renderOutput parseResult

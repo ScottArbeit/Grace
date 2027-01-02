@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from typing_extensions import Annotated
 
 from grace_sdk._generated.openapi.models.create_repository_parameters import CreateRepositoryParameters
+from grace_sdk._generated.openapi.models.create_repository_return_value import CreateRepositoryReturnValue
 from grace_sdk._generated.openapi.models.delete_repository_parameters import DeleteRepositoryParameters
 from grace_sdk._generated.openapi.models.get_branches_by_branch_id_parameters import GetBranchesByBranchIdParameters
 from grace_sdk._generated.openapi.models.get_branches_parameters import GetBranchesParameters
@@ -69,7 +70,7 @@ class RepositoriesApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> RepositoryCommandReturnValue:
+    ) -> CreateRepositoryReturnValue:
         """Create a new repository.
 
         Creates a repository in an organization.
@@ -107,7 +108,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "CreateRepositoryReturnValue",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -140,7 +141,7 @@ class RepositoriesApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[RepositoryCommandReturnValue]:
+    ) -> ApiResponse[CreateRepositoryReturnValue]:
         """Create a new repository.
 
         Creates a repository in an organization.
@@ -178,7 +179,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "CreateRepositoryReturnValue",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -249,7 +250,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "CreateRepositoryReturnValue",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",

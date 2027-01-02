@@ -3134,7 +3134,7 @@ paths:
                   ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
-          $ref: '#/components/responses/RepositoryCommandResponse'
+          $ref: '#/components/responses/CreateRepositoryResponse'
         '400':
           $ref: '#/components/responses/400'
         '403':
@@ -9032,6 +9032,39 @@ components:
           Path: /organization/get
           OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
           OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+    CreateRepositoryResult:
+      description: The identity assigned to the Repository and the original command message.
+      type: object
+      properties:
+        RepositoryId:
+          $ref: '#/components/schemas/RepositoryId'
+        RepositoryName:
+          $ref: '#/components/schemas/RepositoryName'
+        Message:
+          type: string
+      required:
+        - RepositoryId
+        - RepositoryName
+        - Message
+    CreateRepositoryReturnValue:
+      description: The successful repository/create response.
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/components/schemas/CreateRepositoryResult'
+        EventTime:
+          $ref: '#/components/schemas/Instant'
+        CorrelationId:
+          $ref: '#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - ReturnValue
+        - EventTime
+        - CorrelationId
+        - Properties
     RepositoryCommandReturnValue:
       description: Grace response envelope returned by repository command endpoints.
       type: object
@@ -10930,6 +10963,23 @@ components:
                   Path: /organization/get
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+    CreateRepositoryResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CreateRepositoryReturnValue'
+          example:
+            ReturnValue:
+              RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+              RepositoryName: sample-repository
+              Message: Repository command succeeded.
+            EventTime: '2026-06-04T18:15:00Z'
+            CorrelationId: cli-20260604T181500Z-0001
+            Properties:
+              Path: /repository/create
+              RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+              RepositoryName: sample-repository
     RepositoryCommandResponse:
       description: OK
       content:

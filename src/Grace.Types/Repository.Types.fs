@@ -12,6 +12,23 @@ open System.Runtime.Serialization
 /// Contains repository helpers.
 module Repository =
 
+    /// The assigned identity and original success message returned by repository/create.
+    type CreateRepositoryResult =
+        {
+            RepositoryId: RepositoryId
+            RepositoryName: RepositoryName
+            Message: string
+        }
+
+        /// Expose the accepted command values without reloading the Repository or replacing the actor metadata.
+        static member FromSuccess repositoryId repositoryName (reply: GraceReturnValue<string>) : GraceReturnValue<CreateRepositoryResult> =
+            {
+                ReturnValue = { RepositoryId = repositoryId; RepositoryName = repositoryName; Message = reply.ReturnValue }
+                EventTime = reply.EventTime
+                CorrelationId = reply.CorrelationId
+                Properties = reply.Properties
+            }
+
     /// The state held in the database when creating a physical deletion reminder for a repository.
     type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId }
 

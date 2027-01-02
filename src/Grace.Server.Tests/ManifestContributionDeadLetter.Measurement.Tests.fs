@@ -64,7 +64,7 @@ module private DeadLetterRuntime =
             message.Subject <- "GraceEvent"
             message.CorrelationId <- correlationId
             message.MessageId <- messageId
-            message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+            message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
             use client = new ServiceBusClient(state.ServiceBusConnectionString)
             use sender = client.CreateSender(state.ServiceBusTopic)
@@ -101,7 +101,7 @@ module private DeadLetterRuntime =
             repositoryParameters.CorrelationId <- fixtureCorrelationId
             use! repositoryResponse = state.Client.PostAsync("/repository/create", createJsonContent repositoryParameters)
             let! repositoryBody = BaselineRuntime.requireOkAsync "POST /repository/create" repositoryResponse
-            let result = deserialize<GraceReturnValue<string>> repositoryBody
+            let result = deserialize<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> repositoryBody
             let branchId = Grace.Server.Tests.Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
             let referenceId = Grace.Server.Tests.Common.requireGuidProperty (nameof ReferenceId) result.Properties[nameof ReferenceId]
             let! branch = BaselineRuntime.getBranchAsync state ownerId organizationId repositoryId branchId
@@ -125,24 +125,22 @@ module private DeadLetterRuntime =
         match graceEvent with
         | GraceEvent.OwnerEvent ownerEvent ->
             match ownerEvent.Event with
-            | OwnerEventType.Created (ownerId, _) -> ownerId = fixture.OwnerId
+            | OwnerEventType.Created(ownerId, _) -> ownerId = fixture.OwnerId
             | _ -> false
         | GraceEvent.OrganizationEvent organizationEvent ->
             match organizationEvent.Event with
-            | OrganizationEventType.Created (organizationId, _, ownerId) ->
-                organizationId = fixture.OrganizationId
-                && ownerId = fixture.OwnerId
+            | OrganizationEventType.Created(organizationId, _, ownerId) -> organizationId = fixture.OrganizationId && ownerId = fixture.OwnerId
             | _ -> false
         | GraceEvent.RepositoryEvent repositoryEvent ->
             match repositoryEvent.Event with
-            | RepositoryEventType.Created (_, repositoryId, ownerId, organizationId, _) ->
+            | RepositoryEventType.Created(_, repositoryId, ownerId, organizationId, _) ->
                 repositoryId = fixture.RepositoryId
                 && ownerId = fixture.OwnerId
                 && organizationId = fixture.OrganizationId
             | _ -> false
         | GraceEvent.BranchEvent branchEvent ->
             match branchEvent.Event with
-            | BranchEventType.Created (branchId, _, _, _, ownerId, organizationId, repositoryId, _, _, _, _) ->
+            | BranchEventType.Created(branchId, _, _, _, ownerId, organizationId, repositoryId, _, _, _, _) ->
                 branchId = fixture.BranchId
                 && ownerId = fixture.OwnerId
                 && organizationId = fixture.OrganizationId
@@ -158,7 +156,7 @@ module private DeadLetterRuntime =
             | _ -> false
         | GraceEvent.ReferenceEvent referenceEvent ->
             match referenceEvent.Event with
-            | ReferenceEventType.Created (referenceId, ownerId, organizationId, repositoryId, branchId, directoryVersionId, _, _, _, _, _, _) ->
+            | ReferenceEventType.Created(referenceId, ownerId, organizationId, repositoryId, branchId, directoryVersionId, _, _, _, _, _, _) ->
                 referenceId = fixture.ReferenceId
                 && ownerId = fixture.OwnerId
                 && organizationId = fixture.OrganizationId
@@ -209,8 +207,8 @@ module private DeadLetterRuntime =
                                 try
                                     JsonSerializer.Deserialize<GraceEvent>(message.Body.ToArray(), Constants.JsonSerializerOptions)
                                     |> Some
-                                with
-                                | :? JsonException -> None
+                                with :? JsonException ->
+                                    None
 
                             let referenceIdentity =
                                 match parsedEvent with
@@ -218,7 +216,7 @@ module private DeadLetterRuntime =
                                     match graceEvent with
                                     | GraceEvent.ReferenceEvent referenceEvent ->
                                         match referenceEvent.Event with
-                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
+                                        | ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
                                             let bodyIdentity = $"Reference/{referenceId}/Created"
 
                                             if String.Equals(message.MessageId, bodyIdentity, StringComparison.Ordinal) then
@@ -235,9 +233,7 @@ module private DeadLetterRuntime =
 
                             let classifiedTestWork =
                                 match parsedEvent, referenceIdentity with
-                                | Some graceEvent, Some identity ->
-                                    fixtureOwnsEvent fixture graceEvent
-                                    && expected.Contains identity
+                                | Some graceEvent, Some identity -> fixtureOwnsEvent fixture graceEvent && expected.Contains identity
                                 | Some graceEvent, None -> fixtureOwnsEvent fixture graceEvent
                                 | None, _ -> false
 
@@ -246,9 +242,7 @@ module private DeadLetterRuntime =
                             else
                                 do! receiver.AbandonMessageAsync(message)
 
-                                let identity =
-                                    referenceIdentity
-                                    |> Option.defaultValue message.MessageId
+                                let identity = referenceIdentity |> Option.defaultValue message.MessageId
 
                                 invalidOp $"Active producer inventory observed unclassified identity '{identity}'."
 
@@ -270,10 +264,7 @@ module private DeadLetterRuntime =
         task {
             let! messages = receiver.PeekMessagesAsync(100)
 
-            return
-                messages
-                |> Seq.map (fun message -> message.MessageId)
-                |> Seq.toArray
+            return messages |> Seq.map (fun message -> message.MessageId) |> Seq.toArray
         }
 
     /// Receives one exact test-owned message before a bounded deadline and rejects any wrong identity.
@@ -311,9 +302,7 @@ module private DeadLetterRuntime =
             while delivery <= DeadLetter.MaximumDeliveryCount do
                 let! message = receiveExactAsync activeReceiver expectedMessageId $"active delivery {delivery}"
 
-                activeIdentityExact <-
-                    activeIdentityExact
-                    && message.DeliveryCount = delivery
+                activeIdentityExact <- activeIdentityExact && message.DeliveryCount = delivery
 
                 if delivery = DeadLetter.MaximumDeliveryCount then
                     let! deadLetterIds = peekMessageIdsAsync deadLetterReceiver
@@ -389,27 +378,16 @@ type ManifestContributionDeadLetterMeasurementTests() =
 
             let runId = Guid.NewGuid().ToString("N")
 
-            let worktree =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE"
-                |> Path.GetFullPath
+            let worktree = BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE" |> Path.GetFullPath
 
             let command = BaselineRuntime.requireEnvironment "GRACE_MCA_HOSTED_COMMAND"
 
-            let evidenceRoot =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT"
-                |> Path.GetFullPath
+            let evidenceRoot = BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT" |> Path.GetFullPath
 
             let evidenceDirectory = Path.Combine(evidenceRoot, runId)
             let! commitSha = BaselineRuntime.runGitAsync worktree [| "rev-parse"; "HEAD" |]
 
-            let! status =
-                BaselineRuntime.runGitAsync
-                    worktree
-                    [|
-                        "status"
-                        "--porcelain=v1"
-                        "--untracked-files=all"
-                    |]
+            let! status = BaselineRuntime.runGitAsync worktree [| "status"; "--porcelain=v1"; "--untracked-files=all" |]
 
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| "dead-letter" |]
@@ -441,11 +419,7 @@ type ManifestContributionDeadLetterMeasurementTests() =
                 let! producerInventory = DeadLetterRuntime.inventoryDefaultReferenceProducerAsync state fixtureInventory
 
                 let producerInventoryValid =
-                    ProducerInventory.validate
-                        [|
-                            fixtureInventory.ReferenceMessageId
-                        |]
-                        producerInventory
+                    ProducerInventory.validate [| fixtureInventory.ReferenceMessageId |] producerInventory
                     |> Array.isEmpty
 
                 let producerInventoryDetail = String.Join(",", producerInventory)
@@ -483,13 +457,13 @@ type ManifestContributionDeadLetterMeasurementTests() =
 
                 let telemetryUnchanged, telemetryDetail =
                     match OpenMetrics.evaluateCompletedSettlementUnchanged baselineMetrics observedMetrics with
-                    | UnchangedEvaluation.Unchanged (messages, durations) -> true, $"messages={messages}; durations={durations}"
+                    | UnchangedEvaluation.Unchanged(messages, durations) -> true, $"messages={messages}; durations={durations}"
                     | UnchangedEvaluation.Changed reason
                     | UnchangedEvaluation.UnchangedInvalid reason -> false, reason
 
                 recordAssertion "dead-letter.production-manifest-telemetry-unchanged" telemetryUnchanged telemetryDetail
-            with
-            | ex -> failures.Add(ex.ToString())
+            with ex ->
+                failures.Add(ex.ToString())
 
             match host, witnessMessageId with
             | Some state, Some messageId ->
@@ -497,8 +471,7 @@ type ManifestContributionDeadLetterMeasurementTests() =
                     do! DeadLetterRuntime.cleanupWitnessAsync state messageId
                     let! cleanupComplete = DeadLetterRuntime.verifyCleanupAsync state messageId
                     recordAssertion "dead-letter.cleanup-complete" cleanupComplete $"messageId={messageId}; absent={cleanupComplete}"
-                with
-                | ex ->
+                with ex ->
                     failures.Add($"cleanup-witness: {ex}")
                     recordAssertion "dead-letter.cleanup-complete" false ex.Message
             | _ -> ()
@@ -507,24 +480,28 @@ type ManifestContributionDeadLetterMeasurementTests() =
             | Some state ->
                 try
                     do! ManifestContributionGroupedRuntime.releaseAsync state
-                with
-                | ex -> failures.Add($"cleanup: {ex}")
+                with ex ->
+                    failures.Add($"cleanup: {ex}")
             | None -> ()
 
-            if assertions
-               |> Seq.exists (fun assertion -> assertion.AssertionId = "dead-letter.evidence-integrity")
-               |> not then
+            if
+                assertions
+                |> Seq.exists (fun assertion -> assertion.AssertionId = "dead-letter.evidence-integrity")
+                |> not
+            then
                 try
                     let valid = BaselineRuntime.verifyEvidenceIntegrity writer
                     recordAssertion "dead-letter.evidence-integrity" valid $"path={writer.Path}"
-                with
-                | ex -> recordAssertion "dead-letter.evidence-integrity" false ex.Message
+                with ex ->
+                    recordAssertion "dead-letter.evidence-integrity" false ex.Message
 
             DeadLetter.requiredAssertionIds
             |> Array.iter (fun assertionId ->
-                if assertions
-                   |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)
-                   |> not then
+                if
+                    assertions
+                    |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)
+                    |> not
+                then
                     recordAssertion assertionId false "The runtime failed before this assertion could be evaluated.")
 
             let summary = ScenarioSummary.derive runId "dead-letter" DeadLetter.requiredAssertionIds (assertions.ToArray()) (failures.ToArray()) false

@@ -277,7 +277,18 @@ type RepositoryCreateRetryTests() =
                                                 if saved.IsEmpty then
                                                     return Error(Grace.Shared.Utilities.deserialize<GraceError> json)
                                                 else
-                                                    return Ok(Grace.Shared.Utilities.deserialize<GraceReturnValue<string>> json)
+                                                    let reply = Grace.Shared.Utilities.deserialize<GraceReturnValue<CreateRepositoryResult>> json
+                                                    Assert.That(reply.ReturnValue.RepositoryId, Is.EqualTo repositoryId)
+                                                    Assert.That(reply.ReturnValue.RepositoryName, Is.EqualTo "create-retry")
+
+                                                    return
+                                                        Ok
+                                                            {
+                                                                ReturnValue = reply.ReturnValue.Message
+                                                                EventTime = reply.EventTime
+                                                                CorrelationId = reply.CorrelationId
+                                                                Properties = reply.Properties
+                                                            }
                                             finally
                                                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
                                                 Grace.Actors.Context.setCosmosContainer priorContainer

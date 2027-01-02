@@ -160,6 +160,32 @@
       description: Parameters for the /repository/undelete endpoint.
       allOf:
         - $ref: '#/RepositoryParameters'
+    CreateRepositoryResult:
+      description: The identity assigned to the Repository and the original command message.
+      type: object
+      properties:
+        RepositoryId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryId'
+        RepositoryName:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryName'
+        Message:
+          type: string
+      required: [RepositoryId, RepositoryName, Message]
+    CreateRepositoryReturnValue:
+      description: The successful repository/create response.
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/CreateRepositoryResult'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
     RepositoryCommandReturnValue:
       description: Grace response envelope returned by repository command endpoints.
       type: object
@@ -250,6 +276,23 @@
           additionalProperties:
             type: string
       required: [ReturnValue, EventTime, CorrelationId, Properties]
+    CreateRepositoryResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/CreateRepositoryReturnValue'
+          example:
+            ReturnValue:
+              RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+              RepositoryName: sample-repository
+              Message: Repository command succeeded.
+            EventTime: '2026-06-04T18:15:00Z'
+            CorrelationId: cli-20260604T181500Z-0001
+            Properties:
+              Path: /repository/create
+              RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+              RepositoryName: sample-repository
     RepositoryCommandResponse:
       description: OK
       content:

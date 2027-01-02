@@ -19,6 +19,11 @@ import {
     CreateRepositoryParametersToJSON,
 } from '../models/CreateRepositoryParameters.js';
 import {
+    type CreateRepositoryReturnValue,
+    CreateRepositoryReturnValueFromJSON,
+    CreateRepositoryReturnValueToJSON,
+} from '../models/CreateRepositoryReturnValue.js';
+import {
     type DeleteRepositoryParameters,
     DeleteRepositoryParametersFromJSON,
     DeleteRepositoryParametersToJSON,
@@ -211,18 +216,18 @@ export class RepositoriesApi extends runtime.BaseAPI {
      * Creates a repository in an organization.
      * Create a new repository.
      */
-    async createRepositoryRaw(requestParameters: CreateRepositoryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryCommandReturnValue>> {
+    async createRepositoryRaw(requestParameters: CreateRepositoryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<CreateRepositoryReturnValue>> {
         const requestOptions = await this.createRepositoryRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => RepositoryCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => CreateRepositoryReturnValueFromJSON(jsonValue));
     }
 
     /**
      * Creates a repository in an organization.
      * Create a new repository.
      */
-    async createRepository(requestParameters: CreateRepositoryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
+    async createRepository(requestParameters: CreateRepositoryRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<CreateRepositoryReturnValue> {
         const response = await this.createRepositoryRaw(requestParameters, initOverrides);
         return await response.value();
     }

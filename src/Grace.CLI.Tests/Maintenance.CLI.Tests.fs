@@ -217,6 +217,40 @@ module MaintenanceCliTests =
             .GetAwaiter()
             .GetResult()
 
+    /// Silent hides all six reports. Clearing the journal still removes the seeded rows.
+    [<TestCase("scan")>]
+    [<TestCase("stats")>]
+    [<TestCase("list-contents")>]
+    [<TestCase("show-journal")>]
+    [<TestCase("clear-journal")>]
+    [<TestCase("check-ignore-entries")>]
+    let ``silent maintenance success writes nothing`` (command: string) =
+        withTempRepo (fun root ->
+            try
+                createIndex ()
+
+                if command = "show-journal" || command = "clear-journal" then
+                    seedWatchJournalRows root 3L 2L
+
+                if command = "scan" then
+                    File.WriteAllText(Path.Combine(root, "added.txt"), "new content")
+
+                let exitCode, output, errors = runWithCapturedStdoutAndStderr [| "--output"; "Silent"; "maintenance"; command |]
+                exitCode |> should equal 0
+                output |> should equal String.Empty
+                errors |> should equal String.Empty
+
+                if command = "clear-journal" then
+                    countRows root "watch_journal" |> should equal 0
+            finally
+                // Windows keeps the database open in the local state and journal helpers' separate pools.
+                let path = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+                let settings = SqliteConnectionStringBuilder(DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = true, DefaultTimeout = 30)
+                use state = new SqliteConnection(settings.ToString())
+                use journal = new SqliteConnection($"Data Source={path}")
+                SqliteConnection.ClearPool state
+                SqliteConnection.ClearPool journal)
+
     /// Writes status meta only snapshot needed by the test scenario.
     let private writeStatusMetaOnlySnapshot root =
         let status =

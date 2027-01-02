@@ -1254,7 +1254,7 @@ type EndpointAuthorizationTests() =
 
             use! created = Client.PostAsync("/repository/create", createJsonContent create)
             created.EnsureSuccessStatusCode() |> ignore
-            let! result = deserializeContent<GraceReturnValue<string>> created
+            let! result = deserializeContent<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> created
 
             let parentId =
                 Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
@@ -1858,7 +1858,7 @@ type EndpointAuthorizationTests() =
 
             use! created = Client.PostAsync("/repository/create", createJsonContent create)
             created.EnsureSuccessStatusCode() |> ignore
-            let! result = deserializeContent<GraceReturnValue<string>> created
+            let! result = deserializeContent<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> created
             let branchId = Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
             let! branch = BranchServerTestHelpers.waitForBranchAsync id (string branchId)
 

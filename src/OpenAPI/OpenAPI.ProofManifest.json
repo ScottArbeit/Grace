@@ -73,11 +73,11 @@
     },
     {
       "path": "Repository.Components.OpenAPI.yaml",
-      "sha256": "65e56b8030b02e1432e9f29fc412655812b44d7f8b7c68c252479130bc2e0e48"
+      "sha256": "b74540bb184e741a73de60b3d4e38c84367b020f2cf4af2457567900f43da301"
     },
     {
       "path": "Repository.Paths.OpenAPI.yaml",
-      "sha256": "4921ae3404207f0987ec4283169f61846e8e7c138a7556da49944c79662bdc8a"
+      "sha256": "0ec67546d5ca85099443aba2d4184c21c39dcbc4de17332a64f30dcf6628a25f"
     },
     {
       "path": "Responses.OpenAPI.yaml",
@@ -128,26 +128,26 @@
     {
       "path": "Grace.OpenAPI.yaml",
       "kind": "canonical-bundle",
-      "sourceDigest": "ca090f518235c75b87a71537823eb758b80de7bfeb6fa05052630a0a89155687",
+      "sourceDigest": "a9ba66b5e37cf22842f0e7e2e3aca2d7aa1242afa715cc24a0bf821db2d37d47",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
-      "sha256": "c348ec949c320c400a3d7a3ca3b0297382ef24e9f277dbd0b406bc07afce973f"
+      "sha256": "af6e6887c28a2264e0b069a79962c8b6c9cde84dcb7a3794e0e4cafcc27958e8"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.yaml",
       "kind": "generator-projection",
-      "sourceDigest": "ca090f518235c75b87a71537823eb758b80de7bfeb6fa05052630a0a89155687",
+      "sourceDigest": "a9ba66b5e37cf22842f0e7e2e3aca2d7aa1242afa715cc24a0bf821db2d37d47",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
       "lossReport": "Grace.OpenAPI.3.1.2.loss-report.json",
-      "sha256": "77a8e118f50e5ce4ce5dbc874c8e232a7eebb1935216f701a37fe3f67c0bf217"
+      "sha256": "5832f447cb2d00ce87e1113b9ba72aec384ff046b49e23738c8b9ad670d80f39"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.loss-report.json",
       "kind": "projection-loss-report",
-      "sourceDigest": "ca090f518235c75b87a71537823eb758b80de7bfeb6fa05052630a0a89155687",
+      "sourceDigest": "a9ba66b5e37cf22842f0e7e2e3aca2d7aa1242afa715cc24a0bf821db2d37d47",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",

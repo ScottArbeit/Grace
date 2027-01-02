@@ -44,25 +44,11 @@ type internal BaselineAsset =
 
 /// Captures each independent durable convergence result without treating one state store as broker evidence.
 type internal DurableStatus =
-    {
-        ReferenceRoots: bool
-        ManifestRelationships: bool
-        LogicalCounts: bool
-        WorkflowCounts: bool
-        PhysicalActiveCounts: bool
-        Detail: string
-    }
+    { ReferenceRoots: bool; ManifestRelationships: bool; LogicalCounts: bool; WorkflowCounts: bool; PhysicalActiveCounts: bool; Detail: string }
 
 /// Retains the persisted Reference-created broker envelope needed by later replay witnesses.
 type internal CapturedReferenceEnvelope =
-    {
-        Body: byte array
-        MessageId: string
-        CorrelationId: string
-        Subject: string
-        ContentType: string
-        ApplicationProperties: Dictionary<string, obj>
-    }
+    { Body: byte array; MessageId: string; CorrelationId: string; Subject: string; ContentType: string; ApplicationProperties: Dictionary<string, obj> }
 
 /// Implements the shared fixture-owned selected-process measurement runtime introduced by the Baseline tracer.
 module internal BaselineRuntime =
@@ -162,7 +148,7 @@ module internal BaselineRuntime =
                 let! scrape = scrapeMetricsAsync state
 
                 match OpenMetrics.evaluateCompletedSettlementDelta expectedDelta baseline scrape with
-                | DeltaEvaluation.Complete (messageDelta, durationDelta) -> result <- Some(messageDelta, durationDelta, scrape)
+                | DeltaEvaluation.Complete(messageDelta, durationDelta) -> result <- Some(messageDelta, durationDelta, scrape)
                 | DeltaEvaluation.Pending -> do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
                 | DeltaEvaluation.Invalid reason -> invalidOp reason
 
@@ -208,7 +194,7 @@ module internal BaselineRuntime =
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = state.Client.PostAsync("/repository/create", createJsonContent parameters)
             let! body = requireOkAsync "POST /repository/create" response
-            let result = deserialize<GraceReturnValue<string>> body
+            let result = deserialize<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> body
             let branchId = Grace.Server.Tests.Common.requireGuidProperty (nameof BranchId) result.Properties[nameof BranchId]
             let referenceId = Grace.Server.Tests.Common.requireGuidProperty (nameof ReferenceId) result.Properties[nameof ReferenceId]
             return branchId, referenceId
@@ -226,9 +212,7 @@ module internal BaselineRuntime =
             use! response = state.Client.PostAsync("/branch/get", createJsonContent parameters)
             let! body = requireOkAsync "POST /branch/get" response
 
-            return
-                (deserialize<GraceReturnValue<Branch.BranchDto>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Branch.BranchDto>> body).ReturnValue
         }
 
     /// Reads persisted References for one branch so API acceptance cannot stand in for durable envelope proof.
@@ -244,9 +228,7 @@ module internal BaselineRuntime =
             use! response = state.Client.PostAsync("/branch/getReferences", createJsonContent parameters)
             let! body = requireOkAsync "POST /branch/getReferences" response
 
-            return
-                (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body).ReturnValue
         }
 
     /// Observes every Reference-created envelope encountered while waiting for an exact producer inventory.
@@ -289,7 +271,7 @@ module internal BaselineRuntime =
                                     match graceEvent with
                                     | GraceEvent.ReferenceEvent referenceEvent ->
                                         match referenceEvent.Event with
-                                        | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
+                                        | ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, _, _, _, _) ->
                                             let expectedMessageId = $"Reference/{referenceId}/Created"
 
                                             if not (message.MessageId.Equals(expectedMessageId, StringComparison.Ordinal)) then
@@ -309,8 +291,8 @@ module internal BaselineRuntime =
                                                 )
                                         | _ -> ()
                                     | _ -> ()
-                                with
-                                | :? JsonException -> ()
+                                with :? JsonException ->
+                                    ()
 
                                 index <- index + 1
 
@@ -358,9 +340,7 @@ module internal BaselineRuntime =
                 FileContentHash(ContentAddress.computeBlake3Hex bytes),
                 int64 bytes.Length,
                 storagePoolId,
-                [
-                    ContentBlock.Create(block.Address, 0L, int64 bytes.Length)
-                ]
+                [ ContentBlock.Create(block.Address, 0L, int64 bytes.Length) ]
             )
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
@@ -368,16 +348,12 @@ module internal BaselineRuntime =
     /// Converts one upload URI into the physical placement persisted by ContentBlock metadata.
     let contentBlockPlacementFromUri (blobUriWithSasToken: Uri) eTag =
         let segments =
-            blobUriWithSasToken
-                .AbsolutePath
-                .Trim('/')
-                .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            blobUriWithSasToken.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries)
             |> Array.map Uri.UnescapeDataString
 
         let pathStyle =
             blobUriWithSasToken.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || IPAddress.TryParse(blobUriWithSasToken.Host)
-               |> fst
+            || IPAddress.TryParse(blobUriWithSasToken.Host) |> fst
 
         let containerIndex = if pathStyle then 1 else 0
 
@@ -401,9 +377,7 @@ module internal BaselineRuntime =
             use! response = state.Client.PostAsync(route, createJsonContent parameters)
             let! body = requireOkAsync $"POST {route}" response
 
-            return
-                (deserialize<GraceReturnValue<UploadSessionDecision>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<UploadSessionDecision>> body).ReturnValue
         }
 
     /// Creates and finalizes one distinct manifest-backed asset.
@@ -472,8 +446,7 @@ module internal BaselineRuntime =
             finalize.Manifest <- manifest
             let! finalized = postUploadDecisionAsync state "/storage/finalizeManifestUpload" finalize
 
-            if finalized.Session.FinalizedManifestAddress
-               <> Some manifest.ManifestAddress then
+            if finalized.Session.FinalizedManifestAddress <> Some manifest.ManifestAddress then
                 invalidOp "The Baseline manifest did not finalize with its exact address."
 
             return block.Address, manifest, bytes
@@ -481,9 +454,7 @@ module internal BaselineRuntime =
 
     /// Builds a root containing exactly one distinct manifest-backed file.
     let createRoot (ownerId: Guid) (organizationId: Guid) (repositoryId: Guid) index (manifest: FileManifest) (bytes: byte array) =
-        let sha256 =
-            SHA256.HashData bytes
-            |> fun hash -> byteArrayToString (hash.AsSpan())
+        let sha256 = SHA256.HashData bytes |> fun hash -> byteArrayToString (hash.AsSpan())
 
         let file =
             FileVersion.CreateWithHashes
@@ -549,11 +520,7 @@ module internal BaselineRuntime =
 
     /// Creates one child branch with the default writable permissions and a caller-owned automatic Rebase Reference identity.
     let createBranchAsync state ownerId organizationId repositoryId (parent: Branch.BranchDto) index rebaseReferenceId =
-        let defaults =
-            Parameters
-                .Branch
-                .CreateBranchParameters()
-                .InitialPermissions
+        let defaults = Parameters.Branch.CreateBranchParameters().InitialPermissions
 
         createBranchWithPermissionsAsync state ownerId organizationId repositoryId parent index rebaseReferenceId defaults
 
@@ -586,9 +553,7 @@ module internal BaselineRuntime =
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
 
-            let query =
-                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey2 = @grainType")
-                    .WithParameter("@grainType", grainType)
+            let query = QueryDefinition("SELECT * FROM c WHERE c.PartitionKey2 = @grainType").WithParameter("@grainType", grainType)
 
             use iterator = container.GetItemQueryIterator<Dictionary<string, obj>>(query)
             let snapshots = ResizeArray<'T>()
@@ -599,7 +564,7 @@ module internal BaselineRuntime =
                 let mutable index = 0
 
                 while index < documents.Length do
-                    match documents[ index ].TryGetValue "State" with
+                    match documents[index].TryGetValue "State" with
                     | true, (:? JsonElement as value) -> snapshots.Add(JsonSerializer.Deserialize<'T>(value.GetRawText(), Constants.JsonSerializerOptions))
                     | _ -> ()
 
@@ -618,9 +583,7 @@ module internal BaselineRuntime =
     /// Tests one exact relationship by its canonical Cosmos identity.
     let exactRelationshipExistsAsync state relationship =
         task {
-            let key =
-                ExactRelationshipKey.create relationship
-                |> Result.defaultWith invalidOp
+            let key = ExactRelationshipKey.create relationship |> Result.defaultWith invalidOp
 
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
@@ -629,16 +592,12 @@ module internal BaselineRuntime =
                 let! _ =
                     container.ReadItemAsync<JsonElement>(
                         key.ItemId,
-                        PartitionKeyBuilder()
-                            .Add(key.PartitionKey)
-                            .Add("ExactRelationship")
-                            .Add(key.ItemId)
-                            .Build()
+                        PartitionKeyBuilder().Add(key.PartitionKey).Add("ExactRelationship").Add(key.ItemId).Build()
                     )
 
                 return true
-            with
-            | :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound -> return false
+            with :? CosmosException as ex when ex.StatusCode = HttpStatusCode.NotFound ->
+                return false
         }
 
     /// Enumerates one complete exact-relationship partition through its canonical identity.
@@ -754,8 +713,7 @@ module internal BaselineRuntime =
                             value.StoragePoolId = asset.Manifest.StoragePoolId
                             && value.ContentBlockAddress = asset.BlockAddress
                             && value.Ranges.Length > 0
-                            && value.Ranges
-                               |> Array.forall (fun range -> range.ActiveManifestCount = 1)))
+                            && value.Ranges |> Array.forall (fun range -> range.ActiveManifestCount = 1)))
                     |> Array.length
                     |> (=) 1)
 
@@ -793,12 +751,12 @@ module internal BaselineRuntime =
                 && value.WorkflowCounts
                 && value.PhysicalActiveCounts
 
-            while not (complete status)
-                  && DateTime.UtcNow < timeoutAt do
+            while not (complete status) && DateTime.UtcNow < timeoutAt do
                 let! currentStatus = readDurableStatusAsync state repositoryId assets
                 status <- currentStatus
 
-                if not (complete status) then do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
+                if not (complete status) then
+                    do! Task.Delay(TimeSpan.FromMilliseconds(250.0))
 
             return status
         }
@@ -838,9 +796,7 @@ module internal BaselineRuntime =
     let verifyEvidenceIntegrity (writer: EvidenceWriter) =
         let bytes = File.ReadAllBytes writer.Path
 
-        let noBom =
-            bytes.Length < 3
-            || bytes[0..2] <> [| 0xEFuy; 0xBBuy; 0xBFuy |]
+        let noBom = bytes.Length < 3 || bytes[0..2] <> [| 0xEFuy; 0xBBuy; 0xBFuy |]
 
         let lines = File.ReadAllLines writer.Path
 
@@ -848,20 +804,15 @@ module internal BaselineRuntime =
         && lines.Length > 0
         && lines
            |> Array.forall (fun line ->
-               Encoding.UTF8.GetByteCount line
-               <= MaximumRecordBytes
+               Encoding.UTF8.GetByteCount line <= MaximumRecordBytes
                && try
                    use document = JsonDocument.Parse line
 
-                   let recordType =
-                       document
-                           .RootElement
-                           .GetProperty("RecordType")
-                           .GetString()
+                   let recordType = document.RootElement.GetProperty("RecordType").GetString()
 
                    not (String.IsNullOrWhiteSpace recordType)
-                  with
-                  | :? JsonException -> false)
+                  with :? JsonException ->
+                      false)
 
 /// Covers redirected Git process output without starting the Aspire fixture.
 [<TestFixture>]
@@ -881,14 +832,7 @@ type GitProcessDrainageTests() =
                 Array.init fileCount (fun index -> Path.Combine(directory, $"untracked-{index:D4}-{String('x', 48)}.txt"))
                 |> Array.iter (fun path -> File.WriteAllText(path, "x"))
 
-                let! status =
-                    BaselineRuntime.runGitAsync
-                        directory
-                        [|
-                            "status"
-                            "--porcelain=v1"
-                            "--untracked-files=all"
-                        |]
+                let! status = BaselineRuntime.runGitAsync directory [| "status"; "--porcelain=v1"; "--untracked-files=all" |]
 
                 let paths = status.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
                 Assert.That(paths, Has.Length.EqualTo(fileCount))
@@ -906,27 +850,16 @@ type ManifestContributionBaselineMeasurementTests() =
         task {
             let runId = Guid.NewGuid().ToString("N")
 
-            let worktree =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE"
-                |> Path.GetFullPath
+            let worktree = BaselineRuntime.requireEnvironment "GRACE_MCA_WORKTREE" |> Path.GetFullPath
 
             let command = BaselineRuntime.requireEnvironment "GRACE_MCA_HOSTED_COMMAND"
 
-            let evidenceRoot =
-                BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT"
-                |> Path.GetFullPath
+            let evidenceRoot = BaselineRuntime.requireEnvironment "GRACE_MCA_EVIDENCE_ROOT" |> Path.GetFullPath
 
             let evidenceDirectory = Path.Combine(evidenceRoot, runId)
             let! commitSha = BaselineRuntime.runGitAsync worktree [| "rev-parse"; "HEAD" |]
 
-            let! status =
-                BaselineRuntime.runGitAsync
-                    worktree
-                    [|
-                        "status"
-                        "--porcelain=v1"
-                        "--untracked-files=all"
-                    |]
+            let! status = BaselineRuntime.runGitAsync worktree [| "status"; "--porcelain=v1"; "--untracked-files=all" |]
 
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| "baseline" |]
@@ -955,8 +888,7 @@ type ManifestContributionBaselineMeasurementTests() =
                 let! defaultBranchId, defaultReferenceId = BaselineRuntime.createRepositoryAsync state ownerId organizationId repositoryId
                 let! defaultBranch = BaselineRuntime.getBranchAsync state ownerId organizationId repositoryId defaultBranchId
 
-                if defaultBranch.LatestReference.ReferenceId
-                   <> defaultReferenceId then
+                if defaultBranch.LatestReference.ReferenceId <> defaultReferenceId then
                     invalidOp "The repository default Reference inventory did not match its persisted branch."
 
                 let defaultMessageId = $"Reference/{defaultReferenceId}/Created"
@@ -1073,15 +1005,10 @@ type ManifestContributionBaselineMeasurementTests() =
                 recordAssertion "baseline.message-delta" (saveMessageDelta = int64 assets.Count) $"delta={saveMessageDelta}"
                 recordAssertion "baseline.duration-delta" (saveDurationDelta = int64 assets.Count) $"delta={saveDurationDelta}"
 
-                let allExpected =
-                    Array.concat [| [| defaultMessageId |]
-                                    setupMessageIds
-                                    saveMessageIds |]
+                let allExpected = Array.concat [| [| defaultMessageId |]; setupMessageIds; saveMessageIds |]
 
                 let allObserved =
-                    Array.concat [| defaultObserved
-                                    setupObserved
-                                    saveObserved |]
+                    Array.concat [| defaultObserved; setupObserved; saveObserved |]
                     |> Array.map (fun envelope -> envelope.MessageId)
 
                 let identityErrors = ProducerInventory.validate allExpected allObserved
@@ -1098,39 +1025,32 @@ type ManifestContributionBaselineMeasurementTests() =
 
                 BaselineRuntime.recordMetricSnapshot writer runId "baseline" "stimulus" "baseline" saveBaseline
                 BaselineRuntime.recordMetricSnapshot writer runId "baseline" "stimulus" "terminal" saveTerminal
-            with
-            | ex -> failures.Add(ex.ToString())
+            with ex ->
+                failures.Add(ex.ToString())
 
             match host with
             | Some state ->
                 try
                     do! ManifestContributionGroupedRuntime.releaseAsync state
-                with
-                | ex -> failures.Add($"cleanup: {ex}")
+                with ex ->
+                    failures.Add($"cleanup: {ex}")
             | None -> ()
 
             if
-                not
-                    (
-                        assertions
-                        |> Seq.exists (fun assertion -> assertion.AssertionId = "baseline.evidence-integrity")
-                    )
+                not (
+                    assertions
+                    |> Seq.exists (fun assertion -> assertion.AssertionId = "baseline.evidence-integrity")
+                )
             then
                 try
                     let valid = BaselineRuntime.verifyEvidenceIntegrity writer
                     recordAssertion "baseline.evidence-integrity" valid $"path={writer.Path}"
-                with
-                | ex -> recordAssertion "baseline.evidence-integrity" false ex.Message
+                with ex ->
+                    recordAssertion "baseline.evidence-integrity" false ex.Message
 
             Baseline.requiredAssertionIds
             |> Array.iter (fun assertionId ->
-                if
-                    not
-                        (
-                            assertions
-                            |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)
-                        )
-                then
+                if not (assertions |> Seq.exists (fun assertion -> assertion.AssertionId = assertionId)) then
                     recordAssertion assertionId false "The runtime failed before this assertion could be evaluated.")
 
             let summary = ScenarioSummary.derive runId "baseline" Baseline.requiredAssertionIds (assertions.ToArray()) (failures.ToArray()) false

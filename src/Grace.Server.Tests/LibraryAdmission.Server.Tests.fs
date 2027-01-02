@@ -32,8 +32,8 @@ module LibraryAdmissionHttpTests =
         task {
             let create = Parameters.Repository.CreateRepositoryParameters(RepositoryName = "LibraryAdmission" + Guid.NewGuid().ToString("N"))
             scope repository create
-            let! _, body = post<string> "/repository/create" create
-            let created = deserialize<GraceReturnValue<string>> body
+            let! _, body = post<Grace.Types.Repository.CreateRepositoryResult> "/repository/create" create
+            let created = deserialize<GraceReturnValue<Grace.Types.Repository.CreateRepositoryResult>> body
             let branchId = Common.requireGuidProperty (nameof BranchId) created.Properties[nameof BranchId]
 
             let grant =
@@ -208,7 +208,7 @@ module LibraryAdmissionHttpTests =
             let placed = conflict.Change.Value.Item.Namespace.Value.Name
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.LessThanOrEqualTo Validation.Library.MaximumPathBytes)
                     Assert.That(placed, Is.EqualTo(Validation.Library.conflictName longRoot originalName conflict.OperationId 0))
                     Assert.That(placed, Does.StartWith "ooo")
@@ -233,7 +233,7 @@ module LibraryAdmissionHttpTests =
             let merged = acceptedItem same
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(same.Change.Value.ChangeKind, Is.EqualTo ChangeKind.CreateFile)
                     Assert.That(merged.ItemId, Is.EqualTo original.ItemId)
                     Assert.That(merged.Namespace, Is.EqualTo original.Namespace)
@@ -252,7 +252,7 @@ module LibraryAdmissionHttpTests =
             let copy = different.Change.Value
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(different.Outcome, Is.EqualTo OutcomeKind.ConflictCopy)
                     Assert.That(copy.ChangeKind, Is.EqualTo ChangeKind.CreateFile)
                     Assert.That(copy.Item.ItemId, Is.Not.EqualTo original.ItemId)
@@ -267,7 +267,7 @@ module LibraryAdmissionHttpTests =
             let! fileOnFolder = createFile repository catalog root "Photos" "not a folder"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(fileOnFolder.Outcome, Is.EqualTo OutcomeKind.ConflictCopy)
                     Assert.That(fileOnFolder.Change.Value.Item.ItemKind, Is.EqualTo ItemKind.File)
                     Assert.That(fileOnFolder.Change.Value.Conflict.Value.OriginalItemId, Is.EqualTo folder.ItemId))
@@ -397,7 +397,7 @@ module LibraryAdmissionHttpTests =
             let item = acceptedItem restored
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(restored.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
                     Assert.That(restored.Change.Value.Conflict, Is.EqualTo(None: LibraryConflictProvenanceDto option))
                     Assert.That(item.ItemId, Is.EqualTo original.ItemId)
@@ -449,7 +449,7 @@ module LibraryAdmissionHttpTests =
             let item = restored.Change.Value.Item
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(restored.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
                     Assert.That(item.ItemId, Is.EqualTo original.ItemId)
                     Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
@@ -484,19 +484,12 @@ module LibraryAdmissionHttpTests =
             let placed = nearLimit.Change.Value.Item.Namespace.Value.Name
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(Encoding.UTF8.GetByteCount(longRoot + "/" + placed), Is.LessThanOrEqualTo Validation.Library.MaximumPathBytes)
                     Assert.That(placed, Is.EqualTo(Validation.Library.conflictName longRoot longName nearLimit.OperationId 0))
                     Assert.That(placed, Does.StartWith "ooo")
 
-                    Assert.That(
-                        placed,
-                        Does.EndWith(
-                            $".conflict-{nearLimit.OperationId:N}"
-                                .Substring(0, 19)
-                            + ".txt"
-                        )
-                    ))
+                    Assert.That(placed, Does.EndWith($".conflict-{nearLimit.OperationId:N}".Substring(0, 19) + ".txt")))
             )
         }
 
@@ -526,7 +519,7 @@ module LibraryAdmissionHttpTests =
             let! beside = createFile repository catalog (itemParent folder.ItemId) "beside.txt" "beside"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(edited.Change.Value.ChangeKind, Is.EqualTo ChangeKind.UpdateContent)
                     Assert.That(item.ItemId, Is.EqualTo original.ItemId)
                     Assert.That(item.Tombstone, Is.EqualTo(None: LibraryTombstoneDto option))
@@ -606,7 +599,7 @@ module LibraryAdmissionHttpTests =
             let! current, _ = post<LibraryRepositoryStatusDto> "/libraries/status/get" status
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(current.State, Is.EqualTo("ready"))
                     Assert.That(current.PendingOperationCount, Is.Zero)
                     Assert.That(current.LastCompletedAt, Is.EqualTo(Some second.Change.Value.AcceptedAt)))

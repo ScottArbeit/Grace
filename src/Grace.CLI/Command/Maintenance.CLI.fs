@@ -694,11 +694,15 @@ module Maintenance =
                 if parseResult |> verbose then
                     printParseResult parseResult
 
-                if parseResult |> json then
+                if json parseResult || silent parseResult then
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! differences = scanForDifferences previousGraceStatus
                     let! (_, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
-                    return renderLocalJson parseResult (toScanDto differences newDirectoryVersions)
+
+                    if parseResult |> json then
+                        return renderLocalJson parseResult (toScanDto differences newDirectoryVersions)
+                    else
+                        return 0
                 elif parseResult |> hasOutput then
                     let! (differences, newDirectoryVersions) =
                         progress
@@ -774,6 +778,8 @@ module Maintenance =
 
                 if parseResult |> json then
                     return renderLocalJson parseResult dto
+                elif parseResult |> silent then
+                    return 0
                 else
                     AnsiConsole.MarkupLine($"[{Colors.Important}]All values taken from the local Grace status file.[/]")
                     AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories: {dto.DirectoryCount}.[/]")
@@ -803,6 +809,8 @@ module Maintenance =
 
                 if parseResult |> json then
                     return renderLocalJson parseResult dto
+                elif parseResult |> silent then
+                    return 0
                 else
                     let directoryCount = dto.Summary.DirectoryCount
 
@@ -893,6 +901,8 @@ module Maintenance =
 
                     if parseResult |> json then
                         return renderLocalJson parseResult dto
+                    elif parseResult |> silent then
+                        return 0
                     else
                         AnsiConsole.MarkupLine($"[{Colors.Important}]Watch journal database: {Markup.Escape(dto.DbPath)}[/]")
                         AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Rows shown: {dto.RowCount}; total rows: {dto.TotalRows}; limit: {dto.Limit}.[/]")
@@ -947,6 +957,8 @@ module Maintenance =
 
                         if parseResult |> json then
                             return renderLocalJson parseResult dto
+                        elif parseResult |> silent then
+                            return 0
                         else
                             AnsiConsole.MarkupLine($"[{Colors.Important}]Cleared durable Watch journal rows from local state.[/]")
                             AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Rows deleted: {dto.RowsDeleted}.[/]")
@@ -979,6 +991,8 @@ module Maintenance =
 
                 if parseResult |> json then
                     return renderLocalJson parseResult dto
+                elif parseResult |> silent then
+                    return 0
                 else
                     AnsiConsole.MarkupLine($"[{Colors.Important}]Directory ignore entries:[/]")
 
