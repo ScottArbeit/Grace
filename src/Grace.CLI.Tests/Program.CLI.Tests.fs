@@ -510,6 +510,33 @@ module HelpDoesNotReadConfigTests =
             (Guid.Parse("33333333-3333-3333-3333-333333333333"))
             (Guid.Parse("44444444-4444-4444-4444-444444444444"))
 
+    /// Verifies that the path and claim cells print brackets and percent signs literally.
+    [<TestCase("Normal", "docs/[id]/my%20file", "public")>]
+    [<TestCase("Verbose", "docs", "team[red]50%[/]")>]
+    let ``authorize list-path-permissions prints paths and claims as supplied`` (mode: string, path: string, claim: string) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    mode
+                    "authorize"
+                    "list-path-permissions"
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let permission = { Claim = claim; DirectoryPermission = DirectoryPermission.Read }
+        let pathPermission = { Path = path; Permissions = List<ClaimPermission>([| permission |]) }
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 120
+                Access.renderPathPermissions parseResult [ pathPermission ])
+
+        output |> should contain path
+        output |> should contain $"{claim}:Read"
+
     /// Verifies that authz show explicit repository scope does not include configured branch.
     [<Test>]
     let ``authz show explicit repository scope does not include configured branch`` () =

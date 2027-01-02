@@ -388,8 +388,8 @@ module Access =
 
                 AnsiConsole.Write(table)
 
-    /// Renders path permissions results only when the selected output mode includes human-readable console text.
-    let private renderPathPermissions (parseResult: ParseResult) (pathPermissions: PathPermission list) =
+    /// Prints paths and claims as literal text in the human-readable permission table.
+    let internal renderPathPermissions (parseResult: ParseResult) (pathPermissions: PathPermission list) =
         if parseResult |> hasOutput then
             if Seq.isEmpty pathPermissions then
                 logToAnsiConsole Colors.Highlighted "No path permissions found."
@@ -407,7 +407,7 @@ module Access =
                 for pathPermission in pathPermissions do
                     let claims = formatClaimPermissions pathPermission.Permissions
 
-                    table.AddRow($"[{Colors.Deemphasized}]{pathPermission.Path}[/]", claims)
+                    table.AddRow($"[{Colors.Deemphasized}]{Markup.Escape(string pathPermission.Path)}[/]", Markup.Escape(claims))
                     |> ignore
 
                 AnsiConsole.Write(table)
