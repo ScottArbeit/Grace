@@ -1347,6 +1347,8 @@ module PromotionSet =
             | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
+        // Whether any Apply of this set finished, kept beside committedTerminal for the same reason.
+        let mutable committedEverApplied = false
         let mutable outcomeUnknown = false
         // A timeout can outlive the Branch call while the callback is still awaiting storage.
         let mutable committing = false
@@ -2797,6 +2799,7 @@ module PromotionSet =
             interrupted <- state.State |> Seq.tryLast |> Option.bind captureStart
 
             committedTerminal <- appliedReference state.State
+            committedEverApplied <- everApplied state.State
             Task.CompletedTask
 
         interface IGraceReminderWithGuidKey with
@@ -2869,7 +2872,9 @@ module PromotionSet =
                     interrupted <- captureStart events[index]
 
                     match normalizedEvent.Event with
-                    | PromotionSetEventType.Applied id -> committedTerminal <- Some id
+                    | PromotionSetEventType.Applied id ->
+                        committedTerminal <- Some id
+                        committedEverApplied <- true
                     // Only the marked recompute reopens a privately applied set (Decision 25A), matching appliedReference
                     // on activation. Its earlier terminal stays in history.
                     | _ when reopensAppliedSet events[index] -> committedTerminal <- Option.None
@@ -3884,7 +3889,7 @@ module PromotionSet =
                                 CommittedStatus = promotionSetDto.Status
                                 AppliedReferenceId = committedTerminal
                                 CommitPending = pendingCommit.IsSome || committing
-                                EverApplied = everApplied state.State
+                                EverApplied = committedEverApplied
                             }
                     )
 

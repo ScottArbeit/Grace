@@ -4731,8 +4731,17 @@ module Branch =
                                                                     with
                                                                     | Ok returnValue -> return returnValue.ReturnValue
                                                                     | Error recomputeError -> return recomputeError.Error
-                                                                with _ ->
-                                                                    return "The Recompute didn't finish. Retry the Reveal to recompute again."
+                                                                with ex ->
+                                                                    log.LogError(
+                                                                        ex,
+                                                                        "{CurrentInstant}: CorrelationId: {CorrelationId}; The stale Reveal's Recompute of PromotionSet {PromotionSetId} didn't finish.",
+                                                                        getCurrentInstantExtended (),
+                                                                        correlationId,
+                                                                        setId
+                                                                    )
+
+                                                                    return
+                                                                        "The Recompute didn't finish. Check the PromotionSet's status, then retry the Reveal or apply the PromotionSet."
                                                             }
 
                                                         return Error(error.enhance ("Recompute", answer))
