@@ -380,6 +380,23 @@ type RetireOnFailedSaveSiloTests() =
 
         grainId, (fun reminder -> grain.ReceiveReminderAsync reminder), (fun () -> silo.Storage.Stored<List<'Event>> grainId |> Option.map Seq.length)
 
+    /// Wait for membership and placement to agree before callers on both silos share actors.
+    let waitForSilos (first: InProcessSilo) (second: InProcessSilo) (addresses: SiloAddress array) =
+        task {
+            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+            for silo in [ first; second ] do
+                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
+                let mutable joined = false
+
+                while not joined do
+                    let! hosts = cluster.GetHosts true
+                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
+
+                    if not joined then
+                        do! Task.Delay(50, ready.Token)
+        }
+
     /// The caller on the second silo has no cached address for this actor. Check where both calls actually ran.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AnotherSiloReloadsSavedEventsAfterAnUnacknowledgedWrite() =
@@ -439,18 +456,7 @@ type RetireOnFailedSaveSiloTests() =
 
                             use! second = InProcessSilo.Start(timeout, first, configure = configure)
                             let addresses = [| first.Address; second.Address |]
-                            use ready = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-
-                            for silo in [ first; second ] do
-                                let cluster = silo.GrainFactory.GetGrain<IManagementGrain> 0L
-                                let mutable joined = false
-
-                                while not joined do
-                                    let! hosts = cluster.GetHosts true
-                                    joined <- HashSet(hosts.Keys).SetEquals addresses && silo.KnownSilos.SetEquals addresses
-
-                                    if not joined then
-                                        do! Task.Delay(50, ready.Token)
+                            do! waitForSilos first second addresses
 
                             for kind, failure, id, writer in pending do
                                 let label = $"{kind} {failure}"
@@ -598,6 +604,80 @@ type RetireOnFailedSaveSiloTests() =
                 let! answered = case.Read()
                 assertSame [ "first" ] answered "The change must be answered."
                 assertSame [ "first" ] (case.Saved()) "The change must be saved."
+            })
+
+    /// Callers on two silos check a fabricated reader and submit changes against shared in-memory storage.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PathReadFollowsSavedRolesAndRulesAfterFailedChanges() =
+        withSilo (fun reader ->
+            task {
+                use! writer = InProcessSilo.Start(TimeSpan.FromSeconds 30., reader)
+                do! waitForSilos reader writer [| reader.Address; writer.Address |]
+                let organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid()
+                let resource = Resource.Path(ownerId, organizationId, repositoryId, "/images")
+                let repository = Scope.Repository(ownerId, organizationId, repositoryId)
+                let principal = { PrincipalType = PrincipalType.User; PrincipalId = "test-reader" }
+
+                let assignment =
+                    {
+                        Principal = principal
+                        Scope = repository
+                        RoleId = "RepositoryReader"
+                        Source = "test"
+                        SourceDetail = None
+                        CreatedAt = Constants.DefaultTimestamp
+                    }
+
+                let rules = List<ClaimPermission>()
+                rules.Add { Claim = "test-team"; DirectoryPermission = DirectoryPermission.NoAccess }
+                let deny = RepositoryPermissionCommand.UpsertPathPermission { Path = "/images"; Permissions = rules }
+                let roles = writer.GrainFactory.GetGrain<IAccessControlActor>(getScopeKey repository)
+                let paths = writer.GrainFactory.GetGrain<IRepositoryPermissionActor>(string repositoryId)
+                let evaluator = Grace.Server.Security.GracePermissionEvaluator() :> Grace.Server.Security.IGracePermissionEvaluator
+
+                /// An evaluator error cannot count as a denial.
+                let check step expected =
+                    task {
+                        let! decision = evaluator.CheckAsync([ principal ], Set.singleton "test-team", Operation.PathRead, resource)
+
+                        match decision with
+                        | Grace.Server.Security.CouldNotEvaluate ex -> Assert.Fail $"{step}: {ex.Message}"
+                        | Grace.Server.Security.Decided(Allowed _) -> assertSame expected true step
+                        | Grace.Server.Security.Decided(Denied _) -> assertSame expected false step
+                    }
+
+                /// Exhaust the storage retries, check the old answer, then repeat the identical command and check the new answer.
+                let change (grain: IAddressable) label allowed (send: unit -> Task<Result<unit, string>>) =
+                    task {
+                        let id = GrainExtensions.GetGrainId grain
+                        let mutable attempts = 0
+
+                        let refuse key =
+                            if key = id then
+                                attempts <- attempts + 1
+                                failwith "Test storage refused the change."
+
+                        writer.Storage.BeforeWrite <- refuse
+                        writer.Storage.BeforeClear <- refuse
+                        let! failed = send ()
+                        assertFailed label failed
+                        assertSame InProcessSilo.PermissionSaveTries attempts $"{label} must exhaust storage retries."
+                        writer.Storage.BeforeWrite <- ignore
+                        writer.Storage.BeforeClear <- ignore
+                        do! check $"After refused {label}" (not allowed)
+                        let! saved = send ()
+                        assertSucceeded label saved
+                        do! check $"After saved {label}" allowed
+                    }
+
+                do! check "Before assignment" false
+                do! change roles "grant" true (fun () -> outcome (fun () -> roles.Handle (AccessControlCommand.GrantRole assignment) (metadata "grant")))
+                do! change paths "deny" false (fun () -> outcome (fun () -> paths.Handle deny (metadata "deny")))
+                do! change paths "remove" true (fun () -> outcome (fun () -> paths.Handle (removePath "/images") (metadata "remove")))
+
+                do!
+                    change roles "revoke" false (fun () ->
+                        outcome (fun () -> roles.Handle (AccessControlCommand.RevokeRole(principal, assignment.RoleId)) (metadata "revoke")))
             })
 
     /// A role or path permission stays when its removal could not be saved, both when others remain (a write) and when it is

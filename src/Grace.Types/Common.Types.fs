@@ -943,26 +943,6 @@ module Common =
         /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
         static member Names = [| nameof RepositoryType.Private; nameof RepositoryType.Public |]
 
-    /// Specifies the current operational status of a repository.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type RepositoryStatus =
-        | Active
-        | Suspended
-        | Closed
-        | Deleted
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<RepositoryStatus>()
-
-        /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
-        static member Names =
-            [|
-                nameof RepositoryStatus.Active
-                nameof RepositoryStatus.Suspended
-                nameof RepositoryStatus.Closed
-                nameof RepositoryStatus.Deleted
-            |]
-
     // /// Defines the type of the list of validations used in server endpoints.
     // type Validations<'T, 'U> = 'T -> Result<bool, 'U> list
 
