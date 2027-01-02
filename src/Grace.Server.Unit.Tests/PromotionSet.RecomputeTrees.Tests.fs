@@ -32,7 +32,6 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.IO.Compression
-open System.Net.Http
 open System.Text
 open System.Text.Json.Serialization
 open System.Threading
@@ -1336,66 +1335,36 @@ type PromotionSetRecomputeTreesTests() =
                     :> Task)
         }
 
-    /// Recompute must pass all three versions intact and block before the provider reads a key or sends a request.
-    [<TestCase("base")>]
-    [<TestCase("ours")>]
-    [<TestCase("theirs")>]
+    /// Only an explicit provider refusal identifies a conflict. The shared sentence must never contain either path or provider details.
+    [<TestCase("error")>]
+    [<TestCase("exception")>]
+    [<TestCase("unrelated")>]
+    [<TestCase("success")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.OversizedConflictBlocksBeforeModelRequest(version: string) =
+    member _.RecomputeUsesProviderInputDecision(scenario: string) =
         task {
             use! blobs = InMemoryBlobServer.Start()
-            let mutable sends = 0
-            let mutable lookups = 0
-
-            use handler =
-                { new HttpMessageHandler() with
-                    override _.SendAsync(_, _) =
-                        sends <- sends + 1
-                        Task.FromResult(new HttpResponseMessage(Net.HttpStatusCode.BadRequest))
-                }
-
-            use client = new HttpClient(handler)
-
-            /// Never consult the environment, even if the length check regresses.
-            let syntheticKey () =
-                lookups <- lookups + 1
-                "synthetic"
-
-            // Only the internal constructor accepts an isolated transport and key callback.
-            let constructor =
-                typeof<OpenRouterConflictResolutionModelProvider>
-                    .GetConstructor(
-                        Reflection.BindingFlags.Instance
-                        ||| Reflection.BindingFlags.NonPublic
-                        ||| Reflection.BindingFlags.Public,
-                        null,
-                        [| typeof<OpenRouterSettings>; typeof<HttpClient>; typeof<unit -> string> |],
-                        null
-                    )
-
-            let settings = { ApiBase = "https://example.invalid"; ApiKeyEnvVar = ""; Model = "fake"; RequestHeaders = Option.None }
-            let provider = constructor.Invoke([| box settings; box client; box syntheticKey |]) :?> IConflictResolutionModelProvider
+            let path = "private.txt"
+            let text side = String('x', 16000) + side
             let requests = ResizeArray<ConflictResolutionModelRequest>()
 
-            let recordingModel =
+            let model =
                 { new IConflictResolutionModelProvider with
-                    member _.ProviderName = provider.ProviderName
+                    member _.ProviderName = "fake"
 
                     member _.SuggestResolution request =
                         requests.Add request
-                        provider.SuggestResolution request
+
+                        match request.FilePath = path, scenario with
+                        | true, "error" -> Task.FromResult(Error "Prompt is too long for private.txt at provider.example")
+                        | true, "exception" -> raise (InvalidOperationException("Input too long for private.txt at provider.example"))
+                        | true, "unrelated" -> Task.FromResult(Error "Response too long for private.txt at provider.example")
+                        | _ -> Task.FromResult(Ok { ProposedContent = Some(text "merged"); ShouldDelete = false; Confidence = 1.0; Explanation = Option.None })
                 }
 
-            let repository = RecomputeRepository(blobs, conflictModel = recordingModel)
+            let repository = RecomputeRepository(blobs, conflictModel = model)
             repository.AllowConflicts true
-            let path = "notes.txt"
-
-            /// Make exactly one conflicting version exceed the limit by one character.
-            let text side = if side = version then String('x', 12000) + "!" else side
-
-            /// Save each version independently so the actor reads all three through the normal file path.
-            let promote basedOn side = repository.Promote(repository.SaveTree(Map.ofList [ path, text side ], true), basedOn)
-
+            let promote basedOn side = repository.Promote(repository.SaveTree(Map.ofList [ "first.txt", side; path, text side ], true), basedOn)
             let original = promote Option.None "base"
             repository.Main <- promote (Some original) "ours"
             let incoming = promote (Some original) "theirs"
@@ -1405,18 +1374,53 @@ type PromotionSetRecomputeTreesTests() =
                 repository.Run(fun factory _ ->
                     task {
                         let! actor = repository.ActivatePromotionSet factory
-                        let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "oversized" "alice")
-                        let! blocked = actor.Get "after"
-                        let request = Seq.exactlyOne requests
+                        let! result = actor.Handle (PromotionSetCommand.UpdateInputPromotions [ pointer ]) (EventMetadata.New "input" "alice")
+                        let! dto = actor.Get "after"
+                        let step = List.exactlyOne dto.Steps
+                        Assert.That(requests.Count, Is.EqualTo 2)
+                        let request = requests[1]
                         Assert.That(request.FilePath, Is.EqualTo path)
                         Assert.That(request.BaseContent, Is.EqualTo(Some(text "base")))
                         Assert.That(request.OursContent, Is.EqualTo(Some(text "ours")))
                         Assert.That(request.TheirsContent, Is.EqualTo(Some(text "theirs")))
-                        Assert.That(sends, Is.Zero)
-                        Assert.That(lookups, Is.Zero)
-                        Assert.That(Result.isError result, Is.True)
-                        Assert.That(blocked.Status, Is.EqualTo PromotionSetStatus.Blocked)
-                        Assert.That(blocked.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+
+                        if scenario = "success" then
+                            Assert.That(Result.isOk result, Is.True)
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Ready)
+
+                            Assert.That(
+                                repository.SavedFiles step.AppliedDirectoryVersionId,
+                                Is.EqualTo(repository.ExpectedFiles(Map.ofList [ "first.txt", text "merged"; path, text "merged" ]))
+                            )
+                        else
+                            Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Blocked)
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+
+                            let expected =
+                                if scenario = "unrelated" then
+                                    $"Model resolution failed at step {step.StepId}."
+                                else
+                                    $"The model input for conflict 2 at step {step.StepId} is too long. Find item 2 in grace promotion-set conflicts show --promotion-set <id> --all and supply override content."
+
+                            Assert.That(dto.StepsComputationError, Is.EqualTo(Some expected))
+
+                            match result with
+                            | Error error -> Assert.That(error.Error, Is.EqualTo expected)
+                            | Ok _ -> Assert.Fail("Expected a blocked step.")
+
+                            let saved = repository.PromotionSetDocument.Activate().State |> Seq.last
+
+                            match saved.Event with
+                            | PromotionSetEventType.Blocked(reason, _) ->
+                                Assert.That(reason.Message, Is.EqualTo expected)
+                                use serializers = CounterOrleansSerialization.productionServices ()
+                                Assert.That(CounterOrleansSerialization.roundTrip serializers saved.Event, Is.EqualTo saved.Event)
+                            | _ -> Assert.Fail("Expected the saved Blocked event.")
+
+                            let! inspection = actor.InspectConflicts { BlockedCorrelationId = ""; Offset = 0; PageSize = 100; Path = "" } "inspect"
+                            let page = Option.get inspection
+                            Assert.That(page.Reason, Is.EqualTo expected)
+                            Assert.That(page.Entries[1].RelativePath, Is.EqualTo path)
                     }
                     :> Task)
         }
@@ -1622,14 +1626,26 @@ type PromotionSetRecomputeTreesTests() =
                     :> Task)
         }
 
-    /// A manual override must complete the blocked step and preserve every byte beyond the model's input limit.
-    [<Test>]
+    /// A manual override must complete the step and preserve every byte after either policy or the provider blocks it.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ManualOverrideCompletesStepWithWholeFile() =
+    member _.ManualOverrideCompletesStepWithWholeFile(useModel: bool) =
         task {
             use! blobs = InMemoryBlobServer.Start()
-            let repository = RecomputeRepository blobs
-            repository.AllowConflicts false
+            let mutable attempts = 0
+
+            let model =
+                { new IConflictResolutionModelProvider with
+                    member _.ProviderName = "fake"
+
+                    member _.SuggestResolution _ =
+                        attempts <- attempts + 1
+                        Task.FromResult(Error "Input is too long.")
+                }
+
+            let repository = RecomputeRepository(blobs, conflictModel = model)
+            repository.AllowConflicts useModel
             let path = "notes.txt"
 
             /// Promote one version of the same text file.
@@ -1677,6 +1693,7 @@ type PromotionSetRecomputeTreesTests() =
                         Assert.That(file.RelativePath, Is.EqualTo path)
                         Assert.That(repository.ReadTextBytes file, Is.EqualTo bytes)
                         Assert.That(file.Size, Is.EqualTo bytes.LongLength)
+                        Assert.That(attempts, Is.EqualTo(if useModel then 1 else 0))
                     }
                     :> Task)
         }

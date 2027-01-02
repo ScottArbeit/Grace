@@ -584,6 +584,9 @@ type PromotionSetSerializationTests() =
                         BinaryConflictRequiresManualOverride
                         ConflictsNotAllowedByPolicy step.StepId
                         ModelResolutionFailed step.StepId
+                        ModelApiKeyEnvVarMissing step.StepId
+                        ModelInputTooLong(step.StepId, 2)
+                        StoredVersionRequired step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
                         SavedProposalUnavailable step.StepId

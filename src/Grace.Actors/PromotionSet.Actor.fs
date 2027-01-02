@@ -1898,7 +1898,7 @@ module PromotionSet =
             }
 
         /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
-        member private this.ResolveConflictWithModel(stepId, repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
+        member private this.ResolveConflictWithModel(stepId, conflictNumber, repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
             task {
                 let modelProvider = this.GetConflictResolutionModelProvider()
                 let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
@@ -1924,11 +1924,19 @@ module PromotionSet =
                                     TheirsContent = theirsTextOption
                                 }
 
-                            let! modelResponseResult = modelProvider.SuggestResolution request
+                            let! modelResponseResult =
+                                task {
+                                    try
+                                        return! modelProvider.SuggestResolution request
+                                    with
+                                    | :? OperationCanceledException as cancelled -> return raise cancelled
+                                    | ex -> return Error ex.Message
+                                }
 
                             match modelResponseResult, modelProvider with
                             | Error _, (:? NullConflictResolutionModelProvider as unavailable) when unavailable.MissingApiKeyEnvVar ->
                                 return Error(ModelApiKeyEnvVarMissing stepId)
+                            | Error message, _ when isModelInputTooLong message -> return Error(ModelInputTooLong(stepId, conflictNumber))
                             | Error _, _ -> return Error(ModelResolutionFailed stepId)
                             | Ok modelResponse, _ ->
                                 let modelResolutionSummary =
@@ -2337,7 +2345,8 @@ module PromotionSet =
                                         rejectedPaths.Add(normalizeFilePath decision.FilePath) |> ignore
 
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
-                                let conflictsNeedingProposal = ResizeArray<StepConflictFile>()
+                                // Keep the one-based position in the complete inspection inventory, before filtering manual decisions.
+                                let conflictsNeedingProposal = ResizeArray<int * StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
                                 let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
@@ -2383,12 +2392,12 @@ module PromotionSet =
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath) |> ignore
 
-                                                conflictsNeedingProposal.Add(conflictFile)
+                                                conflictsNeedingProposal.Add(conflictIndex + 1, conflictFile)
                                     else
                                         unresolvedConflicts.Add(conflictFile)
 
                                         if not conflictFile.IsBinary then
-                                            conflictsNeedingProposal.Add(conflictFile)
+                                            conflictsNeedingProposal.Add(conflictIndex + 1, conflictFile)
 
                                     conflictIndex <- conflictIndex + 1
 
@@ -2415,7 +2424,7 @@ module PromotionSet =
                                         let mutable proposalIndex = 0
 
                                         while proposalIndex < conflictsNeedingProposal.Count && blockedReason.IsNone do
-                                            let conflictFile = conflictsNeedingProposal[proposalIndex]
+                                            let conflictNumber, conflictFile = conflictsNeedingProposal[proposalIndex]
 
                                             let save bytes =
                                                 task {
@@ -2423,7 +2432,7 @@ module PromotionSet =
                                                     return result |> Result.mapError ignore
                                                 }
 
-                                            let suggest () = this.ResolveConflictWithModel(step.StepId, repositoryDto, conflictFile, metadata)
+                                            let suggest () = this.ResolveConflictWithModel(step.StepId, conflictNumber, repositoryDto, conflictFile, metadata)
 
                                             match!
                                                 resolveProposal

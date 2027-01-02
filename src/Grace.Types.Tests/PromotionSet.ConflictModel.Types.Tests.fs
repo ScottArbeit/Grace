@@ -138,42 +138,67 @@ type PromotionSetConflictModelTypesTests() =
                 Environment.SetEnvironmentVariable(apiKeyEnvVarName, previousApiKeyValue)
         }
 
-    /// Verifies that one version over the limit is an error that names the file, the version and its length, and says how to continue.
-    [<TestCase("base")>]
-    [<TestCase("ours")>]
-    [<TestCase("theirs")>]
-    member _.LengthCheckRefusesAnyVersionOverTheLimit(version: string) =
-        let tooLong = Some(String('x', 12001))
+    /// Inspect the actual outgoing JSON and simulate the provider accepting or refusing a complete prompt.
+    [<TestCase("accepted")>]
+    [<TestCase("error")>]
+    [<TestCase("exception")>]
+    [<TestCase("unrelated")>]
+    [<TestCase("malformed")>]
+    [<TestCase("embedded")>]
+    [<TestCase("plain")>]
+    [<TestCase("context")>]
+    [<TestCase("output")>]
+    member _.ProviderDecidesInputLength(scenario: string) =
+        task {
+            let version name = String('x', 16000) + name + "\r\n  "
+            let request = { sampleRequest with BaseContent = Some(version "base"); OursContent = Some(version "ours"); TheirsContent = Some(version "theirs") }
+            let mutable prompt = ""
+            let refusal = """{"error":{"message":"Maximum context length exceeded for private.txt"}}"""
 
-        let request =
-            match version with
-            | "base" -> { sampleRequest with BaseContent = tooLong }
-            | "ours" -> { sampleRequest with OursContent = tooLong }
-            | _ -> { sampleRequest with TheirsContent = tooLong }
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(message, _) =
+                        task {
+                            let! payload = message.Content.ReadAsStringAsync()
+                            use json = JsonDocument.Parse(payload)
+                            prompt <- (json.RootElement.GetProperty("messages")[1]).GetProperty("content").GetString()
 
-        match tryGetLengthError request with
-        | None -> Assert.Fail("Expected a version over the limit to be refused.")
-        | Some errorText ->
-            Assert.That(errorText, Does.Contain(sampleRequest.FilePath))
-            Assert.That(errorText, Does.Contain($"{version} version"))
-            Assert.That(errorText, Does.Contain("12001"))
-            Assert.That(errorText, Does.Contain("override content"))
+                            let status, body =
+                                match scenario with
+                                | "accepted" ->
+                                    let content = JsonSerializer.Serialize({| proposedContent = version "merged"; shouldDelete = false; confidence = 0.95 |})
+                                    Net.HttpStatusCode.OK, JsonSerializer.Serialize({| choices = [| {| message = {| content = content |} |} |] |})
+                                | "error" -> Net.HttpStatusCode.BadRequest, refusal
+                                | "plain" -> Net.HttpStatusCode.BadRequest, "Input too long for private.txt"
+                                | "context" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"This model's maximum context length is 4096 tokens. You requested 4900 tokens in the messages."}}"""
+                                | "output" -> Net.HttpStatusCode.BadRequest, """{"error":{"message":"Output exceeds the maximum context length."}}"""
+                                | "embedded" -> Net.HttpStatusCode.OK, refusal
+                                | "exception" -> raise (HttpRequestException("Input is too long for private.txt"))
+                                | "unrelated" -> Net.HttpStatusCode.BadRequest, """{"error":{"message":"Output too long for private.txt"}}"""
+                                | _ -> Net.HttpStatusCode.BadRequest, "private.txt"
 
-    /// Verifies that versions exactly at the limit pass the length check.
-    [<Test>]
-    member _.LengthCheckAcceptsVersionsAtTheLimit() =
-        let atLimit = Some(String('x', 12000))
-        let request = { sampleRequest with BaseContent = atLimit; OursContent = atLimit; TheirsContent = atLimit }
-        Assert.That(tryGetLengthError request, Is.EqualTo(None))
+                            return new HttpResponseMessage(status, Content = new StringContent(body))
+                        }
+                }
 
-    /// Verifies that a version that doesn't exist passes the length check and doesn't hide another version that is over the limit.
-    [<Test>]
-    member _.LengthCheckHandlesAbsentVersions() =
-        let absent = { sampleRequest with BaseContent = None; OursContent = None; TheirsContent = None }
-        Assert.That(tryGetLengthError absent, Is.EqualTo(None))
+            use client = new HttpClient(handler)
+            let settings = { ApiBase = "https://example.invalid"; ApiKeyEnvVar = ""; Model = "fake"; RequestHeaders = None }
+            let provider = OpenRouterConflictResolutionModelProvider(settings, client, fun () -> "synthetic") :> IConflictResolutionModelProvider
+            let! result = provider.SuggestResolution request
 
-        let onlyTheirs = { absent with TheirsContent = Some(String('x', 12001)) }
-        Assert.That((tryGetLengthError onlyTheirs).IsSome, Is.True)
+            for name in [ "base"; "ours"; "theirs" ] do
+                Assert.That(prompt.Contains(version name), Is.True, name)
+
+            match scenario, result with
+            | "accepted", Ok proposal -> Assert.That(proposal.ProposedContent, Is.EqualTo(Some(version "merged")))
+            | ("error" | "embedded" | "exception" | "plain" | "context"), Error message -> Assert.That(message, Is.EqualTo("Model input is too long."))
+            | ("unrelated" | "malformed" | "output"), Error message ->
+                Assert.That(message, Is.Not.EqualTo("Model input is too long."))
+                Assert.That(message, Does.Not.Contain("private.txt"))
+            | _ -> Assert.Fail("Unexpected provider outcome.")
+        }
 
     /// Verifies that parse model response rejects missing confidence.
     [<Test>]
