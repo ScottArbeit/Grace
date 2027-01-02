@@ -86,13 +86,13 @@ module UploadSession =
         | UploadSessionEventType.Started start -> start.OperationId
         | UploadSessionEventType.Abandoned operationId -> operationId
         | UploadSessionEventType.Expired operationId -> operationId
-        | UploadSessionEventType.Finalized (operationId, _) -> operationId
+        | UploadSessionEventType.Finalized(operationId, _) -> operationId
         | UploadSessionEventType.CleanupReminderScheduled _ -> String.Empty
         | UploadSessionEventType.PhysicalStateDeleted operationId -> operationId
-        | UploadSessionEventType.BlockUploadIntentRegistered (operationId, _) -> operationId
-        | UploadSessionEventType.BlockUploadConfirmed (operationId, _) -> operationId
-        | UploadSessionEventType.DedupeDiscoveryIssued (operationId, _) -> operationId
-        | UploadSessionEventType.ReuseRangesClaimed (operationId, _) -> operationId
+        | UploadSessionEventType.BlockUploadIntentRegistered(operationId, _) -> operationId
+        | UploadSessionEventType.BlockUploadConfirmed(operationId, _) -> operationId
+        | UploadSessionEventType.DedupeDiscoveryIssued(operationId, _) -> operationId
+        | UploadSessionEventType.ReuseRangesClaimed(operationId, _) -> operationId
 
     /// Checks whether the operation id has already produced a persisted event.
     let private hasAppliedOperationId (events: seq<UploadSessionEvent>) operationId =
@@ -104,7 +104,7 @@ module UploadSession =
         events
         |> Seq.exists (fun uploadSessionEvent ->
             match uploadSessionEvent.Event with
-            | UploadSessionEventType.BlockUploadConfirmed (eventOperationId, _) -> eventOperationId = operationId
+            | UploadSessionEventType.BlockUploadConfirmed(eventOperationId, _) -> eventOperationId = operationId
             | _ -> false)
 
     /// Applies events changes to the UploadSession actor state.
@@ -278,10 +278,7 @@ module UploadSession =
         else
             let hints = normalizeHints discovery.Hints
 
-            match
-                hints
-                |> Array.tryPick (validateReuseHint metadata.CorrelationId)
-                with
+            match hints |> Array.tryPick (validateReuseHint metadata.CorrelationId) with
             | Some error -> Error error
             | None ->
                 let snapshot: DedupeDiscoverySnapshot =
@@ -311,20 +308,15 @@ module UploadSession =
 
                 if hint.OrdinalCount < discovery.MinimumReuseRunLength then
                     Error(graceError correlationId $"Reuse range is shorter than the minimum reuse run length {discovery.MinimumReuseRunLength}.")
-                elif discovery.Hints
-                     |> Array.exists (sameHint hint)
-                     |> not then
+                elif discovery.Hints |> Array.exists (sameHint hint) |> not then
                     Error(graceError correlationId "Reuse range hint was not issued by the active discovery.")
                 elif isNull (box claimRange.Metadata) then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata is required.")
-                elif claimRange.Metadata.StoragePoolId
-                     <> hint.StoragePoolId then
+                elif claimRange.Metadata.StoragePoolId <> hint.StoragePoolId then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata StoragePoolId does not match the reuse range hint.")
-                elif claimRange.Metadata.ContentBlockAddress
-                     <> hint.ContentBlockAddress then
+                elif claimRange.Metadata.ContentBlockAddress <> hint.ContentBlockAddress then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata ContentBlockAddress does not match the reuse range hint.")
-                elif claimRange.Metadata.MetadataVersion
-                     <> hint.MetadataVersion then
+                elif claimRange.Metadata.MetadataVersion <> hint.MetadataVersion then
                     Error(
                         graceError
                             correlationId
@@ -335,7 +327,7 @@ module UploadSession =
                 else
                     match
                         Grace.Types.ContentBlockMetadata.tryFindRange claimRange.Metadata { OrdinalStart = hint.OrdinalStart; OrdinalCount = hint.OrdinalCount }
-                        with
+                    with
                     | None -> Error(graceError correlationId "Authoritative ContentBlockMetadata range is absent; reuse range cannot be claimed.")
                     | Some physicalRange ->
                         Ok
@@ -354,10 +346,7 @@ module UploadSession =
     let private claimReuseRanges (session: UploadSessionDto) (claim: ClaimReuseRanges) (metadata: EventMetadata) =
         match session.DedupeDiscovery with
         | None -> Error(graceError metadata.CorrelationId "Dedupe discovery must be issued before reuse ranges can be claimed.")
-        | Some discovery when
-            discovery.OperationId
-            <> claim.DiscoveryOperationId
-            ->
+        | Some discovery when discovery.OperationId <> claim.DiscoveryOperationId ->
             Error(graceError metadata.CorrelationId "ClaimReuseRanges DiscoveryOperationId does not match the active discovery.")
         | Some discovery when metadata.Timestamp >= discovery.ExpiresAt ->
             Error(graceError metadata.CorrelationId "Dedupe discovery has expired; reuse ranges cannot be claimed.")
@@ -367,10 +356,7 @@ module UploadSession =
             else
                 let claimedRanges = ResizeArray<ClaimedReuseRange>()
 
-                let claimedRangeKeys =
-                    session.ClaimedReuseRanges
-                    |> Array.map claimedRangeKey
-                    |> HashSet<string>
+                let claimedRangeKeys = session.ClaimedReuseRanges |> Array.map claimedRangeKey |> HashSet<string>
 
                 let mutable error = None
                 let mutable index = 0
@@ -415,36 +401,25 @@ module UploadSession =
 
     /// Coordinates decoded logical length logic for the UploadSession actor.
     let private decodedLogicalLength (decodedBlock: ContentBlockFormat.DecodedContentBlock) =
-        decodedBlock.Chunks
-        |> Array.sumBy (fun chunk -> int64 chunk.Length)
+        decodedBlock.Chunks |> Array.sumBy (fun chunk -> int64 chunk.Length)
 
     /// Coordinates finalized manifest content block addresses logic for the UploadSession actor.
     let private finalizedManifestContentBlockAddresses (manifest: FileManifest) =
         let addresses = HashSet<ContentBlockAddress>()
         let orderedAddresses = ResizeArray<ContentBlockAddress>()
 
-        if
-            not (isNull (box manifest))
-            && not (isNull manifest.Blocks)
-        then
+        if not (isNull (box manifest)) && not (isNull manifest.Blocks) then
             for block in manifest.Blocks do
-                if
-                    not (isNull (box block))
-                    && addresses.Add(block.Address)
-                then
+                if not (isNull (box block)) && addresses.Add(block.Address) then
                     orderedAddresses.Add(block.Address)
 
         orderedAddresses.ToArray()
 
     /// Coordinates manifest block addresses logic for the UploadSession actor.
-    let private manifestBlockAddresses (manifest: FileManifest) =
-        finalizedManifestContentBlockAddresses manifest
-        |> HashSet<ContentBlockAddress>
+    let private manifestBlockAddresses (manifest: FileManifest) = finalizedManifestContentBlockAddresses manifest |> HashSet<ContentBlockAddress>
 
     /// Keeps finalized physical ranges reclaimable until repository contribution accounting activates them.
-    let finalizedManifestPhysicalRanges (ranges: ContentBlockMetadataRange array) =
-        ranges
-        |> Array.map (fun range -> { range with ActiveManifestCount = 0 })
+    let finalizedManifestPhysicalRanges (ranges: ContentBlockMetadataRange array) = ranges |> Array.map (fun range -> { range with ActiveManifestCount = 0 })
 
     /// Coordinates block was uploaded logic for the UploadSession actor.
     let private blockWasUploaded (session: UploadSessionDto) (block: ContentBlock) =
@@ -462,9 +437,7 @@ module UploadSession =
             Array.empty
         else
             manifest.Blocks
-            |> Seq.filter (fun block ->
-                not (isNull (box block))
-                && not (blockWasUploaded session block))
+            |> Seq.filter (fun block -> not (isNull (box block)) && not (blockWasUploaded session block))
             |> Seq.toArray
 
     /// Validates authoritative storage placement before the operation continues.
@@ -482,10 +455,12 @@ module UploadSession =
 
         if not (isNull claimedMetadata) then
             for item in claimedMetadata do
-                if not (isNull (box item))
-                   && not (String.IsNullOrWhiteSpace item.StoragePoolId)
-                   && not (String.IsNullOrWhiteSpace item.ContentBlockAddress)
-                   && item.MetadataVersion > 0L then
+                if
+                    not (isNull (box item))
+                    && not (String.IsNullOrWhiteSpace item.StoragePoolId)
+                    && not (String.IsNullOrWhiteSpace item.ContentBlockAddress)
+                    && item.MetadataVersion > 0L
+                then
                     let key = claimedMetadataContentBlockKey item.StoragePoolId item.ContentBlockAddress
 
                     match metadata.TryGetValue key with
@@ -513,9 +488,7 @@ module UploadSession =
 
     /// Attempts to select active contiguous range chain and returns no value when the required invariant is not met.
     let private trySelectActiveContiguousRangeChain ordinalStart ordinalCount physicalOffset physicalLength (ranges: ContentBlockMetadataRange array) =
-        if ordinalCount <= 0
-           || physicalLength <= 0L
-           || isNull ranges then
+        if ordinalCount <= 0 || physicalLength <= 0L || isNull ranges then
             None
         else
             let finalOrdinal = ordinalStart + ordinalCount
@@ -531,8 +504,7 @@ module UploadSession =
                     && range.OrdinalStart >= 0
                     && range.OrdinalStart <= ordinalStart
                     && range.OrdinalCount > 0
-                    && range.OrdinalCount
-                       <= Int32.MaxValue - range.OrdinalStart
+                    && range.OrdinalCount <= Int32.MaxValue - range.OrdinalStart
                     && rangeEnd range >= finalOrdinal
                     && range.PhysicalOffset >= 0L
                     && range.PhysicalLength > 0L
@@ -547,18 +519,20 @@ module UploadSession =
                     else
                         let projectedPhysicalOffset =
                             range.PhysicalOffset
-                            + (int64 (ordinalStart - range.OrdinalStart)
-                               * bytesPerOrdinal)
+                            + (int64 (ordinalStart - range.OrdinalStart) * bytesPerOrdinal)
 
                         match physicalOffset with
                         | Some expectedPhysicalOffset when projectedPhysicalOffset <> expectedPhysicalOffset -> None
                         | _ ->
-                            Some [| { range with
+                            Some
+                                [|
+                                    { range with
                                         OrdinalStart = ordinalStart
                                         OrdinalCount = ordinalCount
                                         PhysicalOffset = projectedPhysicalOffset
                                         PhysicalLength = projectedPhysicalLength
-                                    } |])
+                                    }
+                                |])
 
             let candidates =
                 ranges
@@ -572,18 +546,15 @@ module UploadSession =
 
             /// Selects select chain data for the UploadSession actor workflow.
             let rec selectChain nextOrdinal selectedLength expectedPhysicalOffset selected =
-                if nextOrdinal = finalOrdinal
-                   && selectedLength = physicalLength then
+                if nextOrdinal = finalOrdinal && selectedLength = physicalLength then
                     selected |> List.rev |> List.toArray |> Some
-                elif nextOrdinal >= finalOrdinal
-                     || selectedLength >= physicalLength then
+                elif nextOrdinal >= finalOrdinal || selectedLength >= physicalLength then
                     None
                 else
                     candidates
                     |> Array.filter (fun range ->
                         range.OrdinalStart = nextOrdinal
-                        && selectedLength + range.PhysicalLength
-                           <= physicalLength
+                        && selectedLength + range.PhysicalLength <= physicalLength
                         && match expectedPhysicalOffset with
                            | Some physicalOffset -> range.PhysicalOffset = physicalOffset
                            | None -> true)
@@ -617,12 +588,10 @@ module UploadSession =
                     (Some claimedRange.PhysicalOffset)
                     claimedRange.PhysicalLength
                     expectedRanges
-                with
+            with
             | Some activeRanges -> Some { ExpectedRanges = expectedRanges; PhysicalRanges = activeRanges }
             | None ->
-                let activeExpectedRanges =
-                    expectedRanges
-                    |> Array.filter (fun range -> range.ActiveManifestCount > 0)
+                let activeExpectedRanges = expectedRanges |> Array.filter (fun range -> range.ActiveManifestCount > 0)
 
                 match
                     trySelectActiveContiguousRangeChain
@@ -631,7 +600,7 @@ module UploadSession =
                         None
                         claimedRange.PhysicalLength
                         activeExpectedRanges
-                    with
+                with
                 | Some activeRanges -> Some { ExpectedRanges = expectedRanges; PhysicalRanges = activeRanges }
                 | None -> None
 
@@ -657,22 +626,22 @@ module UploadSession =
                 metadata
                 |> Seq.sortByDescending (fun candidate -> candidate.MetadataVersion)
                 |> Seq.tryPick (fun candidate ->
-                    if candidate.StoragePoolId
-                       <> claimedRange.StoragePoolId then
+                    if candidate.StoragePoolId <> claimedRange.StoragePoolId then
                         Some(Error(graceError correlationId "Authoritative ContentBlockMetadata StoragePoolId does not match the claimed reuse range."))
-                    elif candidate.ContentBlockAddress
-                         <> claimedRange.ContentBlockAddress then
+                    elif candidate.ContentBlockAddress <> claimedRange.ContentBlockAddress then
                         Some(Error(graceError correlationId "Authoritative ContentBlockMetadata ContentBlockAddress does not match the claimed reuse range."))
                     elif candidate.MetadataVersion < claimedRange.MetadataVersion then
                         None
                     elif candidate.BlockFormatVersion <= 0s then
                         Some(
-                            Error(graceError correlationId "Authoritative ContentBlockMetadata BlockFormatVersion is required before finalizing claimed reuse.")
+                            Error(
+                                graceError correlationId "Authoritative ContentBlockMetadata BlockFormatVersion is required before finalizing claimed reuse."
+                            )
                         )
                     else
                         match validateAuthoritativeStoragePlacement correlationId candidate.StoragePlacement with
                         | Error error -> Some(Error error)
-                        | Ok () ->
+                        | Ok() ->
                             match matchingClaimedMetadataRange candidate claimedRange with
                             | Some _ -> Some(Ok())
                             | None -> None)
@@ -719,8 +688,7 @@ module UploadSession =
                     |> Array.sortWith compareClaimedRangeNewestFirst
                     |> Array.tryPick (fun claimedRange ->
                         selectCover
-                            (claimedRange.OrdinalStart
-                             + claimedRange.OrdinalCount)
+                            (claimedRange.OrdinalStart + claimedRange.OrdinalCount)
                             (selectedLength + claimedRange.PhysicalLength)
                             (claimedRange :: selected))
 
@@ -749,8 +717,10 @@ module UploadSession =
             let claimedRange = candidates[index]
 
             match validateClaimedRangeMetadata correlationId storagePoolId claimedMetadata claimedRange with
-            | Ok () -> validatedClaims.Add claimedRange
-            | Error validationError -> if firstError.IsNone then firstError <- Some validationError
+            | Ok() -> validatedClaims.Add claimedRange
+            | Error validationError ->
+                if firstError.IsNone then
+                    firstError <- Some validationError
 
             index <- index + 1
 
@@ -822,26 +792,38 @@ module UploadSession =
                     && candidate.ContentBlockAddress = firstClaimedRange.ContentBlockAddress
                     && claimedRanges
                        |> Array.forall (fun claimedRange ->
-                           candidate.MetadataVersion
-                           >= claimedRange.MetadataVersion
-                           && matchingClaimedMetadataRange candidate claimedRange
-                              |> Option.isSome))
+                           candidate.MetadataVersion >= claimedRange.MetadataVersion
+                           && matchingClaimedMetadataRange candidate claimedRange |> Option.isSome))
 
-    /// Attempts to find claimed manifest block and returns no value when the required invariant is not met.
-    let private tryFindClaimedManifestBlock (session: UploadSessionDto) (manifest: FileManifest) contentBlockAddress =
-        manifestBlocksRequiringClaimedMetadata session manifest
-        |> Array.tryFind (fun block -> block.Address = contentBlockAddress)
+    /// Keep the first claimed position for each address for this operation only.
+    let internal createClaimedBlockLookup (session: UploadSessionDto) (manifest: FileManifest) =
+        let claimed = manifestBlocksRequiringClaimedMetadata session manifest
 
+        if claimed.Length = 0 then
+            fun _ -> None
+        else
+            // A struct key preserves the old equality check even for a null address in malformed metadata.
+            let blocks = Dictionary<ContentBlockAddress voption, ContentBlock>()
+
+            for block in claimed do
+                blocks.TryAdd(ValueSome block.Address, block) |> ignore
+
+            fun address ->
+                match blocks.TryGetValue(ValueSome address) with
+                | true, block -> Some block
+                | _ -> None
+
+    /// Recheck the block selected by the current metadata record before constructing its merge.
     let internal createRevalidatedClaimedMetadataMergeCommand
         correlationId
         storagePoolId
         finalizeOperationId
         (session: UploadSessionDto)
-        (manifest: FileManifest)
+        (findClaimedBlock: ContentBlockAddress -> ContentBlock option)
         claimedMetadata
         (authoritativeMetadata: ContentBlockMetadata)
         =
-        match tryFindClaimedManifestBlock session manifest authoritativeMetadata.ContentBlockAddress with
+        match findClaimedBlock authoritativeMetadata.ContentBlockAddress with
         | None -> Ok None
         | Some block ->
             let metadata = claimedMetadataByContentBlockAddress claimedMetadata
@@ -857,11 +839,12 @@ module UploadSession =
             | Ok claimedRanges ->
                 let firstClaimedRange = claimedRanges[0]
 
-                if authoritativeMetadata.StoragePoolId
-                   <> firstClaimedRange.StoragePoolId then
+                if authoritativeMetadata.StoragePoolId <> firstClaimedRange.StoragePoolId then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata StoragePoolId does not match the claimed reuse range.")
-                elif authoritativeMetadata.ContentBlockAddress
-                     <> firstClaimedRange.ContentBlockAddress then
+                elif
+                    authoritativeMetadata.ContentBlockAddress
+                    <> firstClaimedRange.ContentBlockAddress
+                then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata ContentBlockAddress does not match the claimed reuse range.")
                 elif authoritativeMetadata.BlockFormatVersion <= 0s then
                     Error(graceError correlationId "Authoritative ContentBlockMetadata BlockFormatVersion is required before finalizing claimed reuse.")
@@ -873,8 +856,7 @@ module UploadSession =
                         let mutable rangeError = None
                         let mutable rangeIndex = 0
 
-                        while rangeError.IsNone
-                              && rangeIndex < claimedRanges.Length do
+                        while rangeError.IsNone && rangeIndex < claimedRanges.Length do
                             let claimedRange = claimedRanges[rangeIndex]
 
                             match claimedMetadataRangeEvidence authoritativeMetadata claimedRange with
@@ -927,8 +909,10 @@ module UploadSession =
         let seen = HashSet<ContentBlockAddress>()
 
         for confirmedBlock in session.ConfirmedBlockUploads do
-            if manifestAddresses.Contains confirmedBlock.ContentBlockAddress
-               && seen.Add confirmedBlock.ContentBlockAddress then
+            if
+                manifestAddresses.Contains confirmedBlock.ContentBlockAddress
+                && seen.Add confirmedBlock.ContentBlockAddress
+            then
                 commands.Add(
                     ContentBlockMetadataCommand.MergePhysicalRanges
                         {
@@ -986,13 +970,7 @@ module UploadSession =
                            | None -> true)
                     |> Array.sortBy (fun range -> range.PhysicalOffset, range.PhysicalLength)
                     |> Array.tryPick (fun activeRange ->
-                        selectRanges
-                            (index + 1)
-                            (Some(
-                                activeRange.PhysicalOffset
-                                + activeRange.PhysicalLength
-                            ))
-                            (activeRange :: selected))
+                        selectRanges (index + 1) (Some(activeRange.PhysicalOffset + activeRange.PhysicalLength)) (activeRange :: selected))
 
             selectRanges 0 None []
 
@@ -1024,7 +1002,9 @@ module UploadSession =
 
         for uploadCommand in createContentBlockMetadataMergeCommandsForFinalizedUploads storagePoolId finalizeOperationId session manifest do
             match uploadCommand with
-            | ContentBlockMetadataCommand.MergePhysicalRanges merge -> if seen.Add merge.ContentBlockAddress then commands.Add uploadCommand
+            | ContentBlockMetadataCommand.MergePhysicalRanges merge ->
+                if seen.Add merge.ContentBlockAddress then
+                    commands.Add uploadCommand
             | _ -> commands.Add uploadCommand
 
         let metadata = claimedMetadataByContentBlockAddress claimedMetadata
@@ -1066,8 +1046,7 @@ module UploadSession =
                         let mutable rangeError = None
                         let mutable rangeIndex = 0
 
-                        while rangeError.IsNone
-                              && rangeIndex < claimedRanges.Length do
+                        while rangeError.IsNone && rangeIndex < claimedRanges.Length do
                             let claimedRange = claimedRanges[rangeIndex]
 
                             match claimedMetadataRangeEvidence authoritativeMetadata claimedRange with
@@ -1134,17 +1113,17 @@ module UploadSession =
         | ManifestValidation.InvalidFileContentHash fileContentHash -> $"FileManifest FileContentHash is invalid: {fileContentHash}."
         | ManifestValidation.InvalidManifestAddress manifestAddress -> $"FileManifest ManifestAddress is invalid: {manifestAddress}."
         | ManifestValidation.NullContentBlock index -> $"FileManifest Blocks[{index}] is required."
-        | ManifestValidation.InvalidContentBlockAddress (index, address) -> $"FileManifest Blocks[{index}] ContentBlockAddress is invalid: {address}."
-        | ManifestValidation.ChunkingSuiteMismatch (expected, actual) -> $"FileManifest ChunkingSuiteId mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.ManifestAddressMismatch (expected, actual) -> $"FileManifest ManifestAddress mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.InvalidContentBlockAddress(index, address) -> $"FileManifest Blocks[{index}] ContentBlockAddress is invalid: {address}."
+        | ManifestValidation.ChunkingSuiteMismatch(expected, actual) -> $"FileManifest ChunkingSuiteId mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.ManifestAddressMismatch(expected, actual) -> $"FileManifest ManifestAddress mismatch. Expected {expected}, actual {actual}."
         | ManifestValidation.BlockRangeOutOfOrder index -> $"FileManifest Blocks[{index}] must be contiguous and ordered by logical offset."
         | ManifestValidation.BlockRangeNotPositive index -> $"FileManifest Blocks[{index}] Size must be greater than zero."
-        | ManifestValidation.MissingContentBlockPayload (index, address) -> $"FileManifest Blocks[{index}] ContentBlockAddress {address} is missing a payload."
-        | ManifestValidation.ContentBlockPayloadInvalid (address, payloadError) -> $"ContentBlock payload for {address} is invalid: {payloadError}."
-        | ManifestValidation.ContentBlockPayloadSizeMismatch (index, expected, actual) ->
+        | ManifestValidation.MissingContentBlockPayload(index, address) -> $"FileManifest Blocks[{index}] ContentBlockAddress {address} is missing a payload."
+        | ManifestValidation.ContentBlockPayloadInvalid(address, payloadError) -> $"ContentBlock payload for {address} is invalid: {payloadError}."
+        | ManifestValidation.ContentBlockPayloadSizeMismatch(index, expected, actual) ->
             $"FileManifest Blocks[{index}] payload size mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.FileContentHashMismatch (expected, actual) -> $"FileManifest FileContentHash mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.ManifestSizeMismatch (expected, actual) -> $"FileManifest Size mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.FileContentHashMismatch(expected, actual) -> $"FileManifest FileContentHash mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.ManifestSizeMismatch(expected, actual) -> $"FileManifest Size mismatch. Expected {expected}, actual {actual}."
 
     /// Coordinates block was claimed logic for the UploadSession actor.
     let private blockWasClaimed (session: UploadSessionDto) (block: ContentBlock) =
@@ -1171,14 +1150,12 @@ module UploadSession =
             let mutable error = None
             let mutable index = 0
 
-            while index < manifest.Blocks.Count
-                  && Option.isNone error do
+            while index < manifest.Blocks.Count && Option.isNone error do
                 let block = manifest.Blocks[index]
 
                 if isNull (box block) then
                     error <- Some(graceError correlationId $"FileManifest Blocks[{index}] is required.")
-                elif blockWasUploaded session block
-                     || blockWasClaimed session block then
+                elif blockWasUploaded session block || blockWasClaimed session block then
                     index <- index + 1
                 else
                     error <-
@@ -1198,15 +1175,13 @@ module UploadSession =
             Error(graceError correlationId "FileManifest is required.")
         elif manifest.Size <> session.ExpectedSize then
             Error(graceError correlationId $"FileManifest Size must match UploadSession ExpectedSize. Expected {session.ExpectedSize}, actual {manifest.Size}.")
-        elif manifest.FileContentHash
-             <> session.FileContentHash then
+        elif manifest.FileContentHash <> session.FileContentHash then
             Error(
                 graceError
                     correlationId
                     $"FileManifest FileContentHash must match UploadSession FileContentHash. Expected {session.FileContentHash}, actual {manifest.FileContentHash}."
             )
-        elif manifest.ChunkingSuiteId
-             <> session.ChunkingSuiteId then
+        elif manifest.ChunkingSuiteId <> session.ChunkingSuiteId then
             Error(
                 graceError
                     correlationId
@@ -1227,8 +1202,7 @@ module UploadSession =
     let private validateFinalizeReplayManifestIdentity correlationId (session: UploadSessionDto) (manifest: FileManifest) finalizedManifestAddress =
         validateFinalizeSessionFields correlationId session manifest
         |> Result.bind (fun () ->
-            if isNull manifest.Blocks
-               || manifest.Blocks.Count = 0 then
+            if isNull manifest.Blocks || manifest.Blocks.Count = 0 then
                 Error(graceError correlationId "FinalizeManifest replay manifest must include accepted ContentBlocks.")
             else
                 let missingBlockIndex =
@@ -1237,19 +1211,17 @@ module UploadSession =
                     |> Seq.tryFind (fun (_, block) -> isNull (box block))
 
                 match missingBlockIndex with
-                | Some (index, _) -> Error(graceError correlationId $"FinalizeManifest replay manifest Blocks[{index}] is required.")
+                | Some(index, _) -> Error(graceError correlationId $"FinalizeManifest replay manifest Blocks[{index}] is required.")
                 | None ->
                     let expectedManifestAddress = ContentAddress.computeManifestAddressForManifest manifest
 
-                    if manifest.ManifestAddress
-                       <> expectedManifestAddress then
+                    if manifest.ManifestAddress <> expectedManifestAddress then
                         Error(
                             graceError
                                 correlationId
                                 $"FinalizeManifest replay ManifestAddress must match manifest content. Expected {expectedManifestAddress}, actual {manifest.ManifestAddress}."
                         )
-                    elif manifest.ManifestAddress
-                         <> finalizedManifestAddress then
+                    elif manifest.ManifestAddress <> finalizedManifestAddress then
                         Error(
                             graceError
                                 correlationId
@@ -1279,8 +1251,7 @@ module UploadSession =
                     if isNull finalize.BlockPayloads then
                         Unchecked.defaultof<ManifestValidation.ManifestBlockPayload array>
                     else
-                        finalize.BlockPayloads
-                        |> Array.map finalizeBlockPayload
+                        finalize.BlockPayloads |> Array.map finalizeBlockPayload
 
                 match ManifestValidation.validate session.ChunkingSuiteId finalize.Manifest blockPayloads with
                 | Ok _ ->
@@ -1338,16 +1309,18 @@ module UploadSession =
                     | Ok decodedBlock ->
                         match ContentBlockFormat.validateAddress confirmation.ContentBlockAddress decodedBlock with
                         | Error error -> Error(graceError metadata.CorrelationId (contentBlockError error))
-                        | Ok () ->
+                        | Ok() ->
                             let logicalLength = decodedLogicalLength decodedBlock
 
                             let matchingLogicalLength =
                                 findBlockIntents session confirmation.ContentBlockAddress
                                 |> Array.filter (fun intent -> intent.ExpectedPayloadLength = confirmation.Payload.LongLength)
 
-                            if matchingLogicalLength
-                               |> Array.exists (fun intent -> intent.LogicalLength = logicalLength)
-                               |> not then
+                            if
+                                matchingLogicalLength
+                                |> Array.exists (fun intent -> intent.LogicalLength = logicalLength)
+                                |> not
+                            then
                                 let expectedLengths =
                                     matchingLogicalLength
                                     |> Array.map (fun intent -> intent.LogicalLength.ToString())
@@ -1415,8 +1388,7 @@ module UploadSession =
         else
             match command with
             | UploadSessionCommand.Start start ->
-                if session.LifecycleState
-                   <> UploadSessionLifecycleState.NotStarted then
+                if session.LifecycleState <> UploadSessionLifecycleState.NotStarted then
                     Error(graceError metadata.CorrelationId "UploadSession has already been started.")
                 elif start.UploadSessionId = UploadSessionId.Empty then
                     Error(graceError metadata.CorrelationId "UploadSessionId must be a non-empty Guid.")
@@ -1427,10 +1399,7 @@ module UploadSession =
                 elif start.ExpectedSize <= 0L then
                     Error(graceError metadata.CorrelationId "ExpectedSize must be greater than zero.")
                 else
-                    let events =
-                        [
-                            { Event = UploadSessionEventType.Started start; Metadata = metadata }
-                        ]
+                    let events = [ { Event = UploadSessionEventType.Started start; Metadata = metadata } ]
 
                     okDecision session operationId events false "Upload session started."
             | UploadSessionCommand.Abandon operationId ->
@@ -1461,9 +1430,7 @@ module UploadSession =
                     | UploadSessionLifecycleState.UploadingBlocks
                     | UploadSessionLifecycleState.ClaimingRanges ->
                         let events =
-                            [
-                                { Event = UploadSessionEventType.Expired operationId; Metadata = metadata }
-                            ]
+                            [ { Event = UploadSessionEventType.Expired operationId; Metadata = metadata } ]
                             @ cleanupEvents session operationId metadata
 
                         okDecision session operationId events false "Upload session expired."
@@ -1539,7 +1506,7 @@ module UploadSession =
             let metadata = { uploadSessionEvent.Metadata with Timestamp = verifiedAt }
 
             match uploadSessionEvent.Event with
-            | UploadSessionEventType.CleanupReminderScheduled (cleanupOperationId, _) ->
+            | UploadSessionEventType.CleanupReminderScheduled(cleanupOperationId, _) ->
                 {
                     Event =
                         UploadSessionEventType.CleanupReminderScheduled(cleanupOperationId, metadata.Timestamp.Plus(DefaultPhysicalDeletionReminderDuration))
@@ -1571,14 +1538,10 @@ module UploadSession =
                 | UploadSessionEventType.Started _ when not started ->
                     started <- true
                     true
-                | UploadSessionEventType.BlockUploadConfirmed (_, confirmedBlock) -> confirmedAddresses.Add(confirmedBlock.ContentBlockAddress)
-                | UploadSessionEventType.ReuseRangesClaimed (_, claimedRanges) ->
+                | UploadSessionEventType.BlockUploadConfirmed(_, confirmedBlock) -> confirmedAddresses.Add(confirmedBlock.ContentBlockAddress)
+                | UploadSessionEventType.ReuseRangesClaimed(_, claimedRanges) ->
                     claimedRanges
-                    |> Array.fold
-                        (fun addedRange claimedRange ->
-                            claimedRangeKeys.Add(claimedRangeKey claimedRange)
-                            || addedRange)
-                        false
+                    |> Array.fold (fun addedRange claimedRange -> claimedRangeKeys.Add(claimedRangeKey claimedRange) || addedRange) false
                 | UploadSessionEventType.Finalized _ when not finalized ->
                     finalized <- true
                     true
@@ -1594,8 +1557,7 @@ module UploadSession =
         /// Activation time, retries and outage duration never enter this calculation.
         member _.Deadline =
             if started then
-                latestProgress
-                |> Option.map (fun latest -> latest.Plus(inactivityWindow))
+                latestProgress |> Option.map (fun latest -> latest.Plus(inactivityWindow))
             else
                 None
 
@@ -1611,10 +1573,7 @@ module UploadSession =
     /// clock once and passes `now`; this reads no clock and does no I/O.
     let internal isDueForInactivityExpiry (session: UploadSessionDto) (effectiveDeadline: Instant option) (now: Instant) =
         match session.LifecycleState, effectiveDeadline with
-        | (UploadSessionLifecycleState.Started
-          | UploadSessionLifecycleState.Discovering
-          | UploadSessionLifecycleState.UploadingBlocks
-          | UploadSessionLifecycleState.ClaimingRanges),
+        | (UploadSessionLifecycleState.Started | UploadSessionLifecycleState.Discovering | UploadSessionLifecycleState.UploadingBlocks | UploadSessionLifecycleState.ClaimingRanges),
           Some deadline -> now >= deadline
         | _ -> false
 
@@ -1707,9 +1666,7 @@ module UploadSession =
 
                 let id = cleanupReminderId session.RepositoryId session.UploadSessionId
 
-                let! pending =
-                    (Reminder.CreateActorProxy id metadata.CorrelationId)
-                        .Get metadata.CorrelationId
+                let! pending = (Reminder.CreateActorProxy id metadata.CorrelationId).Get metadata.CorrelationId
 
                 let retentionScheduled = recorded && pending.ReminderTime = due
 
@@ -1720,12 +1677,14 @@ module UploadSession =
                     | UploadSessionEventType.Abandoned _ -> defaultArg progress.Deadline metadata.Timestamp
                     | _ -> metadata.Timestamp
 
-                if not retentionScheduled
-                   && (pending.ReminderId = ReminderId.Empty
-                       || pending.ReminderTime > wakeup) then
+                if
+                    not retentionScheduled
+                    && (pending.ReminderId = ReminderId.Empty || pending.ReminderTime > wakeup)
+                then
                     do! this.ScheduleCleanup(session, operationId, wakeup, metadata.CorrelationId)
 
-                if not recorded then do! this.ApplyEvents [ terminal ]
+                if not recorded then
+                    do! this.ApplyEvents [ terminal ]
 
                 for intent in
                     session.BlockUploadIntents
@@ -1735,7 +1694,7 @@ module UploadSession =
 
                     match! block.ReleaseUploadHold session.RepositoryId session.UploadSessionId metadata with
                     | Error error -> invalidOp error.Error
-                    | Ok () -> ()
+                    | Ok() -> ()
 
                 if not retentionScheduled then
                     do! this.ScheduleCleanup(session, operationId, due, metadata.CorrelationId)
@@ -1745,8 +1704,10 @@ module UploadSession =
 
         /// Resume the terminal event before accepting another command or delivery.
         member private this.FinishClosure() =
-            if uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
-               || uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Abandoned then
+            if
+                uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Expired
+                || uploadSessionDto.LifecycleState = UploadSessionLifecycleState.Abandoned
+            then
                 this.CloseSession(state.State[state.State.Count - 1], true)
             else
                 Task.FromResult()
@@ -1800,7 +1761,7 @@ module UploadSession =
 
                         match! block.AcquireUploadHold session.RepositoryId session.UploadSessionId metadata with
                         | Error error -> return Error error
-                        | Ok () ->
+                        | Ok() ->
                             let checkExpiry () = this.CheckExpiry(clock.GetCurrentInstant(), metadata.CorrelationId)
 
                             let! result =
@@ -1817,7 +1778,7 @@ module UploadSession =
                             else
                                 match result, decision.Events with
                                 | Error error, _ -> return Error error
-                                | Ok placement, [ { Event = UploadSessionEventType.BlockUploadConfirmed (id, confirmed) } ] ->
+                                | Ok placement, [ { Event = UploadSessionEventType.BlockUploadConfirmed(id, confirmed) } ] ->
                                     let verified = { confirmed with StoragePlacement = placement; ConfirmedAt = verifiedAt }
 
                                     let recorded =
@@ -1839,16 +1800,18 @@ module UploadSession =
             task {
                 let expired =
                     uploadSessionDto.LifecycleState = UploadSessionLifecycleState.RetentionPending
-                    && state.State.Exists (fun recorded ->
+                    && state.State.Exists(fun recorded ->
                         match recorded.Event with
                         | UploadSessionEventType.Expired _ -> true
                         | _ -> false)
 
                 do! this.RetireFinalizedHolds metadata
 
-                if expired
-                   && (uploadSessionDto.CleanupReminderScheduledAt
-                       |> Option.exists (fun due -> now < due)) then
+                if
+                    expired
+                    && (uploadSessionDto.CleanupReminderScheduledAt
+                        |> Option.exists (fun due -> now < due))
+                then
                     return Error(graceError correlationId "UploadSession expiry cleanup is not due yet.")
                 elif delivered || expired then
                     match! deleteUploadSessionStagingPayloads uploadSessionDto correlationId with
@@ -1861,10 +1824,7 @@ module UploadSession =
         /// Coordinates compact physical state events logic for the UploadSession actor.
         member private this.CompactPhysicalStateEvents() =
             task {
-                let retainedEvents =
-                    state.State
-                    |> compactEventsForPhysicalStateCleanup
-                    |> List.toArray
+                let retainedEvents = state.State |> compactEventsForPhysicalStateCleanup |> List.toArray
 
                 needsReload <- true
                 state.State.Clear()
@@ -1901,15 +1861,16 @@ module UploadSession =
                 match metadataCommandsResult with
                 | Error error -> return Error error
                 | Ok metadataCommands ->
-                    while metadataIndex < metadataCommands.Length
-                          && metadataError.IsNone do
+                    let findClaimedBlock = createClaimedBlockLookup decision.Session finalize.Manifest
+
+                    while metadataIndex < metadataCommands.Length && metadataError.IsNone do
                         match metadataCommands[metadataIndex] with
                         | ContentBlockMetadataCommand.MergePhysicalRanges merge ->
                             let actorKey = ContentBlockMetadataActorKey.Create merge.StoragePoolId merge.ContentBlockAddress
 
                             let metadataActor = orleansClient.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(actorKey, metadata.CorrelationId)
 
-                            let claimedBlock = tryFindClaimedManifestBlock decision.Session finalize.Manifest merge.ContentBlockAddress
+                            let claimedBlock = findClaimedBlock merge.ContentBlockAddress
 
                             let! currentMetadata = metadataActor.Get metadata.CorrelationId
 
@@ -1930,10 +1891,10 @@ module UploadSession =
                                                 storagePoolId
                                                 finalize.OperationId
                                                 decision.Session
-                                                finalize.Manifest
+                                                findClaimedBlock
                                                 finalize.ClaimedMetadata
                                                 authoritativeMetadata
-                                            with
+                                        with
                                         | Error error -> Error error
                                         | Ok None ->
                                             Error(
@@ -1941,7 +1902,7 @@ module UploadSession =
                                                     metadata.CorrelationId
                                                     $"Authoritative ContentBlockMetadata could not be revalidated for claimed reuse range {merge.ContentBlockAddress}."
                                             )
-                                        | Ok (Some revalidatedCommand) ->
+                                        | Ok(Some revalidatedCommand) ->
                                             match revalidatedCommand with
                                             | ContentBlockMetadataCommand.MergePhysicalRanges revalidatedMerge ->
                                                 let preconditionedMerge = withFinalizeMergePrecondition revalidatedMerge
@@ -1952,7 +1913,7 @@ module UploadSession =
                                                         currentMetadata
                                                         preconditionedMerge
                                                         metadata.Timestamp
-                                                    with
+                                                with
                                                 | Ok _ ->
                                                     prevalidatedMerges.Add(metadataActor, preconditionedMerge)
                                                     Ok()
@@ -1971,14 +1932,14 @@ module UploadSession =
 
                                     match
                                         ContentBlockMetadata.createMergedMetadata metadata.CorrelationId currentMetadata preconditionedMerge metadata.Timestamp
-                                        with
+                                    with
                                     | Ok _ ->
                                         prevalidatedMerges.Add(metadataActor, preconditionedMerge)
                                         Ok()
                                     | Error error -> Error error
 
                             match prevalidationResult with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error error -> metadataError <- Some error
                         | _ -> ()
 
@@ -1998,8 +1959,7 @@ module UploadSession =
                 let mutable metadataIndex = 0
                 let mutable metadataError = None
 
-                while metadataIndex < prevalidatedMerges.Length
-                      && metadataError.IsNone do
+                while metadataIndex < prevalidatedMerges.Length && metadataError.IsNone do
                     /// Coordinates metadata actor logic for the UploadSession actor.
                     let metadataActor, merge = prevalidatedMerges[metadataIndex]
                     let! currentMetadata = metadataActor.Get metadata.CorrelationId
@@ -2028,8 +1988,7 @@ module UploadSession =
                 let mutable metadataError = None
                 let mergedMetadata = ResizeArray<ContentBlockMetadata>()
 
-                while metadataIndex < prevalidatedMerges.Length
-                      && metadataError.IsNone do
+                while metadataIndex < prevalidatedMerges.Length && metadataError.IsNone do
                     let metadataActor, merge = prevalidatedMerges[metadataIndex]
 
                     /// Keep the range contribution and hold retirement in one block state write.
@@ -2051,8 +2010,7 @@ module UploadSession =
                     | Error error ->
                         let expectedRanges = if isNull merge.ExpectedRanges then Array.empty else merge.ExpectedRanges
 
-                        if merge.IsFinalizeContribution
-                           && expectedRanges.Length = 0 then
+                        if merge.IsFinalizeContribution && expectedRanges.Length = 0 then
                             let! currentMetadata = metadataActor.Get metadata.CorrelationId
 
                             match currentMetadata with
@@ -2088,11 +2046,11 @@ module UploadSession =
                     state.State
                     |> Seq.tryPick (fun recorded ->
                         match recorded.Event with
-                        | UploadSessionEventType.Finalized (operationId, manifest) -> Some(operationId, manifest)
+                        | UploadSessionEventType.Finalized(operationId, manifest) -> Some(operationId, manifest)
                         | _ -> None)
 
                 match completion, session.FinalizedManifest with
-                | Some (operationId, manifest), Some retained when retained.ManifestAddress = manifest.ManifestAddress ->
+                | Some(operationId, manifest), Some retained when retained.ManifestAddress = manifest.ManifestAddress ->
                     let addresses = manifestBlockAddresses manifest
 
                     let intents = uploadIntentAddresses session
@@ -2102,10 +2060,7 @@ module UploadSession =
                     for block in defaultArg merged Array.empty do
                         intents.Remove block.ContentBlockAddress |> ignore
 
-                    let included, excluded =
-                        intents
-                        |> Seq.toArray
-                        |> Array.partition addresses.Contains
+                    let included, excluded = intents |> Seq.toArray |> Array.partition addresses.Contains
 
                     /// Route each release back to the block in the session's recorded storage pool.
                     let block address =
@@ -2128,6 +2083,8 @@ module UploadSession =
                                  | _ -> None)
                              |> dict)
 
+                    let claimedBlocks = lazy (createClaimedBlockLookup session manifest)
+
                     for address in included do
                         if Result.isOk result then
                             let actor = block address
@@ -2135,7 +2092,7 @@ module UploadSession =
                             let! released = actor.ReleaseCompletedUploadHold session.RepositoryId session.UploadSessionId operationId metadata
 
                             match released with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error missing ->
                                 let! current = actor.Get metadata.CorrelationId
 
@@ -2151,11 +2108,11 @@ module UploadSession =
                                                 session.StoragePoolId
                                                 operationId
                                                 session
-                                                manifest
+                                                claimedBlocks.Value
                                                 [| evidence |]
                                                 evidence
-                                            with
-                                        | Ok (Some (ContentBlockMetadataCommand.MergePhysicalRanges merge)) -> Ok merge
+                                        with
+                                        | Ok(Some(ContentBlockMetadataCommand.MergePhysicalRanges merge)) -> Ok merge
                                         | Error error -> Error error
                                         | _ -> Error missing
                                     | _ -> Error missing
@@ -2164,13 +2121,7 @@ module UploadSession =
                                 | Error error -> result <- Error error
                                 | Ok merge ->
                                     let! merged =
-                                        this.MergePrevalidatedContentBlockMetadata
-                                            operationId
-                                            intents
-                                            [|
-                                                actor, withFinalizeMergePrecondition merge
-                                            |]
-                                            metadata
+                                        this.MergePrevalidatedContentBlockMetadata operationId intents [| actor, withFinalizeMergePrecondition merge |] metadata
 
                                     result <- merged |> Result.map ignore
 
@@ -2181,11 +2132,12 @@ module UploadSession =
         /// Keep the retained evidence available until every guarded release has succeeded.
         member private this.RetireFinalizedHolds(metadata: EventMetadata, ?merged: ContentBlockMetadata array) =
             task {
-                if uploadSessionDto.FinalizedManifest.IsSome
-                   && uploadSessionDto.LifecycleState
-                      <> UploadSessionLifecycleState.StateDeleted then
+                if
+                    uploadSessionDto.FinalizedManifest.IsSome
+                    && uploadSessionDto.LifecycleState <> UploadSessionLifecycleState.StateDeleted
+                then
                     match! this.RecoverFinalizedUploadHolds(metadata, ?merged = merged) with
-                    | Ok () -> ()
+                    | Ok() -> ()
                     | Error error -> invalidOp error.Error
             }
 
@@ -2201,7 +2153,7 @@ module UploadSession =
 
                     match revalidationResult with
                     | Error error -> return Error error
-                    | Ok () ->
+                    | Ok() ->
                         return!
                             this.MergePrevalidatedContentBlockMetadata finalize.OperationId (uploadIntentAddresses decision.Session) prevalidatedMerges metadata
             }
@@ -2216,8 +2168,7 @@ module UploadSession =
                     let mutable addressIndex = 0
                     let mutable metadataError = None
 
-                    while addressIndex < manifestAddresses.Length
-                          && metadataError.IsNone do
+                    while addressIndex < manifestAddresses.Length && metadataError.IsNone do
                         let contentBlockAddress = manifestAddresses[addressIndex]
                         let actorKey = ContentBlockMetadataActorKey.Create decision.Session.StoragePoolId contentBlockAddress
 
@@ -2326,7 +2277,8 @@ module UploadSession =
                     if decision.Session.CleanupReminderOperationId.IsNone then
                         let retentionEvents = cleanupEventsDueAt finalize.OperationId (finalizeCleanupDueAt decision.Session) metadata
 
-                        if not retentionEvents.IsEmpty then do! this.ApplyEvents retentionEvents
+                        if not retentionEvents.IsEmpty then
+                            do! this.ApplyEvents retentionEvents
             }
 
         /// Creates a reminder for this upload session, due at `reminderTime`.
@@ -2396,7 +2348,8 @@ module UploadSession =
                                 match! this.PrepareDeletion(now, metadata, true) with
                                 | Error error -> return Error error
                                 | Ok _ ->
-                                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                                    if not decision.Events.IsEmpty then
+                                        do! this.ApplyEvents decision.Events
 
                                     do! this.CompactPhysicalStateEvents()
                                     this.DeactivateActorOnIdle()
@@ -2417,9 +2370,7 @@ module UploadSession =
                 task {
                     do! ensureLoaded ()
 
-                    return
-                        uploadSessionDto.UploadSessionId
-                        <> UploadSessionId.Empty
+                    return uploadSessionDto.UploadSessionId <> UploadSessionId.Empty
                 }
 
             /// Resolve overdue or interrupted expiry before callers use this snapshot to authorize an upload.
@@ -2476,7 +2427,7 @@ module UploadSession =
                             if decision.WasIdempotentReplay then
                                 match validateFinalizeReplayManifestAgainstDurableState decision.Session finalize metadata with
                                 | Error error -> return Error error
-                                | Ok () ->
+                                | Ok() ->
                                     let! replayMetadataResult =
                                         if decision.Session.LifecycleState = UploadSessionLifecycleState.StateDeleted then
                                             this.LoadAuthoritativeFinalizedManifestMetadata decision finalize metadata
@@ -2495,7 +2446,7 @@ module UploadSession =
                                                 .enhance(nameof RepositoryId, decision.Session.RepositoryId)
                                                 .enhance(nameof UploadSessionId, decision.Session.UploadSessionId)
                                                 .enhance(nameof UploadSessionOperationId, decision.OperationId)
-                                                .enhance (nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
+                                                .enhance(nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
 
                                         return Ok returnValue
                             else
@@ -2511,20 +2462,22 @@ module UploadSession =
 
                                     match revalidationResult with
                                     | Error error -> return Error error
-                                    | Ok () when isDueForInactivityExpiry uploadSessionDto progress.Deadline verifiedAt ->
+                                    | Ok() when isDueForInactivityExpiry uploadSessionDto progress.Deadline verifiedAt ->
                                         let! _ = this.CheckExpiry(verifiedAt, metadata.CorrelationId)
                                         return Error(graceError metadata.CorrelationId "UploadSession expired before manifest verification completed.")
-                                    | Ok () ->
+                                    | Ok() ->
                                         let decision = stampFinalizeAtVerification uploadSessionDto decision verifiedAt
 
                                         /// Coordinates finalization events logic for the UploadSession actor.
                                         let finalizationEvents, retentionEvents = splitFinalizeEvents decision.Events
 
-                                        if not finalizationEvents.IsEmpty then do! this.ApplyEvents finalizationEvents
+                                        if not finalizationEvents.IsEmpty then
+                                            do! this.ApplyEvents finalizationEvents
 
                                         do! this.ScheduleFinalizeCleanupReminder decision finalize metadata
 
-                                        if not retentionEvents.IsEmpty then do! this.ApplyEvents retentionEvents
+                                        if not retentionEvents.IsEmpty then
+                                            do! this.ApplyEvents retentionEvents
 
                                         let! metadataMergeResult =
                                             this.MergePrevalidatedContentBlockMetadata
@@ -2544,7 +2497,7 @@ module UploadSession =
                                                     .enhance(nameof RepositoryId, decision.Session.RepositoryId)
                                                     .enhance(nameof UploadSessionId, decision.Session.UploadSessionId)
                                                     .enhance(nameof UploadSessionOperationId, decision.OperationId)
-                                                    .enhance (nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
+                                                    .enhance(nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
 
                                             return Ok returnValue
                         | _ ->
@@ -2579,7 +2532,7 @@ module UploadSession =
                                     .enhance(nameof RepositoryId, decision.Session.RepositoryId)
                                     .enhance(nameof UploadSessionId, decision.Session.UploadSessionId)
                                     .enhance(nameof UploadSessionOperationId, decision.OperationId)
-                                    .enhance (nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
+                                    .enhance(nameof UploadSessionLifecycleState, decision.Session.LifecycleState)
 
                             return Ok returnValue
                     | Error error ->
