@@ -22,6 +22,7 @@ open Grace.Types.Reference
 open Grace.Types.Common
 open Spectre.Console
 open Spectre.Console.Json
+open Spectre.Console.Rendering
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
@@ -1242,8 +1243,12 @@ module Branch =
                     ))
 
     /// Routes the list contents command from parsed options through validation, the SDK call, and result rendering.
-    let private listContentsImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then
+    let private listContentsImpl
+        (send: ListContentsParameters -> Task<GraceResult<IEnumerable<DirectoryVersionDto>>>)
+        (parseResult: ParseResult)
+        : Tasks.Task<int>
+        =
+        if verbose parseResult && not (hasSelect parseResult) then
             printParseResult parseResult
 
         let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -1287,22 +1292,22 @@ module Branch =
 
             task {
                 let! result =
-                    if parseResult |> hasOutput then
+                    if hasOutput parseResult && not (hasSelect parseResult) then
                         progress
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
                                 task {
                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                    let! response = Branch.ListContents(sdkParameters)
+                                    let! response = send sdkParameters
                                     t0.Value <- 100.0
                                     return response
                                 })
                     else
-                        Branch.ListContents(sdkParameters)
+                        send sdkParameters
 
                 match result with
-                | Ok returnValue ->
+                | Ok returnValue when not (json parseResult || silent parseResult) ->
                     let directoryVersions =
                         returnValue.ReturnValue
                             .Select(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
@@ -1333,20 +1338,23 @@ module Branch =
                         printContents parseResult directoryVersions
                     else
                         AnsiConsole.MarkupLine($"[{Colors.Verbose}]No directory entries were returned.[/]")
-                | Error _ -> ()
+                | _ -> ()
 
                 return result |> renderOutput parseResult
             }
 
     /// Executes the list contents command by binding ParseResult values to the SDK request and CLI output contract.
-    type ListContents() =
+    type ListContents internal (send: ListContentsParameters -> Task<GraceResult<IEnumerable<DirectoryVersionDto>>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for command-line invocations.
+        new() = ListContents(Branch.ListContents)
 
         /// Runs the asynchronous list contents action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) =
             task {
                 try
-                    return! listContentsImpl parseResult
+                    return! listContentsImpl send parseResult
                 with ex ->
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
 
@@ -2490,20 +2498,60 @@ module Branch =
         | value when String.Equals(value, "both", StringComparison.OrdinalIgnoreCase) -> Both
         | _ -> LastChanged
 
-    /// Tries to map get source reference and returns a GraceError instead of throwing on unsupported input.
-    let private tryGetSourceReference (annotation: BranchAnnotationDto) sourceReferenceId =
-        annotation.SourceReferences
-        |> Array.tryFind (fun sourceReference -> sourceReference.SourceReferenceId = sourceReferenceId)
+    /// Keep the first match for each ID, including null, just as Array.tryFind does.
+    let private annotationLookup (items: 'T array) getId =
+        let index = Dictionary<string voption, 'T>(items.Length)
 
-    /// Tries to map get source row and reference and returns a GraceError instead of throwing on unsupported input.
-    let private tryGetSourceRowAndReference annotation sourceRowId =
-        annotation.SourceRows
-        |> Array.tryFind (fun sourceRow -> sourceRow.SourceRowId = sourceRowId)
-        |> Option.bind (fun sourceRow ->
-            tryGetSourceReference annotation sourceRow.SourceReferenceId
-            |> Option.map (fun sourceReference -> sourceRow, sourceReference))
+        for item in items do
+            index.TryAdd(ValueOption.ofObj (getId item), item) |> ignore
 
-    /// Coordinates source reference text behavior for this CLI command path.
+        fun id ->
+            match index.TryGetValue(ValueOption.ofObj id) with
+            | true, item -> Some item
+            | _ -> None
+
+    /// Visit spans in start order and share the sorted lines across overlapping ranges.
+    let private iterAnnotationSpans (annotation: BranchAnnotationDto) renderSpan =
+        let findRow = annotationLookup annotation.SourceRows (fun row -> row.SourceRowId)
+        let findReference = annotationLookup annotation.SourceReferences (fun source -> source.SourceReferenceId)
+
+        /// Resolve the first row before looking up its Reference, even if that link is missing.
+        let trySource id =
+            findRow id
+            |> Option.bind (fun row -> findReference row.SourceReferenceId |> Option.map (fun source -> row, source))
+
+        let lines = annotation.Lines |> Array.sortBy (fun line -> line.LineNumber)
+        let mutable first = 0
+
+        for span in annotation.Spans |> Array.sortBy (fun span -> span.LineRange.StartLine) do
+            while first < lines.Length && lines[first].LineNumber < span.LineRange.StartLine do
+                first <- first + 1
+
+            // Only the start moves monotonically. Later spans can end before this one.
+            let mutable pastEnd = first
+            let mutable hasTies = false
+
+            while pastEnd < lines.Length && lines[pastEnd].LineNumber <= span.LineRange.EndLine do
+                if pastEnd > first && lines[pastEnd - 1].LineNumber = lines[pastEnd].LineNumber then
+                    hasTies <- true
+
+                pastEnd <- pastEnd + 1
+
+            let spanLines =
+                if hasTies then
+                    // Array.sortBy can order ties differently when sorting a subset.
+                    annotation.Lines
+                    |> Array.filter (fun line ->
+                        line.LineNumber >= span.LineRange.StartLine
+                        && line.LineNumber <= span.LineRange.EndLine)
+                    |> Array.sortBy (fun line -> line.LineNumber)
+                    |> ArraySegment
+                else
+                    ArraySegment(lines, first, pastEnd - first)
+
+            renderSpan span spanLines (span.SourceRowIds |> Array.choose trySource)
+
+    /// Describe the source range and its Reference, including any available creator and message.
     let private sourceReferenceText label (source: AnnotationSourceRow * AnnotationSourceReference) =
         let sourceRow, sourceReference = source
 
@@ -2517,56 +2565,185 @@ module Branch =
 
         $"{label}: {sourceReference.ReferenceType} {sourceReference.ReferenceId} lines {sourceRow.LineRange.StartLine}-{sourceRow.LineRange.EndLine}; creator {createdBy}{referenceText}"
 
-    /// Renders branch annotation span results only when the selected output mode includes human-readable console text.
-    let private renderBranchAnnotationSpan (parseResult: ParseResult) (showMode: BranchAnnotateShow) (annotation: BranchAnnotationDto) (span: AnnotationSpan) =
-        let spanLines =
-            annotation.Lines
-            |> Array.filter (fun line ->
-                line.LineNumber >= span.LineRange.StartLine
-                && line.LineNumber <= span.LineRange.EndLine)
-            |> Array.sortBy (fun line -> line.LineNumber)
+    /// Reuse wrapped Spectre layouts when only single-cell letters or digits change.
+    let private wrappedAnnotationRenderer () =
+        let layouts = Dictionary<struct (RenderOptions * int * string), Segment array>()
 
-        let lineHeader =
-            if span.LineRange.StartLine = span.LineRange.EndLine then
-                $"Line {span.LineRange.StartLine}"
+        fun options width (text: string) (markup: unit -> IRenderable) ->
+            // Keep every space and punctuation mark in place, including the delimiters around the line range.
+            let shape = text |> String.map (fun c -> if Char.IsAsciiLetterOrDigit c then 'a' else c)
+            let key = struct (options, width, shape)
+
+            match layouts.TryGetValue(key) with
+            | true, segments ->
+                let mutable start = 0
+
+                segments
+                |> Array.map (fun segment ->
+                    if segment.IsLineBreak then
+                        segment
+                    else
+                        let value = text.AsSpan(start, segment.Text.Length)
+                        start <- start + value.Length
+
+                        if value.SequenceEqual(segment.Text.AsSpan()) then
+                            segment
+                        else
+                            Segment(value.ToString(), segment.Style, segment.Link))
+                :> seq<Segment>
+            | _ ->
+                let segments = (markup ()).Render(options, width) |> Seq.toArray
+
+                let visible =
+                    segments
+                    |> Array.choose (fun segment -> if segment.IsLineBreak then None else Some segment.Text)
+
+                // A layout that dropped whitespace or transformed the text cannot be used as a template.
+                if String.Concat(visible) = text then
+                    // Keep both attribution labels for a few alternating References without retaining every message.
+                    if layouts.Count = 8 then
+                        layouts.Clear()
+
+                    layouts.Add(key, segments)
+
+                segments
+
+    /// Queue simple rows for Spectre and retain the original markup path for complex text and styles.
+    let private annotationWriter enqueue flush (indent: string) (color: string) =
+        let wrap = wrappedAnnotationRenderer ()
+
+        let style =
+            if
+                String.length color = 7
+                && color[0] = '#'
+                && (color[1..] |> Seq.forall Char.IsAsciiHexDigit)
+            then
+                Some(Style.Parse(color))
             else
-                $"Lines {span.LineRange.StartLine}-{span.LineRange.EndLine}"
+                None
 
-        AnsiConsole.MarkupLine($"[{Colors.Important}]{Markup.Escape(lineHeader)}[/]")
+        /// Printable ASCII has a fixed cell width. Two colons can delimit an emoji alias.
+        let simple (text: string) =
+            // MarkupLine must wrap a trailing space together with its newline, even if the console shrinks.
+            // An empty source line still ends in the space after the line number.
+            not (String.IsNullOrEmpty text)
+            && not (text.EndsWith(' '))
+            && not (text.AsSpan().ContainsAnyExceptInRange(' ', '~'))
+            && text.IndexOf(':') = text.LastIndexOf(':')
 
-        let sourceRows = span.SourceRowIds |> Array.choose (tryGetSourceRowAndReference annotation)
+        fun (label: string) (body: string option) ->
+            /// Preserve the exact escaped markup for fallback and for Spectre's own layout pass.
+            let markup () =
+                let suffix =
+                    match body with
+                    | Some text -> $" {Markup.Escape(text)}"
+                    | None -> String.Empty
 
-        match showMode, sourceRows with
-        | (LastChanged | Both), rows when rows.Length > 0 ->
-            let sourceText = sourceReferenceText "Last changed Reference" rows[0]
-            AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
-        | _ -> ()
+                $"{indent}[{color}]{Markup.Escape(label)}[/]{suffix}"
 
-        match showMode, sourceRows with
-        | (Introduced | Both), rows when rows.Length > 1 ->
-            let sourceText = sourceReferenceText "Introduced Reference" rows[1]
-            AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
-        | (Introduced | Both), rows when rows.Length > 0 ->
-            let sourceText = sourceReferenceText "Introduced Reference" rows[0]
-            AnsiConsole.MarkupLine($"  [{Colors.Deemphasized}]{Markup.Escape(sourceText)}[/]")
-        | _ -> ()
+            let suffixLength =
+                match body with
+                | Some text -> 1 + String.length text
+                | None -> 0
 
-        if not (String.IsNullOrWhiteSpace(span.BoundaryId)) then
-            AnsiConsole.MarkupLine($"  [{Colors.Important}]Annotation boundary:[/] {Markup.Escape(span.BoundaryId)}")
+            let length = indent.Length + label.Length + suffixLength
+            let columns = AnsiConsole.Profile.Width
+            let fits = length <= columns
+            // Bound the size of cached layouts and always let markup wrap source code.
+            let shortLabel = body.IsNone && length <= 2 * columns
 
-        for line in spanLines do
-            AnsiConsole.MarkupLine($"  [{Colors.Highlighted}]{line.LineNumber, 5}[/] {Markup.Escape(line.Text)}")
+            match style with
+            | Some style when (fits || shortLabel) && simple label && Option.forall simple body ->
+                /// Let Spectre measure or reflow the original markup if the available width changes.
+                let fallback () = Markup(markup ()) :> IRenderable
 
-        AnsiConsole.WriteLine()
+                enqueue
+                    { new IRenderable with
+                        member _.Measure(options, width) = (fallback ()).Measure(options, width)
+
+                        member _.Render(options, width) =
+                            if
+                                width <> columns
+                                || options.Justification.GetValueOrDefault(Justify.Left) <> Justify.Left
+                            then
+                                (fallback ()).Render(options, width)
+                            elif not fits then
+                                wrap options width (indent + label) fallback
+                            else
+                                [|
+                                    if indent.Length > 0 then
+                                        Segment(indent)
+                                    Segment(label, style)
+                                    match body with
+                                    | Some text -> Segment(" " + text)
+                                    | None -> ()
+                                |]
+                    }
+            | _ ->
+                flush ()
+                AnsiConsole.MarkupLine(markup ())
+
+    /// Send bounded batches through Spectre, preserving order across markup fallbacks and annotation boundaries.
+    let private renderBranchAnnotationSpans showMode annotation =
+        let pending = ResizeArray<IRenderable>()
+
+        /// Rows adds the terminating newline for each queued renderable.
+        let flush () =
+            if pending.Count > 0 then
+                let rows = Rows(pending.ToArray())
+                pending.Clear()
+                AnsiConsole.Write(rows)
+
+        /// Keep memory and the interval between writes bounded even for a single large span.
+        let enqueue row =
+            pending.Add(row)
+
+            if pending.Count = 128 then
+                flush ()
+
+        let writeHeader = annotationWriter enqueue flush "" Colors.Important
+        let writeSource = annotationWriter enqueue flush "  " Colors.Deemphasized
+        let writeLine = annotationWriter enqueue flush "  " Colors.Highlighted
+
+        /// Write a span with its resolved attribution and ordered source lines.
+        let renderSpan (span: AnnotationSpan) (spanLines: ArraySegment<AnnotationLine>) (sourceRows: (AnnotationSourceRow * AnnotationSourceReference) array) =
+            let lineHeader =
+                if span.LineRange.StartLine = span.LineRange.EndLine then
+                    $"Line {span.LineRange.StartLine}"
+                else
+                    $"Lines {span.LineRange.StartLine}-{span.LineRange.EndLine}"
+
+            writeHeader lineHeader None
+
+            if sourceRows.Length > 0 then
+                if showMode = LastChanged || showMode = Both then
+                    writeSource (sourceReferenceText "Last changed Reference" sourceRows[0]) None
+
+                if showMode = Introduced || showMode = Both then
+                    let introduced = if sourceRows.Length > 1 then sourceRows[1] else sourceRows[0]
+                    writeSource (sourceReferenceText "Introduced Reference" introduced) None
+
+            if not (String.IsNullOrWhiteSpace(span.BoundaryId)) then
+                flush ()
+                AnsiConsole.MarkupLine($"  [{Colors.Important}]Annotation boundary:[/] {Markup.Escape(span.BoundaryId)}")
+
+            for line in spanLines do
+                writeLine $"{line.LineNumber, 5}" (Some line.Text)
+
+            enqueue Text.Empty
+
+        try
+            iterAnnotationSpans annotation renderSpan
+        finally
+            flush ()
 
     /// Renders branch annotation human output results only when the selected output mode includes human-readable console text.
     let internal renderBranchAnnotationHumanOutput parseResult showMode (annotation: BranchAnnotationDto) =
         if (parseResult |> hasOutput) && not (parseResult |> hasSelect) then
             AnsiConsole.MarkupLine($"[{Colors.Important}]Branch annotation for {Markup.Escape(annotation.Path)} at Reference {annotation.TargetReferenceId}[/]")
 
-            annotation.Spans
-            |> Array.sortBy (fun span -> span.LineRange.StartLine)
-            |> Array.iter (renderBranchAnnotationSpan parseResult showMode annotation)
+            if annotation.Spans.Length > 0 then
+                renderBranchAnnotationSpans showMode annotation
 
             AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {annotation.Spans.Length} annotation spans.[/]")
 
@@ -3010,14 +3187,21 @@ module Branch =
 
     // Get subcommand
     /// Executes the get command by binding ParseResult values to the SDK request and CLI output contract.
-    type Get() =
+    type Get
+        internal
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, getEvents: GetBranchVersionParameters -> Task<GraceResult<IEnumerable<string>>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Use the SDK for both the Branch and optional event requests.
+        new() = Get(Branch.Get, Branch.GetEvents)
 
         /// Runs the asynchronous get action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then
+                    let humanOutput = not (json parseResult || silent parseResult)
+
+                    if verbose parseResult && humanOutput then
                         printParseResult parseResult
 
                     let showEvents = parseResult.GetValue(Options.showEvents)
@@ -3041,25 +3225,25 @@ module Branch =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if humanOutput && hasOutput parseResult then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! response = Branch.Get(branchParameters)
+                                            let! response = getBranch branchParameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Branch.Get(branchParameters)
+                                getBranch branchParameters
 
                         match result with
                         | Ok graceReturnValue ->
-                            let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                            AnsiConsole.Write(jsonText)
-                            AnsiConsole.WriteLine()
+                            if humanOutput then
+                                AnsiConsole.Write(JsonText(serialize graceReturnValue.ReturnValue))
+                                AnsiConsole.WriteLine()
 
                             if showEvents then
                                 let eventsParameters =
@@ -3076,30 +3260,32 @@ module Branch =
                                     )
 
                                 let! eventsResult =
-                                    if parseResult |> hasOutput then
+                                    if humanOutput && hasOutput parseResult then
                                         progress
                                             .Columns(progressColumns)
                                             .StartAsync(fun progressContext ->
                                                 task {
                                                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                                    let! response = Branch.GetEvents(eventsParameters)
+                                                    let! response = getEvents eventsParameters
                                                     t0.Increment(100.0)
                                                     return response
                                                 })
                                     else
-                                        Branch.GetEvents(eventsParameters)
+                                        getEvents eventsParameters
 
                                 match eventsResult with
                                 | Ok eventsValue ->
-                                    for line in eventsValue.ReturnValue do
-                                        AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
+                                    if humanOutput then
+                                        for line in eventsValue.ReturnValue do
+                                            AnsiConsole.MarkupLine $"[{Colors.Verbose}]{Markup.Escape(line)}[/]"
 
-                                    AnsiConsole.WriteLine()
-                                    return 0
+                                        AnsiConsole.WriteLine()
+
+                                    return if humanOutput then 0 else renderOutput parseResult result
                                 | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                             else
-                                return 0
+                                return if humanOutput then 0 else renderOutput parseResult result
                         | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                     | Error graceError -> return renderOutput parseResult (GraceResult.Error graceError)
                 with ex ->
@@ -6913,7 +7099,6 @@ module Branch =
     type ParentBranchReferencesState =
         | NoParentBranch
         | References of ReferenceDto array
-        | FetchError of GraceError
 
     /// Classifies the strict parent lookup result for status rendering while preserving valid parentless branches.
     let internal classifyParentBranchForStatus parentBranchResult =
@@ -6922,8 +7107,8 @@ module Branch =
         | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist -> Ok BranchDto.Default
         | Error error -> Error error
 
-    /// Reads parent branch references state from ParseResult, local configuration, or Grace ids.
-    let private getParentBranchReferencesState (graceIds: GraceIds) (branchDto: BranchDto) =
+    /// Reads the parent Branch's most recent References or returns the read error.
+    let private getParentBranchReferencesState (getReferences: GetReferenceQuery) (graceIds: GraceIds) (branchDto: BranchDto) =
         if branchDto.ParentBranchId <> Constants.DefaultParentBranchId then
             let getParentBranchReferencesParameters =
                 GetReferencesParameters(
@@ -6936,15 +7121,15 @@ module Branch =
                 )
 
             task {
-                let! parentBranchReferencesResult = Branch.GetReferences(getParentBranchReferencesParameters)
+                let! parentBranchReferencesResult = getReferences getParentBranchReferencesParameters
 
                 return
                     match parentBranchReferencesResult with
-                    | Ok returnValue -> References returnValue.ReturnValue
-                    | Error error -> FetchError error
+                    | Ok returnValue -> Ok(References returnValue.ReturnValue)
+                    | Error error -> Error error
             }
         else
-            Task.FromResult NoParentBranch
+            Task.FromResult(Ok NoParentBranch)
 
     /// Renders branch status results only when the selected output mode includes human-readable console text.
     let private renderBranchStatus
@@ -7061,7 +7246,6 @@ module Branch =
             parentBranchPanel.Header <- PanelHeader(parentBranchHeader, Justify.Left)
             parentBranchPanel.Border <- BoxBorder.Double
             outerTable.AddRow(parentBranchPanel) |> ignore
-        | FetchError error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
         | NoParentBranch -> outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None") |> ignore
 
         outerTable.AddEmptyRow().AddRow(ownerOrgRepoHeader) |> ignore
@@ -7073,13 +7257,15 @@ module Branch =
     /// Logs a Branch status failure. The logger escapes the text, so it is passed as typed.
     let internal logStatusError error = logToAnsiConsole Colors.Error $"{error}"
 
-    /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
-    let private statusHandlerImpl (parseResult: ParseResult) =
+    /// Reads the current Branch, its parent Branch, and their most recent References with the supplied operations, then renders them.
+    /// If any read fails, it prints that error and returns an error code instead of showing a partial status.
+    let internal showBranchStatusWith
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getParentBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getReferences: GetReferenceQuery)
+        (parseResult: ParseResult)
+        =
         task {
-            if parseResult |> verbose then
-                printParseResult parseResult
-
-            do! Auth.ensureAccessToken parseResult
             let graceIds = parseResult |> getNormalizedIdsAndNames
 
             // Show repo and branch names.
@@ -7096,8 +7282,8 @@ module Branch =
                     CorrelationId = graceIds.CorrelationId
                 )
 
-            let! branchResult = Branch.Get(getParameters)
-            let! parentBranchResult = Branch.GetParentBranch(getParameters)
+            let! branchResult = getBranch getParameters
+            let! parentBranchResult = getParentBranch getParameters
 
             match branchResult, classifyParentBranchForStatus parentBranchResult with
             | Ok branchReturnValue, Ok parentBranchDto ->
@@ -7117,20 +7303,33 @@ module Branch =
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! referencesResult = Branch.GetReferences(getReferencesParameters)
-
-                let mostRecentReferences =
-                    match referencesResult with
-                    | Ok returnValue -> returnValue.ReturnValue
-                    | Error _ -> Array.Empty<ReferenceDto>()
-
-                let! parentBranchReferencesState = getParentBranchReferencesState graceIds branchDto
-
-                return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
+                match! getReferences getReferencesParameters with
+                | Error error -> return renderOutput parseResult (Error error)
+                | Ok referencesReturnValue ->
+                    match! getParentBranchReferencesState getReferences graceIds branchDto with
+                    | Error error -> return renderOutput parseResult (Error error)
+                    | Ok parentBranchReferencesState ->
+                        return renderBranchStatus parseResult branchDto parentBranchDto referencesReturnValue.ReturnValue parentBranchReferencesState
             | Error error, _
             | _, Error error ->
                 logStatusError error
                 return -1
+        }
+
+    /// Signs in if needed, then shows Branch status from the server.
+    let private statusHandlerImpl (parseResult: ParseResult) =
+        task {
+            if parseResult |> verbose then
+                printParseResult parseResult
+
+            do! Auth.ensureAccessToken parseResult
+
+            return!
+                showBranchStatusWith
+                    (fun parameters -> Branch.Get(parameters))
+                    (fun parameters -> Branch.GetParentBranch(parameters))
+                    (fun parameters -> Branch.GetReferences(parameters))
+                    parseResult
         }
 
     /// Routes the status command from parsed options through validation, the SDK call, and result rendering.

@@ -703,7 +703,7 @@ module CommandOutputContract =
             "workitem.attachments.undelete", typeof<string>
             "workitem.description.clear", typeof<string>
             "workitem.description.set", typeof<string>
-            "workitem.create", typeof<string>
+            "workitem.create", typeof<Grace.Types.WorkItem.CreateWorkItemResult>
             "workitem.link.prset", typeof<string>
             "workitem.link.ref", typeof<string>
             "workitem.links.remove.prset", typeof<string>
