@@ -10,6 +10,10 @@ open Grace.Types
 open Grace.Types.Common
 open Microsoft.Azure.Cosmos
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.AspNetCore.SignalR.Client
+open Microsoft.AspNetCore.Http.Connections.Client
+open Grace.Types.Reference
+open System.Collections.Concurrent
 open NUnit.Framework
 open Orleans
 open Orleans.Core.Internal
@@ -27,6 +31,91 @@ open System.Threading.Tasks
 [<TestFixture; NonParallelizable>]
 type TwoServerTests() =
     let mutable owned: TestHostState option = None
+
+    /// Run two independent deployments on the same Redis. Both must receive their own distinct marker.
+    let verifyDeploymentIsolation (state: TestHostState) (ct: CancellationToken) =
+        task {
+            let endpoint = AspireTestHost.getRedisEndpoint state
+
+            let connect () =
+                new Grace.Server.RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult(
+                    endpoint.Host,
+                    endpoint.Port,
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+                )
+
+            use connectionA = connect ()
+            use connectionB = connect ()
+
+            let settings topic =
+                Some
+                    {
+                        FullyQualifiedNamespace = "example.servicebus.windows.net"
+                        TopicName = topic
+                        SubscriptionName = "server"
+                        ConnectionString = ""
+                        UseManagedIdentity = false
+                    }
+
+            let first = settings (Guid.NewGuid().ToString("N"))
+            let second = settings (Guid.NewGuid().ToString("N"))
+            let sendA = Grace.Server.Notification.NotificationRelay(connectionA)
+            let sendB = Grace.Server.Notification.NotificationRelay(connectionB)
+            let readA = Grace.Server.Notification.NotificationRelay(connectionB)
+            let readB = Grace.Server.Notification.NotificationRelay(connectionA)
+            let observedA, observedB = ConcurrentQueue<Guid>(), ConcurrentQueue<Guid>()
+
+            let record (observed: ConcurrentQueue<Guid>) message =
+                task {
+                    match message with
+                    | Grace.Server.Notification.LiveNotification.Catalog id -> observed.Enqueue id
+                    | _ -> ()
+                }
+
+            do! sendA.Start(first, record observedA)
+            do! sendB.Start(second, record observedB)
+            do! readA.Start(first, record observedA)
+            do! readB.Start(second, record observedB)
+            let a, b = Guid.NewGuid(), Guid.NewGuid()
+            do! sendA.Publish(Grace.Server.Notification.LiveNotification.Catalog a)
+            do! sendB.Publish(Grace.Server.Notification.LiveNotification.Catalog b)
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct)
+            deadline.CancelAfter(TimeSpan.FromSeconds 10.)
+
+            while observedA.IsEmpty || observedB.IsEmpty do
+                do! Task.Delay(50, deadline.Token)
+
+            do! Task.Delay(500, ct)
+
+            for relay in [ sendA; sendB; readA; readB ] do
+                do! relay.Stop()
+
+            Assert.That(observedA.ToArray(), Is.EqualTo([| a |]))
+            Assert.That(observedB.ToArray(), Is.EqualTo([| b |]))
+        }
+
+    /// Wait for both servers to resubscribe after Redis restarts. Health alone says nothing about subscriptions.
+    let waitForSubscriptions (state: TestHostState) ct =
+        task {
+            let endpoint = AspireTestHost.getRedisEndpoint state
+            let settings = Grace.Server.RepositoryCounterRecentResult.configurationForEndpoint endpoint.Host endpoint.Port
+            let! redis = StackExchange.Redis.ConnectionMultiplexer.ConnectAsync settings
+            use connection = redis
+            let server = connection.GetServer(endpoint.Host, endpoint.Port)
+            let ns = Azure.Messaging.ServiceBus.ServiceBusConnectionStringProperties.Parse(state.ServiceBusConnectionString).Endpoint.Host
+            let channel = Grace.Server.Notification.notificationChannel ns state.ServiceBusTopic state.ServiceBusServerSubscription
+            let mutable count = 0L
+            let until = DateTime.UtcNow.AddSeconds 60.
+
+            while count < 2L && DateTime.UtcNow < until do
+                let! subscribers = server.SubscriptionSubscriberCountAsync(channel)
+                count <- int64 subscribers
+
+                if count < 2L then
+                    do! Task.Delay(250, (ct: CancellationToken))
+
+            Assert.That(count, Is.EqualTo(2L), "Both servers must have resubscribed")
+        }
 
     /// Dispose the dedicated pair even when a placement or restart assertion fails.
     [<TearDown>]
@@ -534,4 +623,211 @@ type TwoServerTests() =
                 let! promotionSet = partitions StateName.PromotionSet (promotionSetIds[repositoryId].ToString("N"))
                 Assert.That(permission, Is.EqualTo [| string repositoryId |])
                 Assert.That(promotionSet, Is.EqualTo [| string repositoryId |])
+        }
+
+    /// Verify distinct Watch deliveries and continued writes across a Redis outage on the dedicated pair.
+    [<TestCase(true, TestName = "CrossServerCommitDelivery");
+      TestCase(false, TestName = "SingleServerWithoutRedis");
+      Explicit("Starts a dedicated Aspire application.")>]
+    member _.CrossServerCommitDelivery(pair: bool) =
+        task {
+            let user = Guid.NewGuid().ToString()
+
+            let! state =
+                if pair then
+                    AspireTestHost.startPairAsync user
+                else
+                    AspireTestHost.startWithoutRedisAsync user
+
+            owned <- Some state
+            state.Client.DefaultRequestHeaders.Add("x-grace-user-id", user)
+            use deadline = new CancellationTokenSource(TimeSpan.FromMinutes 8.)
+            let ct = deadline.Token
+
+            let! address, _ =
+                if pair then
+                    AspireTestHost.readyPeerAsync state ct
+                else
+                    Task.FromResult(state.Client.BaseAddress, 0)
+
+            /// Send one request to the primary.
+            let send (path: string) parameters =
+                task {
+                    use body = createJsonContent parameters
+                    use! response = state.Client.PostAsync(path, body, ct)
+                    let! content = response.Content.ReadAsStringAsync ct
+                    return response.StatusCode, content
+                }
+
+            /// Send one request to the primary and require success.
+            let post path parameters =
+                task {
+                    let! status, content = send path parameters
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{path}: {content}")
+                    return content
+                }
+
+            let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+
+            let! _ =
+                post
+                    "/owner/create"
+                    (Parameters.Owner.CreateOwnerParameters(
+                        OwnerId = string ownerId,
+                        OwnerName = $"PeerOwner{ownerId:N}"[..20],
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let! _ =
+                post
+                    "/organization/create"
+                    (Parameters.Organization.CreateOrganizationParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        OrganizationName = $"PeerOrg{organizationId:N}"[..20],
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let id = Guid.NewGuid()
+            let repository = string id
+
+            let! _ =
+                post
+                    "/repository/create"
+                    (Parameters.Repository.CreateRepositoryParameters(
+                        OwnerId = string ownerId,
+                        OrganizationId = string organizationId,
+                        RepositoryId = repository,
+                        RepositoryName = $"Notify{id:N}"[..20],
+                        CorrelationId = generateCorrelationId ()
+                    ))
+
+            let previous = Services.Client, Services.ownerId, Services.organizationId
+            Services.Client <- state.Client
+            Services.ownerId <- string ownerId
+            Services.organizationId <- string organizationId
+
+            try
+                let! mainId = BranchServerTestHelpers.stagingBranchId repository
+                let! main = BranchServerTestHelpers.getBranchAsync repository mainId
+                let! branch = BranchServerTestHelpers.createBranchAsync repository main $"Watch{id:N}"
+                let! root = BranchServerTestHelpers.saveRootWithFilesAsync repository []
+
+                let connection (uri: Uri) =
+                    HubConnectionBuilder()
+                        .WithUrl(Uri(uri, "/notifications"), fun (options: HttpConnectionOptions) -> options.Headers.Add("x-grace-user-id", user))
+                        .AddJsonProtocol(fun options -> options.PayloadSerializerOptions <- Constants.JsonSerializerOptions)
+                        .Build()
+
+                use first = connection state.Client.BaseAddress
+                use second = connection address
+
+                let observe (hub: HubConnection) (received: ConcurrentQueue<Guid>) =
+                    hub.On<CurrentBranchReferenceNotification>(
+                        "NotifyCurrentBranchReference",
+                        Action<CurrentBranchReferenceNotification>(fun p ->
+                            if p.ReferenceType = ReferenceType.Commit then
+                                received.Enqueue p.ReferenceId)
+                    )
+
+                let a, b = ConcurrentQueue<Guid>(), ConcurrentQueue<Guid>()
+                use subA = observe first a
+                use subB = observe second b
+
+                for hub in [ first; second ] do
+                    do! hub.StartAsync ct
+                    do! hub.InvokeAsync("RegisterCurrentBranch", id, branch.BranchId, ct)
+
+                let expected = ResizeArray<Guid>()
+
+                let commit () =
+                    task {
+                        let! reference = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/commit" branch root
+                        expected.Add reference
+                    }
+
+                let verify () =
+                    task {
+                        let until = DateTime.UtcNow.AddSeconds 60.
+
+                        while (a.Count < expected.Count || b.Count < expected.Count)
+                              && DateTime.UtcNow < until do
+                            do! Task.Delay(200, ct)
+
+                        do! Task.Delay(1500, ct)
+
+                        for received in [ a; b ] do
+                            Assert.That(received.ToArray(), Is.EquivalentTo(expected.ToArray()))
+
+                        TestContext.Progress.WriteLine($"Both clients received {expected.Count} distinct Commits")
+                    }
+
+                for _ in 1..10 do
+                    do! commit ()
+
+                do! verify ()
+
+                if pair then
+                    do! verifyDeploymentIsolation state ct
+                    let commands = state.App.Services.GetRequiredService<ResourceCommandService>()
+                    let notifications = state.App.Services.GetRequiredService<ResourceNotificationService>()
+
+                    let command name =
+                        task {
+                            let! result = commands.ExecuteCommandAsync("redis", name, ct)
+                            Assert.That(result.Success, Is.True, result.Message)
+                        }
+
+                    do! command KnownResourceCommands.StopCommand
+
+                    let! _ =
+                        notifications.WaitForResourceAsync(
+                            "redis",
+                            [|
+                                KnownResourceStates.Exited
+                                KnownResourceStates.Finished
+                                KnownResourceStates.NotStarted
+                            |],
+                            ct
+                        )
+
+                    let! offline = BranchServerTestHelpers.createRootReferenceAsync repository "/branch/commit" branch root
+                    let until = DateTime.UtcNow.AddSeconds 60.
+
+                    while a.Count + b.Count = 20 && DateTime.UtcNow < until do
+                        do! Task.Delay(200, ct)
+
+                    Assert.That(Array.append (a.ToArray()) (b.ToArray()) |> Array.filter ((=) offline), Has.Length.EqualTo(1))
+                    let! file = BranchServerTestHelpers.uploadTextFileAsync repository "outage.txt" "offline"
+                    let! _ = BranchServerTestHelpers.createBasedPromotionAsync repository "Offline" [] [ file ]
+
+                    let! _ =
+                        post
+                            "/branch/save"
+                            (Parameters.Branch.CreateReferenceParameters(
+                                OwnerId = string ownerId,
+                                OrganizationId = string organizationId,
+                                RepositoryId = repository,
+                                BranchId = string branch.BranchId,
+                                ReferenceId = Guid.NewGuid(),
+                                DirectoryVersionId = root.DirectoryVersionId,
+                                Sha256Hash = root.Sha256Hash,
+                                Blake3Hash = root.Blake3Hash,
+                                Message = "offline",
+                                CorrelationId = generateCorrelationId ()
+                            ))
+
+                    a.Clear()
+                    b.Clear()
+                    expected.Clear()
+                    do! command KnownResourceCommands.StartCommand
+                    let! _ = notifications.WaitForResourceHealthyAsync("redis", ct)
+                    do! waitForSubscriptions state ct
+                    do! commit ()
+                    do! verify ()
+            finally
+                let client, owner, org = previous
+                Services.Client <- client
+                Services.ownerId <- owner
+                Services.organizationId <- org
         }

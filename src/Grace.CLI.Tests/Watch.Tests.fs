@@ -3053,7 +3053,15 @@ module WatchTests =
 
                 let readStatus () = Task.FromResult(statusB)
 
-                let rebaseCurrentBranch (status: GraceStatus) = task { rebasedStatuses.Add(status.RootDirectoryId) }
+                let scopes = ResizeArray<RepositoryId * BranchId>()
+
+                /// Capture the scope passed to Rebase after Watch reloads the working tree.
+                let rebaseCurrentBranch config (status: GraceStatus) =
+                    task {
+                        let ids = Watch.automaticRebaseIds config "promotion"
+                        scopes.Add(ids.RepositoryId, ids.BranchId)
+                        rebasedStatuses.Add(status.RootDirectoryId)
+                    }
 
                 Watch.setSignalRSubscriptionRefreshForWatchTests (fun () ->
                     let current = Current()
@@ -3065,7 +3073,7 @@ module WatchTests =
                     |> Option.map (fun status -> status.RootDirectoryId)
                     |> refreshObservedStatusRoots.Add
 
-                    (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
+                    (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
                         .GetAwaiter()
                         .GetResult()
 
@@ -3095,18 +3103,21 @@ module WatchTests =
                 Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentBId
                 |> should equal true
 
-                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentAId (Guid.NewGuid())))
+                (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentAId (Guid.NewGuid())))
                     .GetAwaiter()
                     .GetResult()
 
                 rebasedStatuses.ToArray() |> should equal [| statusB.RootDirectoryId |]
 
-                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
+                (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
                     .GetAwaiter()
                     .GetResult()
 
                 rebasedStatuses.ToArray()
                 |> should equal [| statusB.RootDirectoryId; statusB.RootDirectoryId |]
+
+                scopes.ToArray()
+                |> should equal [| (repositoryId, branchBId); (repositoryId, branchBId) |]
             finally
                 Watch.resetCurrentBranchReferenceReplayRequestForWatchTests ()
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())

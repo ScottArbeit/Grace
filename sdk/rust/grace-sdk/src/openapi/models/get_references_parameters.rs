@@ -36,8 +36,6 @@ pub struct GetReferencesParameters {
     pub branch_id: Option<uuid::Uuid>,
     #[serde(rename = "BranchName", skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
-    #[serde(rename = "FullSha", skip_serializing_if = "Option::is_none")]
-    pub full_sha: Option<bool>,
     #[serde(rename = "MaxCount", skip_serializing_if = "Option::is_none")]
     pub max_count: Option<i32>,
     /// Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
@@ -59,7 +57,6 @@ impl GetReferencesParameters {
             repository_name: None,
             branch_id: None,
             branch_name: None,
-            full_sha: None,
             max_count: None,
             tag_name: None,
         }

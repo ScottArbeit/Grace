@@ -48,6 +48,28 @@ open Microsoft.Extensions.DependencyInjection
 
 /// Groups the watch command parser, handlers, and output helpers.
 module Watch =
+    /// Use the current working tree scope when the parent Promotion arrives, including after a Branch switch.
+    let internal automaticRebaseIds (config: GraceConfiguration) correlationId : GraceIds =
+        {
+            OwnerId = config.OwnerId
+            OwnerIdString = string config.OwnerId
+            OwnerName = config.OwnerName
+            OrganizationId = config.OrganizationId
+            OrganizationIdString = string config.OrganizationId
+            OrganizationName = config.OrganizationName
+            RepositoryId = config.RepositoryId
+            RepositoryIdString = string config.RepositoryId
+            RepositoryName = config.RepositoryName
+            BranchId = config.BranchId
+            BranchIdString = string config.BranchId
+            BranchName = config.BranchName
+            HasOwner = true
+            HasOrganization = true
+            HasRepository = true
+            HasBranch = true
+            CorrelationId = correlationId
+        }
+
     exception private WatchCommandExit of int
 
     let private watchProcessId = Guid.NewGuid()
@@ -641,78 +663,6 @@ module Watch =
 
     /// Defines the options parsed by the watch command handlers.
     module private Options =
-        let ownerId =
-            new Option<OwnerId>(
-                OptionName.OwnerId,
-                Required = false,
-                Description = "The repository's owner ID <Guid>.",
-                Arity = ArgumentArity.ZeroOrOne,
-                DefaultValueFactory = (fun _ -> OwnerId.Empty)
-            )
-
-        let ownerName =
-            new Option<String>(
-                OptionName.OwnerName,
-                Required = false,
-                Description = "The repository's owner name. [default: current owner]",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
-        let organizationId =
-            new Option<OrganizationId>(
-                OptionName.OrganizationId,
-                Required = false,
-                Description = "The repository's organization ID <Guid>.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> OrganizationId.Empty)
-            )
-
-        let organizationName =
-            new Option<String>(
-                OptionName.OrganizationName,
-                Required = false,
-                Description = "The repository's organization name. [default: current organization]",
-                Arity = ArgumentArity.ZeroOrOne
-            )
-
-        let repositoryId =
-            new Option<RepositoryId>(
-                OptionName.RepositoryId,
-                [| "-r" |],
-                Required = false,
-                Description = "The repository's ID <Guid>.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> RepositoryId.Empty)
-            )
-
-        let repositoryName =
-            new Option<String>(
-                OptionName.RepositoryName,
-                [| "-n" |],
-                Required = false,
-                Description = "The name of the repository. [default: current repository]",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
-        let branchId =
-            new Option<BranchId>(
-                OptionName.BranchId,
-                [| "-i" |],
-                Required = false,
-                Description = "The branch's ID <Guid>.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> BranchId.Empty)
-            )
-
-        let branchName =
-            new Option<String>(
-                OptionName.BranchName,
-                [| "-b" |],
-                Required = false,
-                Description = "The name of the branch. [default: current branch]",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let check =
             new Option<bool>(OptionName.Check, Required = false, Description = "Checks whether GraceWatch is already running without starting the watcher.")
 
@@ -5746,17 +5696,17 @@ module Watch =
 
             let! currentStatus = readStatus ()
 
-            let currentBranchId = Current().BranchId
+            let configuration = Current()
 
             if
-                currentBranchId = trustedSubscription.BranchId
+                configuration.BranchId = trustedSubscription.BranchId
                 && signalRBranchSubscriptionStillTrusted trustedSubscription
             then
                 logToAnsiConsole
                     Colors.Highlighted
                     $"Parent branch {trustedSubscription.ParentBranchId} still matches branch {trustedSubscription.BranchId}; starting auto-rebase."
 
-                do! rebaseCurrentBranch currentStatus
+                do! rebaseCurrentBranch configuration currentStatus
             else
                 logToAnsiConsole
                     Colors.Important
@@ -5766,7 +5716,7 @@ module Watch =
     /// Handles SignalR automation events that can drive Watch auto-rebase. A promotion starts an auto-rebase only when
     /// Watch trusts its target as the parent the hub granted in the current registration generation; one that arrives
     /// while that grant is pending, or after a disconnect or branch change cleared trust, is dropped.
-    let private handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
+    let internal handleSignalRAutomationEvent readStatus rebaseCurrentBranch (envelope: AutomationEventEnvelope) : Task<unit> =
         task {
             try
                 match
@@ -5786,7 +5736,7 @@ module Watch =
 
     /// Exposes the SignalR automation-event path to Watch tests without opening a HubConnection.
     let internal handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch envelope =
-        handleSignalRAutomationEvent readStatus rebaseCurrentBranch envelope
+        handleSignalRAutomationEvent readStatus (fun _ -> rebaseCurrentBranch) envelope
 
     /// Lists the exact target paths that a remote Reference materialization will mutate.
     type internal CurrentBranchRemoteMaterializationPlan =
@@ -10950,14 +10900,14 @@ module Watch =
                             fun envelope ->
                                 (handleSignalRAutomationEvent
                                     readGraceStatusFile
-                                    (fun currentStatus ->
+                                    (fun configuration currentStatus ->
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
                                             let rebase completed =
                                                 Branch.rebaseHandlerWithCompletion
                                                     completed
-                                                    (parseResult |> getNormalizedIdsAndNames)
+                                                    (automaticRebaseIds configuration (getCorrelationId parseResult))
                                                     currentStatus
                                                     referenceId
 
@@ -11251,23 +11201,9 @@ module Watch =
             }
 
     let Build =
-        /// Adds options or child commands to a command definition.
-        let addCommonOptions (command: Command) =
-            command
-            |> addOption Options.ownerName
-            |> addOption Options.ownerId
-            |> addOption Options.organizationName
-            |> addOption Options.organizationId
-            |> addOption Options.repositoryName
-            |> addOption Options.repositoryId
-            |> addOption Options.branchName
-            |> addOption Options.branchId
-            |> addOption Options.check
-
-        // Create main command and aliases, if any.
         let watchCommand =
             new Command("watch", Description = "Watches your repo for changes, and uploads new versions of your files.")
-            |> addCommonOptions
+            |> addOption Options.check
 
         watchCommand.Aliases.Add("w")
         watchCommand.Action <- Watch()

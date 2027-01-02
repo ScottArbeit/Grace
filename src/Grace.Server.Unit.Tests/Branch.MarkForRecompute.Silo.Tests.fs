@@ -1430,7 +1430,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let factory =
                 ActorTestHarness.grainFactory (fun grain key ->
-                    if grain = typeof<IAccessControlActor> then
+                    if grain = typeof<IApprovalPoliciesActor> then
+                        box (siloFactory.GetGrain<IApprovalPoliciesActor>(unbox<Guid> key))
+                    elif grain = typeof<IAccessControlActor> then
                         if this.FailGrantRead then
                             failwith "Repository assignments unavailable"
 
@@ -3736,6 +3738,7 @@ type ReferenceRevealSiloTests() =
                         [
                             typeof<IBranchActor>
                             typeof<IReferenceActor>
+                            typeof<IApprovalPoliciesActor>
                             typeof<IPromotionSetActor>
                             typeof<IPromotionQueueActor>
                         ]

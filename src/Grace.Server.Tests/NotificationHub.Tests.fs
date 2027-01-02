@@ -341,7 +341,8 @@ type NotificationHubTests() =
                                 let! result = NotificationHubTestHelpers.startAgentSessionAsync repositoryId agentId workItemId operationId
                                 sessionId <- result.ReturnValue.Session.SessionId
 
-                                Assert.That(result.ReturnValue.Session.SessionId, Is.EqualTo(operationId))
+                                Assert.That(result.ReturnValue.OperationId, Is.EqualTo(operationId))
+                                Assert.That(sessionId, Is.Not.Empty)
                             }
                             :> Task)
 

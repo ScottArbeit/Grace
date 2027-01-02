@@ -792,6 +792,94 @@ module Notification =
 
             this.RegisterCurrentBranchCore(repositoryId, branchId, parsedProcessId)
 
+    /// Relay only the notification. The Service Bus consumer alone performs the event's other work.
+    [<RequireQualifiedAccess>]
+    type internal LiveNotification =
+        | Current of CurrentBranchReferenceNotification
+        | Parent of RepositoryId * BranchId * CorrelationId
+        | Repository of RepositoryId * ReferenceId
+        | Child of ReferenceType * BranchName * BranchName * BranchId * ReferenceId
+        | Catalog of RepositoryId
+        | Content of LibraryContentAvailable
+        | Automation of AutomationEventEnvelope
+
+    /// The same competing consumers share a subscription. Lengths distinguish names containing separators.
+    let internal notificationChannel (ns: string) (topic: string) (subscription: string) =
+        StackExchange.Redis.RedisChannel.Literal($"grace:live:v1:{ns.Length}:{ns}:{topic.Length}:{topic}:{subscription}")
+
+    /// One ordered subscription per server. The existing Redis singleton owns the connection and reconnects it.
+    type internal NotificationRelay(recent: Grace.Actors.IRepositoryCounterRecentResult) =
+        let origin = Guid.NewGuid()
+        let mutable active: (StackExchange.Redis.ISubscriber * StackExchange.Redis.ChannelMessageQueue) option = None
+
+        /// Ignore the local echo before invoking any recipient checks.
+        member _.Start(busSettings: AzureServiceBusPubSubSettings option, receive: LiveNotification -> Task<unit>) =
+            task {
+                match recent, busSettings with
+                | (:? RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult as redis), Some bus ->
+                    let! subscriber = redis.Subscriber()
+                    let channel = notificationChannel bus.FullyQualifiedNamespace bus.TopicName bus.SubscriptionName
+                    let! queue = subscriber.SubscribeAsync channel
+
+                    queue.OnMessage(
+                        Func<StackExchange.Redis.ChannelMessage, Task>(fun message ->
+                            task {
+                                try
+                                    let sender, notification =
+                                        JsonSerializer.Deserialize<Guid * LiveNotification>(string message.Message, Constants.JsonSerializerOptions)
+
+                                    if sender <> origin then
+                                        do! receive notification
+                                with ex ->
+                                    log.LogWarning(ex, "Could not deliver a live notification from Redis.")
+                            })
+                    )
+
+                    active <- Some(subscriber, queue)
+                | _ -> ()
+            }
+
+        /// Stop only this subscription, leaving the shared multiplexer to its owner.
+        member _.Stop() =
+            task {
+                match active with
+                | Some(_, queue) ->
+                    active <- None
+                    do! queue.UnsubscribeAsync()
+                | None -> ()
+            }
+
+        /// Never make an optional remote send cause Service Bus to retry a completed local send.
+        member _.Publish(notification: LiveNotification) =
+            task {
+                match active with
+                | Some(subscriber, queue) when subscriber.IsConnected(queue.Channel) ->
+                    try
+                        let body = JsonSerializer.Serialize((origin, notification), Constants.JsonSerializerOptions)
+
+                        let! _ =
+                            subscriber.PublishAsync(
+                                queue.Channel,
+                                StackExchange.Redis.RedisValue.op_Implicit body,
+                                StackExchange.Redis.CommandFlags.FireAndForget
+                            )
+
+                        ()
+                    with ex ->
+                        log.LogWarning(ex, "Could not publish a live notification to Redis.")
+                | _ -> ()
+            }
+
+    /// Local callers without Redis need no extra delivery path.
+    let internal publish (services: IServiceProvider) notification =
+        task {
+            if not (isNull services) then
+                let relay = services.GetService<NotificationRelay>()
+
+                if not (isNull (box relay)) then
+                    do! relay.Publish notification
+        }
+
     /// An accepted Add or Remove has committed. A lost hint is covered by polling and a replay can safely repeat it.
     let internal notifyLibraryCatalogChanged (clients: unit -> IHubClients<IGraceClientConnection>) repositoryId outcome =
         task {
@@ -930,6 +1018,8 @@ module Notification =
                             do! hubContext.Clients.All.NotifyAutomationEvent(envelope)
                         else
                             do! hubContext.Clients.Group(groupKey).NotifyAutomationEvent(envelope)
+
+                        do! publish serviceProvider (LiveNotification.Automation envelope)
             with ex ->
                 log.LogError(
                     ex,
@@ -1366,6 +1456,10 @@ module Notification =
             let clients = hubContext.Clients.Group(parentBranchGroupKey branch.ParentBranchId)
             send clients (branch.BranchName, parent.BranchName, branch.ParentBranchId, referenceId)
 
+        /// Preserve the child name, parent name, immediate parent ID and ReferenceId on other servers.
+        let private publishChild kind (child: Branch.BranchDto) (parent: Branch.BranchDto) referenceId =
+            publish serviceProvider (LiveNotification.Child(kind, child.BranchName, parent.BranchName, child.ParentBranchId, referenceId))
+
         /// Sends the Save to watchers of the immediate parent Branch.
         let internal notifyOnSave hubContext branch parent referenceId = notifyParent hubContext branch parent referenceId (fun clients -> clients.NotifyOnSave)
 
@@ -1766,7 +1860,14 @@ module Notification =
 
                 match context with
                 | None -> ()
-                | Some branch -> do! requestValidations getValidationSets (emitAutomationEvent hubContext) sourceEnvelope branch
+                | Some branch ->
+                    let emit event =
+                        task {
+                            do! emitAutomationEvent hubContext event
+                            do! publish serviceProvider (LiveNotification.Automation event)
+                        }
+
+                    do! requestValidations getValidationSets emit sourceEnvelope branch
             }
 
         /// Reads a property the Branch recorded on one of its events.
@@ -1777,19 +1878,18 @@ module Notification =
                 invalidOp $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}."
 
         /// Tell only current readers of the changed Branch to refresh. The parent is resolved by Watch through GetParentBranch.
-        let internal notifyParentBranchUpdated
+        let private deliverParentBranchUpdated
             (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
             (services: IServiceProvider)
             (loadBranch: BranchId -> RepositoryId -> CorrelationId -> Task<Branch.BranchDto>)
-            (branchEvent: Grace.Types.Branch.BranchEvent)
+            repositoryId
+            branchId
+            correlationId
             =
             task {
-                let repositoryId = Guid.Parse(recordedOn branchEvent (nameof RepositoryId))
-                let branchId = Guid.Parse(recordedOn branchEvent (nameof BranchId))
                 let registered = currentBranchRecipients repositoryId branchId
 
                 if registered.Length > 0 then
-                    let correlationId = branchEvent.Metadata.CorrelationId
                     let! branch = loadBranch branchId repositoryId correlationId
                     let evaluator = services.GetService<IGracePermissionEvaluator>()
                     let permitted = ResizeArray<string * int64>()
@@ -1804,6 +1904,16 @@ module Notification =
 
                     if recipients.Length > 0 then
                         do! hubContext.Clients.Clients(recipients).NotifyParentBranchUpdated(repositoryId, branchId)
+            }
+
+        /// Each node selects its own registered readers.
+        let internal notifyParentBranchUpdated hub services loadBranch (branchEvent: Grace.Types.Branch.BranchEvent) =
+            task {
+                let repo = Guid.Parse(recordedOn branchEvent (nameof RepositoryId))
+                let branch = Guid.Parse(recordedOn branchEvent (nameof BranchId))
+                let correlation = branchEvent.Metadata.CorrelationId
+                do! deliverParentBranchUpdated hub services loadBranch repo branch correlation
+                do! publish services (LiveNotification.Parent(repo, branch, correlation))
             }
 
         /// Brings a Branch's References in line with the Branch's current delete-related history when Service Bus delivers
@@ -2205,7 +2315,7 @@ module Notification =
                                                 liveReferenceDto
                                                 payload
 
-                                        ()
+                                        do! publish serviceProvider (LiveNotification.Current payload)
                             }
 
                         match referenceType with
@@ -2267,6 +2377,8 @@ module Notification =
 
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
                                     do! notifyOnCommit hubContext branchDto parentBranchDto referenceId
+
+                                    do! publishChild referenceType branchDto parentBranchDto referenceId
                                 elif isNull hubContext then
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of commit.")
                         | ReferenceType.Checkpoint ->
@@ -2291,6 +2403,8 @@ module Notification =
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
                                     do! notifyOnCheckpoint hubContext branchDto parentBranchDto referenceId
 
+                                    do! publishChild referenceType branchDto parentBranchDto referenceId
+
                         | ReferenceType.Save ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
 
@@ -2305,6 +2419,8 @@ module Notification =
 
                                 if referenceAllowsPublicNotification && not <| isNull hubContext then
                                     do! notifyOnSave hubContext branchDto parentBranchDto referenceId
+
+                                    do! publishChild referenceType branchDto parentBranchDto referenceId
                                 elif isNull hubContext then
                                     log.LogWarning("No SignalR hub context available; cannot notify clients of save.")
 
@@ -2314,6 +2430,7 @@ module Notification =
 
                         if referenceAllowsPublicNotification then
                             do! notifyRepository hubContext repositoryId referenceId
+                            do! publish serviceProvider (LiveNotification.Repository(repositoryId, referenceId))
                     | _ -> ()
                 | RepositoryEvent repositoryEvent ->
                     let correlationId = repositoryEvent.Metadata.CorrelationId
@@ -2402,6 +2519,7 @@ module Notification =
                 | LibraryContentAvailableEvent payload ->
                     if not (isNull hubContext) then
                         let! _ = notifyLibraryContentAvailableClients hubContext payload
+                        do! publish serviceProvider (LiveNotification.Content payload)
                         ()
 
                 let! currentProjectionAllows =
@@ -2420,7 +2538,9 @@ module Notification =
                     // The terminal Reference supplies Watch's PromotionSetApplied payload. Keep Applied for webhook dispatch and validation.
                     match graceEvent with
                     | PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied _ } -> ()
-                    | _ -> do! emitAutomationEvent hubContext envelope
+                    | _ ->
+                        do! emitAutomationEvent hubContext envelope
+                        do! publish serviceProvider (LiveNotification.Automation envelope)
 
                     let configuration = serviceProvider.GetRequiredService<IConfiguration>()
                     let hostEnvironment = serviceProvider.GetService<IHostEnvironment>()
@@ -2448,6 +2568,7 @@ module Notification =
                             }
 
                         do! emitAutomationEvent hubContext recomputeSucceededEnvelope
+                        do! publish serviceProvider (LiveNotification.Automation recomputeSucceededEnvelope)
 
                     do! emitValidationRequestedEvents hubContext envelope graceEvent
                 | None -> ()
@@ -2462,6 +2583,51 @@ module Notification =
                 do! handleEventWithPublication publication graceEvent
                 publication.Complete()
             }
+
+        /// Deliver once on this server without republishing or repeating any broker work.
+        let internal receiveNotification
+            (services: IServiceProvider)
+            (hub: IHubContext<NotificationHub, IGraceClientConnection>)
+            (getBranchDto: BranchId -> RepositoryId -> CorrelationId -> Task<Branch.BranchDto>)
+            (getReferenceDto: ReferenceId -> RepositoryId -> CorrelationId -> Task<ReferenceDto>)
+            notification
+            =
+            task {
+                match notification with
+                | LiveNotification.Current payload ->
+                    if (currentBranchRecipients payload.RepositoryId payload.BranchId).Length > 0 then
+                        let! branch = getBranchDto payload.BranchId payload.RepositoryId payload.CorrelationId
+                        let! reference = getReferenceDto payload.ReferenceId payload.RepositoryId payload.CorrelationId
+
+                        if currentBranchReferenceIsLive reference then
+                            let! _ =
+                                deliverCurrentBranchReference (Branch.WatchPublicationAttempt()) hub services payload.CorrelationId branch reference payload
+
+                            ()
+                | LiveNotification.Parent(repo, branch, correlation) -> do! deliverParentBranchUpdated hub services getBranchDto repo branch correlation
+                | LiveNotification.Repository(repo, reference) -> do! notifyRepository hub repo reference
+                | LiveNotification.Child(kind, name, parent, id, reference) ->
+                    let clients = hub.Clients.Group(parentBranchGroupKey id)
+
+                    match kind with
+                    | ReferenceType.Commit -> do! clients.NotifyOnCommit(name, parent, id, reference)
+                    | ReferenceType.Checkpoint -> do! clients.NotifyOnCheckpoint(name, parent, id, reference)
+                    | ReferenceType.Save -> do! clients.NotifyOnSave(name, parent, id, reference)
+                    | _ -> ()
+                | LiveNotification.Catalog repo -> do! hub.Clients.Group(repositoryGroupKey repo).NotifyLibraryCatalogChanged repo
+                | LiveNotification.Content payload ->
+                    let! _ = notifyLibraryContentAvailableClients hub payload
+                    ()
+                | LiveNotification.Automation envelope -> do! emitAutomationEvent hub envelope
+            }
+
+        /// Subscribe before the Service Bus consumer starts and unsubscribe after it stops.
+        type internal RedisNotifications(relay: NotificationRelay, services: IServiceProvider, hub: IHubContext<NotificationHub, IGraceClientConnection>) =
+            let receive = receiveNotification services hub getBranchDto getReferenceDto
+
+            interface Microsoft.Extensions.Hosting.IHostedService with
+                member _.StartAsync _ = relay.Start(pubSubSettings.AzureServiceBus, receive)
+                member _.StopAsync _ = relay.Stop()
 
         /// Represents grace event subscription service used by Grace Server APIs and background services.
         type GraceEventSubscriptionService(loggerFactory: ILoggerFactory) =

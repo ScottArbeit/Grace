@@ -220,24 +220,29 @@ module PromotionSet =
         }
 
     /// Implements matching approval policies for the server request pipeline.
-    let private matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId : PromotionSetApprovalPolicySnapshot list =
-        let scope =
-            { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
+    let private matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId correlationId =
+        task {
+            let scope =
+                { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
-        ApprovalStore.listPolicies scope false
-        |> Seq.filter (fun (policy: ApprovalPolicy) -> policy.Status = ApprovalPolicyStatus.Enabled)
-        |> Seq.filter (fun (policy: ApprovalPolicy) -> String.Equals(policy.Subject, approvalSubject, StringComparison.OrdinalIgnoreCase))
-        |> Seq.map policySnapshot
-        |> Seq.sortBy (fun policy -> policy.ApprovalPolicyId, policy.Version)
-        |> Seq.toList
+            let! policies = ApprovalStore.listPolicies scope false correlationId
+
+            return
+                policies
+                |> Seq.filter (fun (policy: ApprovalPolicy) -> policy.Status = ApprovalPolicyStatus.Enabled)
+                |> Seq.filter (fun (policy: ApprovalPolicy) -> String.Equals(policy.Subject, approvalSubject, StringComparison.OrdinalIgnoreCase))
+                |> Seq.map policySnapshot
+                |> Seq.sortBy (fun policy -> policy.ApprovalPolicyId, policy.Version)
+                |> Seq.toList
+
+        }
 
     /// Represents approval policy snapshot resolver used by Grace Server APIs and background services.
     type ApprovalPolicySnapshotResolver() =
         interface Grace.Actors.IApprovalPolicySnapshotResolver with
             /// Loads approval policies that apply to the promotion set before a promotion apply command is issued.
-            member _.GetCurrentApprovalPoliciesForPromotionApply(ownerId, organizationId, repositoryId, targetBranchId, _correlationId) =
-                matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId
-                |> Task.FromResult
+            member _.GetCurrentApprovalPoliciesForPromotionApply(ownerId, organizationId, repositoryId, targetBranchId, correlationId) =
+                matchingApprovalPolicies ownerId organizationId repositoryId targetBranchId correlationId
 
     /// Implements approval summary from request for the server request pipeline.
     let internal approvalSummaryFromRequest
@@ -291,12 +296,9 @@ module PromotionSet =
             Reason = Some "Approval policy is invalid for apply because RequiredResponder is blank or policy identity is invalid."
         }
 
-    /// Implements derive approval summary for the server request pipeline.
-    let internal deriveApprovalSummary (promotionSet: PromotionSetDto) correlationId =
+    /// Summarize the same policy snapshots used by Apply.
+    let internal summaryForPolicies matchingPolicies (promotionSet: PromotionSetDto) correlationId =
         task {
-            let matchingPolicies =
-                matchingApprovalPolicies promotionSet.OwnerId promotionSet.OrganizationId promotionSet.RepositoryId promotionSet.TargetBranchId
-
             match Grace.Actors.PromotionSet.selectApprovalPolicyOrInvalid promotionSet matchingPolicies with
             | Error(Grace.Actors.PromotionSet.InvalidMatchingApprovalPolicy policy) -> return invalidPolicyApprovalSummary promotionSet policy
             | Error(Grace.Actors.PromotionSet.MultipleMatchingApprovalPolicies _) -> return multiplePoliciesApprovalSummary promotionSet
@@ -559,7 +561,9 @@ module PromotionSet =
                             .enhance("Path", context.Request.Path.Value)
                         |> ignore
 
-                        if graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
+                        if graceError.Error = Grace.Actors.PromotionSet.PoliciesUnavailable then
+                            return! context |> returnResult StatusCodes.Status503ServiceUnavailable graceError
+                        elif graceError.Error = Grace.Actors.PromotionSet.OperationInProgress then
                             return! context |> returnResult StatusCodes.Status409Conflict graceError
                         else
                             return! context |> result400BadRequest graceError
@@ -655,7 +659,15 @@ module PromotionSet =
                 match inspection with
                 | Error message -> return! context |> result400BadRequest (GraceError.Create message correlationId)
                 | Ok page ->
-                    let! approvalSummary = deriveApprovalSummary promotionSet correlationId
+                    let! policies =
+                        matchingApprovalPolicies
+                            promotionSet.OwnerId
+                            promotionSet.OrganizationId
+                            promotionSet.RepositoryId
+                            promotionSet.TargetBranchId
+                            correlationId
+
+                    let! approvalSummary = summaryForPolicies policies promotionSet correlationId
                     let! stepsOutOfDate = tryReadStepsOutOfDate promotionSet correlationId
 
                     let graceReturnValue =

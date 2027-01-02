@@ -559,10 +559,20 @@ type PromotionSetSerializationTests() =
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
-                if kind <> typeof<IPromotionSetActor> || unbox<Guid> key <> id then
-                    failwith $"Unexpected grain {kind.Name} {key}"
+                if kind = typeof<IApprovalPoliciesActor> && unbox<Guid> key = repo then
+                    box (
+                        ActorTestHarness.dispatchProxy<IApprovalPoliciesActor>(fun methodInfo _ ->
+                            calls.Add methodInfo.Name
 
-                box actor)
+                            if methodInfo.Name <> "GetAll" then
+                                failwith methodInfo.Name
+
+                            box (Task.FromResult Array.empty<Grace.Types.Webhooks.ApprovalPolicy>))
+                    )
+                elif kind = typeof<IPromotionSetActor> && unbox<Guid> key = id then
+                    box actor
+                else
+                    failwith $"Unexpected grain {kind.Name} {key}")
 
         ActorTestHarness.withActorContext factory (fun () ->
             task {
@@ -703,6 +713,7 @@ type PromotionSetSerializationTests() =
                             let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetDto>>(body, Constants.JsonSerializerOptions)
                             Assert.That(result.ReturnValue.PromotionSetId, Is.EqualTo id)
                             Assert.That(result.ReturnValue.TargetBranchId, Is.EqualTo receiving)
+                            Assert.That(calls.ToArray(), Is.EqualTo [| "Get"; "GetAll" |])
                         else
                             let result = JsonSerializer.Deserialize<GraceReturnValue<PromotionSetEvent array>>(body, Constants.JsonSerializerOptions)
                             Assert.That(result.ReturnValue |> Array.map _.Event, Is.EqualTo [| created.Event |])
@@ -973,6 +984,9 @@ type PromotionSetSerializationTests() =
                         BinaryConflictRequiresManualOverride
                         ConflictsNotAllowedByPolicy step.StepId
                         ModelResolutionFailed step.StepId
+                        ModelApiKeyEnvVarMissing step.StepId
+                        ModelInputTooLong(step.StepId, 2)
+                        StoredVersionRequired step.StepId
                         ModelResolutionReturnedNoContent step.StepId
                         ModelResolutionReturnedNoProposal step.StepId
                         SavedProposalUnavailable step.StepId
@@ -1163,7 +1177,15 @@ type PromotionSetSerializationTests() =
                 let grainId = GrainId.Create(kind.Name, string key)
                 let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.)
 
-                if kind = typeof<IPromotionSetActor> && key = id then
+                if kind = typeof<IApprovalPoliciesActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IApprovalPoliciesActor>(fun methodInfo _ ->
+                            if methodInfo.Name <> "GetAll" then
+                                failwith methodInfo.Name
+
+                            box (Task.FromResult Array.empty<Grace.Types.Webhooks.ApprovalPolicy>))
+                    )
+                elif kind = typeof<IPromotionSetActor> && key = id then
                     box active
                 elif kind = typeof<IBranchActor> then
                     box (

@@ -40,11 +40,11 @@ class GetBranchVersionParameters(BaseModel):
     repository_name: Optional[StrictStr] = Field(default=None, alias="RepositoryName")
     branch_id: Optional[UUID] = Field(default=None, alias="BranchId")
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
-    sha256_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.", alias="Sha256Hash")
     reference_id: Optional[UUID] = Field(default=None, alias="ReferenceId")
+    sha256_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.", alias="Sha256Hash")
     blake3_hash: Optional[Annotated[str, Field(strict=True)]] = Field(default=None, description="Empty value or lowercase or uppercase 2- to 64-character BLAKE3 version hash prefix.", alias="Blake3Hash")
     include_deleted: Optional[StrictBool] = Field(default=None, description="Accepted for client compatibility; /branch/getVersion does not read it.", alias="IncludeDeleted")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "Sha256Hash", "ReferenceId", "Blake3Hash", "IncludeDeleted"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "ReferenceId", "Sha256Hash", "Blake3Hash", "IncludeDeleted"]
 
     @field_validator('sha256_hash')
     def sha256_hash_validate_regular_expression(cls, value):
@@ -133,8 +133,8 @@ class GetBranchVersionParameters(BaseModel):
             "RepositoryName": obj.get("RepositoryName"),
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
-            "Sha256Hash": obj.get("Sha256Hash"),
             "ReferenceId": obj.get("ReferenceId"),
+            "Sha256Hash": obj.get("Sha256Hash"),
             "Blake3Hash": obj.get("Blake3Hash"),
             "IncludeDeleted": obj.get("IncludeDeleted")
         })
