@@ -995,8 +995,9 @@ module PromotionSet =
 
     /// Decision 34R1A: a stored ApplyStarted at the tail of a Running set with computed steps is an Apply that stopped
     /// before it recorded Applied or ApplyFailed. Returns that Apply's correlation. An interrupted Recompute leaves its
-    /// steps Computing, so it never matches. A live Apply holds the grain's turn, so it is never seen here, and a write
-    /// with an unknown outcome retires the activation, so the events here are the stored ones.
+    /// steps Computing, so it never matches. A live Apply holds the grain's turn, so command validation never sees it, and
+    /// a write with an unknown outcome retires the activation before the next request, which reloads the stored events.
+    /// Later in that same turn the events may be stale, so a caller there must also check outcomeUnknown.
     let internal interruptedApply (events: seq<StoredPromotionSetEvent>) (dto: PromotionSetDto) =
         if
             dto.Status = PromotionSetStatus.Running
@@ -3568,11 +3569,12 @@ module PromotionSet =
             }
 
         /// Returns an Apply refusal. When it refuses a resumed Apply (Decision 34R1A), it first stores ApplyFailed, as an
-        /// uninterrupted Apply does when it fails after ApplyStarted, so the set leaves Running. Other refusals store nothing.
+        /// uninterrupted Apply does when it fails after ApplyStarted, so the set leaves Running. Other refusals store nothing,
+        /// and so does a refusal after a write in this turn has an unknown outcome: the next activation reloads the events.
         member private this.RefuseApply(refusal: GraceResult<string>, metadata: EventMetadata) =
             task {
                 match refusal with
-                | Error error when (interruptedApply state.State promotionSetDto).IsSome ->
+                | Error error when not outcomeUnknown && (interruptedApply state.State promotionSetDto).IsSome ->
                     match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed error.Error; Metadata = metadata } with
                     | Error failure -> return Error failure
                     | Ok _ -> return refusal

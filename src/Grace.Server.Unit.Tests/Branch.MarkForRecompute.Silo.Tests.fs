@@ -3124,9 +3124,17 @@ type BranchMarkForRecomputeSiloTests() =
 
     /// An Apply stops after its terminal Reference, and the receiving Branch advances before the retry. The resumed Apply
     /// rechecks the receiving Promotion and recomputes against the newer one (Decision 34D). It then starts again and
-    /// publishes a new terminal based on the newer Promotion; the old terminal stays only as history.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.StoppedApplyRecomputesAgainstANewerReceivingPromotion() =
+    /// publishes a new terminal based on the newer Promotion; the old terminal stays only as history. First, optionally, a
+    /// request older than the newer Promotion is refused and ends the stopped Apply with ApplyFailed. Or the recompute's
+    /// first write has an unknown outcome, and that turn writes nothing more: a lost write leaves the stopped Apply to resume,
+    /// and a lost reply leaves an interrupted Recompute, which RestartRecompute recovers rather than Apply.
+    [<TestCase("none");
+      TestCase("newer");
+      TestCase("lost write");
+      TestCase("lost reply");
+      Category(ActorTestHarness.InProcessGrains);
+      Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.StoppedApplyRecomputesAgainstANewerReceivingPromotion(first: string) =
         let fixture = Fixture.Create(ownerId, organizationId, start)
         fixture.Overlap <- true
 
@@ -3164,40 +3172,108 @@ type BranchMarkForRecomputeSiloTests() =
                     let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "retry"
                     let! reloaded = set.Get "reloaded"
                     Assert.That(reloaded.Status, Is.EqualTo(PromotionSetStatus.Running))
+                    let laterRequest label = { EventMetadata.New label "apply-reviewer" with Timestamp = later.CreatedAt.Plus(Duration.FromSeconds 1L) }
 
-                    let! retry =
-                        set.Handle
-                            (PromotionSetCommand.Apply([], Option.None))
-                            { EventMetadata.New "retry" "apply-reviewer" with Timestamp = later.CreatedAt.Plus(Duration.FromSeconds 1L) }
+                    /// The final Apply, against the newer Promotion: it recomputes, starts once and publishes a new terminal.
+                    let finishRetry () =
+                        task {
+                            let! retry = set.Handle (PromotionSetCommand.Apply([], Option.None)) (laterRequest "retry")
 
-                    match retry with
-                    | Error error -> Assert.Fail(error.Error)
-                    | Ok _ -> ()
+                            match retry with
+                            | Error error -> Assert.Fail(error.Error)
+                            | Ok _ -> ()
 
-                    let! final = set.Get "final"
-                    let applied = fixture.AppliedEvents() |> Seq.exactlyOne
+                            let! final = set.Get "final"
+                            let applied = fixture.AppliedEvents() |> Seq.exactlyOne
 
-                    let terminal =
-                        match applied.Event with
-                        | Applied id -> fixture.Stored |> Array.find (fun reference -> reference.ReferenceId = id)
-                        | other -> failwith $"Expected Applied, not {other}"
+                            let terminal =
+                                match applied.Event with
+                                | Applied id -> fixture.Stored |> Array.find (fun reference -> reference.ReferenceId = id)
+                                | other -> failwith $"Expected Applied, not {other}"
 
-                    let retried = fixture.StoredEvents |> Array.skip stoppedEvents.Length
+                            let retried = fixture.StoredEvents |> Array.skip stoppedEvents.Length
 
-                    Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
-                    Assert.That(final.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
-                    Assert.That(final.StepsComputationAttempt, Is.GreaterThan(before.StepsComputationAttempt))
-                    Assert.That(terminal.ReferenceId, Is.Not.EqualTo(stale.ReferenceId))
-                    Assert.That(terminal.Links, Does.Contain(ReferenceLinkType.BasedOn later.ReferenceId))
+                            Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                            Assert.That(final.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
+                            Assert.That(final.StepsComputationAttempt, Is.GreaterThan(before.StepsComputationAttempt))
+                            Assert.That(terminal.ReferenceId, Is.Not.EqualTo(stale.ReferenceId))
+                            Assert.That(terminal.Links, Does.Contain(ReferenceLinkType.BasedOn later.ReferenceId))
 
-                    Assert.That(retried |> Array.filter (fun e -> e = ApplyStarted) |> Array.length, Is.EqualTo(1), "The recomputed Apply starts once.")
+                            Assert.That(retried |> Array.filter (fun e -> e = ApplyStarted) |> Array.length, Is.EqualTo(1), "The recomputed Apply starts once.")
 
-                    Assert.That(Array.last retried, Is.EqualTo(Applied terminal.ReferenceId))
-                    let! branch = fixture.Branch("final").Get "final"
-                    let! latest = fixture.Branch("final-latest").GetLatestPromotion "final-latest"
-                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
-                    Assert.That(latest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
-                    TestContext.Out.WriteLine($"set={fixture.AppliedSetId} stale={stale.ReferenceId} later={later.ReferenceId} terminal={terminal.ReferenceId}")
+                            Assert.That(Array.last retried, Is.EqualTo(Applied terminal.ReferenceId))
+                            let! branch = fixture.Branch("final").Get "final"
+                            let! latest = fixture.Branch("final-latest").GetLatestPromotion "final-latest"
+                            Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                            Assert.That(latest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+
+                            TestContext.Out.WriteLine(
+                                $"first={first} set={fixture.AppliedSetId} stale={stale.ReferenceId} later={later.ReferenceId} terminal={terminal.ReferenceId}"
+                            )
+                        }
+
+                    match first with
+                    | "newer" ->
+                        let! refused = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "early" "apply-reviewer")
+
+                        let message =
+                            match refused with
+                            | Error error -> error.Error
+                            | Ok result -> failwith $"Expected a refusal, not {result.ReturnValue}"
+
+                        Assert.That(message, Does.Contain("newer than this request"))
+                        Assert.That(fixture.StoredEvents, Is.EqualTo(Array.append stoppedEvents [| ApplyFailed message |]))
+                        let! failed = set.Get "failed"
+                        Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                    | "lost write"
+                    | "lost reply" ->
+                        let attempts = ref 0
+
+                        fixture.Storage.BeforeWrite <-
+                            fun id ->
+                                if id = fixture.AppliedGrainId then
+                                    attempts.Value <- attempts.Value + 1
+
+                                    if first = "lost write" && attempts.Value = 1 then
+                                        invalidOp "The write never reached storage."
+
+                        if first = "lost reply" then
+                            fixture.Storage.AfterWrite <-
+                                fun id ->
+                                    if id = fixture.AppliedGrainId && attempts.Value = 1 then
+                                        invalidOp "The stored write's reply was lost."
+
+                        let! uncertain =
+                            task {
+                                try
+                                    let! result = set.Handle (PromotionSetCommand.Apply([], Option.None)) (laterRequest "uncertain")
+                                    return Result.isOk result
+                                with _ ->
+                                    return false
+                            }
+
+                        fixture.Storage.BeforeWrite <- ignore
+                        fixture.Storage.AfterWrite <- ignore
+                        Assert.That(uncertain, Is.False)
+                        Assert.That(attempts.Value, Is.EqualTo(1), "Nothing is written after a write with an unknown outcome.")
+                        let! still = set.Get "still"
+                        Assert.That(still.Status, Is.EqualTo(PromotionSetStatus.Running))
+
+                        if first = "lost write" then
+                            Assert.That(fixture.StoredEvents, Is.EqualTo(stoppedEvents))
+                        else
+                            let stored = fixture.StoredEvents
+                            Assert.That(stored.Length, Is.EqualTo(stoppedEvents.Length + 1))
+
+                            match Array.last stored with
+                            | RecomputeStarted _ -> ()
+                            | other -> Assert.Fail($"Expected RecomputeStarted, not {other}")
+
+                            Assert.That(still.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computing))
+                    | _ -> ()
+
+                    if first <> "lost reply" then
+                        do! finishRetry ()
                 }
         )
 
