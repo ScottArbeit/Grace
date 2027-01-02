@@ -18,6 +18,72 @@ open System.Text.Json.Nodes
 open System.Text.RegularExpressions
 open System.Threading.Tasks
 
+/// Checks a disposable working copy after its last Connect or Switch.
+module WorkingCopyTimestampChecks =
+    /// Read the persisted files independently of the CLI process, then edit two files before cleanup.
+    let verify (root: string) (repository: Guid) (paths: string list) sizePath timePath =
+        task {
+            let grace = Path.Combine(root, Constants.GraceConfigDirectory)
+            let db = Path.Combine(grace, Constants.GraceLocalStateDbFileName)
+            let! snapshot = Grace.CLI.LocalStateDb.readStatusSnapshotReadOnly db (Guid.Parse ownerId) (Guid.Parse organizationId) repository
+            let status = snapshot |> Result.defaultWith failwith
+
+            let times =
+                status.Index.Values
+                |> Seq.collect (fun directory -> directory.Files)
+                |> Seq.map (fun file -> string file.RelativePath, file.LastWriteTimeUtc)
+                |> dict
+
+            let path (relative: string) = Path.Combine(root, relative)
+
+            for relative in paths do
+                let disk = File.GetLastWriteTimeUtc(path relative)
+                // Grace forces a rehash when a coarse clock could hide a second write.
+                let expected = if disk.Ticks % 100_000L = 0L then disk.AddTicks 1L else disk
+                Assert.That(times[relative], Is.EqualTo(expected), relative)
+
+            let input: Grace.CLI.Services.WorkingTreeScanInput =
+                {
+                    RootDirectory = root
+                    GraceDirectory = grace
+                    GraceStatusFile = db
+                    DirectoryIgnoreEntries = Array.empty
+                    FileIgnoreEntries = Array.empty
+                    Libraries = Array.empty
+                }
+
+            /// Compare both scans to the same snapshot without updating the working copy.
+            let scan () =
+                task {
+                    let! result = Grace.CLI.Services.scanWorkingTreeForDifferencesReadOnly input status
+
+                    return
+                        result
+                        |> Result.defaultWith failwith
+                        |> Seq.map (fun item -> item.DifferenceType, string item.RelativePath)
+                        |> Seq.toArray
+                }
+
+            let! unchanged = scan ()
+            Assert.That(unchanged, Is.Empty)
+
+            let longer = path sizePath
+            let original = File.GetLastWriteTimeUtc longer
+            File.AppendAllText(longer, "!")
+            File.SetLastWriteTimeUtc(longer, original)
+            Assert.That(File.GetLastWriteTimeUtc longer, Is.EqualTo(original))
+
+            let edited = path timePath
+            let later = (File.GetLastWriteTimeUtc edited).AddSeconds 4.
+            let bytes = File.ReadAllBytes edited
+            bytes[0] <- bytes[0] ^^^ 1uy
+            File.WriteAllBytes(edited, bytes)
+            File.SetLastWriteTimeUtc(edited, later)
+            Assert.That(File.GetLastWriteTimeUtc edited, Is.GreaterThan(times[timePath]))
+            let! changed = scan ()
+            Assert.That(changed, Is.EquivalentTo([| DifferenceType.Change, sizePath; DifferenceType.Change, timePath |]))
+        }
+
 /// Groups the setup that issue 1161's hosted save-recovery tests share.
 module MissingDirectoryVersionRecoveryHelpers =
     /// The repository a test saved once through the CLI.
@@ -394,6 +460,43 @@ module MissingDirectoryVersionRecoveryHelpers =
             Console.Error.Flush()
         }
 
+/// Exercises the implicit Save through the public Annotate command.
+type AnnotateTimestampServerTests() =
+    /// Annotate must select the new Save and preserve each uploaded file's write time in local status.
+    [<Test; NonParallelizable>]
+    member _.AnnotateImplicitSavePreservesFileWriteTimes() =
+        MissingDirectoryVersionRecoveryHelpers.withSavedFilesAsync [ "edited.txt" ] (fun saved ->
+            task {
+                let repository = string saved.RepositoryId
+                let branch = string saved.BranchId
+                let! before = BranchServerTestHelpers.getBranchAsync repository branch
+                let first = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddTicks 1_234_567L
+                let paths = [ "edited.txt"; "added.txt" ]
+
+                for index, name in List.indexed paths do
+                    let path = Path.Combine(saved.RootDirectory, name)
+                    File.WriteAllText(path, $"annotate {name}")
+                    File.SetLastWriteTimeUtc(path, first.AddMinutes(float index))
+
+                let code, output =
+                    BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "branch"; "annotate"; "--path"; "edited.txt"; "--output"; "Json" |]
+
+                Assert.That(code, Is.Zero, output)
+                use document = JsonDocument.Parse(output)
+                let selected = document.RootElement.GetProperty("ReturnValue").GetProperty("TargetReferenceId").GetGuid()
+                let! after = BranchServerTestHelpers.getBranchAsync repository branch
+                Assert.That(selected, Is.Not.EqualTo(Guid.Empty))
+                Assert.That(selected, Is.Not.EqualTo(before.LatestSave.ReferenceId))
+                Assert.That(selected, Is.EqualTo(after.LatestSave.ReferenceId))
+                let! status = Grace.CLI.Services.readGraceStatusFile ()
+                Assert.That(status.RootDirectoryId, Is.EqualTo(after.LatestSave.DirectoryId))
+
+                for index, name in List.indexed paths do
+                    Assert.That(File.GetLastWriteTimeUtc(Path.Combine(saved.RootDirectory, name)), Is.EqualTo(first.AddMinutes(float index)), name)
+
+                do! WorkingCopyTimestampChecks.verify saved.RootDirectory saved.RepositoryId paths "added.txt" "edited.txt"
+            })
+
 /// Exercises Switch against saved versions on a disposable server.
 type NestedSwitchServerTests() =
     /// Use two Saves on the child for exact selectors and the parent for the Branch-name round trip.
@@ -494,6 +597,7 @@ type NestedSwitchServerTests() =
 
                 do! switch "--to-branch-name" parent.BranchName larger parentStatus saved.BranchId
                 do! switch "--to-branch-name" after.BranchName parentStatus larger childId
+                do! WorkingCopyTimestampChecks.verify saved.RootDirectory saved.RepositoryId (shared @ nested) "kept/shared/file.txt" "a/b/c/three.txt"
             })
 
 /// Issue 1161: a real CLI save against the hosted server recovers when the server is missing a DirectoryVersion the save

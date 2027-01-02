@@ -1097,6 +1097,8 @@ type ReferenceCliServer() =
                 for KeyValue(relativePath, content) in saved do
                     Assert.That(File.ReadAllText(Path.Combine(received, relativePath)), Is.EqualTo(content), relativePath)
 
+                let paths = saved.Keys |> Seq.map normalizeFilePath |> Seq.toList
+                do! WorkingCopyTimestampChecks.verify received (Guid.Parse repositoryId) paths "save-Json/file.txt" "commit-Silent/file.txt"
                 TestContext.Out.WriteLine($"[case] PASS a second working copy received all {saved.Count} files saved in quiet output modes")
             finally
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
