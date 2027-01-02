@@ -46,6 +46,45 @@ type PromotionSetConflictModelTypesTests() =
                 Assert.That(proposal.ShouldDelete, Is.False)
         }
 
+    /// Select OpenRouter only when its API key setting names an environment variable.
+    [<TestCase(null, false)>]
+    [<TestCase("", false)>]
+    [<TestCase("  \t", false)>]
+    [<TestCase("SYNTHETIC_KEY_NAME", true)>]
+    member _.OpenRouterRequiresApiKeyEnvVar(variableName: string, configured: bool) =
+        let settings = Dictionary<string, string>()
+        settings["Grace:PromotionSetModels:Provider"] <- "OpenRouter"
+        settings["Grace:PromotionSetModels:OpenRouter:Model"] <- "fake"
+
+        if not (isNull variableName) then
+            settings["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- variableName
+
+        let configuration = ConfigurationBuilder().AddInMemoryCollection(settings).Build()
+        let provider = createProvider configuration
+
+        if configured then
+            Assert.That(provider, Is.TypeOf<OpenRouterConflictResolutionModelProvider>())
+        else
+            Assert.That(provider, Is.TypeOf<NullConflictResolutionModelProvider>())
+            Assert.That((provider :?> NullConflictResolutionModelProvider).MissingApiKeyEnvVar, Is.True)
+
+    /// Naming the API key environment variable does not configure OpenRouter without a model.
+    [<TestCase(null)>]
+    [<TestCase("")>]
+    [<TestCase("  \t")>]
+    member _.OpenRouterRequiresModel(model: string) =
+        let settings = Dictionary<string, string>()
+        settings["Grace:PromotionSetModels:Provider"] <- "OpenRouter"
+        settings["Grace:PromotionSetModels:OpenRouter:ApiKeyEnvVar"] <- "SYNTHETIC_KEY_NAME"
+
+        if not (isNull model) then
+            settings["Grace:PromotionSetModels:OpenRouter:Model"] <- model
+
+        let configuration = ConfigurationBuilder().AddInMemoryCollection(settings).Build()
+        let provider = createProvider configuration
+        Assert.That(provider, Is.TypeOf<NullConflictResolutionModelProvider>())
+        Assert.That((provider :?> NullConflictResolutionModelProvider).MissingApiKeyEnvVar, Is.False)
+
     /// Verifies that create provider defaults to null provider when not configured.
     [<Test>]
     member _.CreateProviderDefaultsToNullProviderWhenNotConfigured() : Task =
@@ -99,42 +138,118 @@ type PromotionSetConflictModelTypesTests() =
                 Environment.SetEnvironmentVariable(apiKeyEnvVarName, previousApiKeyValue)
         }
 
-    /// Verifies that one version over the limit is an error that names the file, the version and its length, and says how to continue.
-    [<TestCase("base")>]
-    [<TestCase("ours")>]
-    [<TestCase("theirs")>]
-    member _.LengthCheckRefusesAnyVersionOverTheLimit(version: string) =
-        let tooLong = Some(String('x', 12001))
+    /// Inspect the actual outgoing JSON and simulate the provider accepting or refusing a complete prompt.
+    [<TestCase("accepted")>]
+    [<TestCase("error")>]
+    [<TestCase("exception")>]
+    [<TestCase("unrelated")>]
+    [<TestCase("malformed")>]
+    [<TestCase("embedded")>]
+    [<TestCase("plain")>]
+    [<TestCase("context")>]
+    [<TestCase("output")>]
+    [<TestCase("prompt-count")>]
+    [<TestCase("combined-count")>]
+    [<TestCase("messages-count")>]
+    [<TestCase("token-count")>]
+    [<TestCase("metadata-input")>]
+    [<TestCase("metadata-output")>]
+    [<TestCase("rate")>]
+    [<TestCase("plain-rate")>]
+    [<TestCase("mixed-budget")>]
+    [<TestCase("nested")>]
+    member _.ProviderDecidesInputLength(scenario: string) =
+        task {
+            let version name = String('x', 16000) + name + "\r\n  "
+            let request = { sampleRequest with BaseContent = Some(version "base"); OursContent = Some(version "ours"); TheirsContent = Some(version "theirs") }
+            let mutable compressionDisabled = false
+            let mutable prompt = ""
+            let refusal = """{"error":{"message":"Maximum context length exceeded for private.txt"}}"""
 
-        let request =
-            match version with
-            | "base" -> { sampleRequest with BaseContent = tooLong }
-            | "ours" -> { sampleRequest with OursContent = tooLong }
-            | _ -> { sampleRequest with TheirsContent = tooLong }
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(message, _) =
+                        task {
+                            let! payload = message.Content.ReadAsStringAsync()
+                            use json = JsonDocument.Parse(payload)
+                            prompt <- (json.RootElement.GetProperty("messages")[1]).GetProperty("content").GetString()
 
-        match tryGetLengthError request with
-        | None -> Assert.Fail("Expected a version over the limit to be refused.")
-        | Some errorText ->
-            Assert.That(errorText, Does.Contain(sampleRequest.FilePath))
-            Assert.That(errorText, Does.Contain($"{version} version"))
-            Assert.That(errorText, Does.Contain("12001"))
-            Assert.That(errorText, Does.Contain("override content"))
+                            compressionDisabled <-
+                                json.RootElement.EnumerateObject()
+                                |> Seq.exists (fun field ->
+                                    field.Name = "plugins"
+                                    && (field.Value.EnumerateArray()
+                                        |> Seq.exists (fun plugin ->
+                                            plugin.GetProperty("id").GetString() = "context-compression"
+                                            && not (plugin.GetProperty("enabled").GetBoolean()))))
 
-    /// Verifies that versions exactly at the limit pass the length check.
-    [<Test>]
-    member _.LengthCheckAcceptsVersionsAtTheLimit() =
-        let atLimit = Some(String('x', 12000))
-        let request = { sampleRequest with BaseContent = atLimit; OursContent = atLimit; TheirsContent = atLimit }
-        Assert.That(tryGetLengthError request, Is.EqualTo(None))
+                            let status, body =
+                                match scenario with
+                                | "accepted" ->
+                                    let content = JsonSerializer.Serialize({| proposedContent = version "merged"; shouldDelete = false; confidence = 0.95 |})
+                                    Net.HttpStatusCode.OK, JsonSerializer.Serialize({| choices = [| {| message = {| content = content |} |} |] |})
+                                | "error" -> Net.HttpStatusCode.BadRequest, refusal
+                                | "plain" -> Net.HttpStatusCode.BadRequest, "Input too long for private.txt"
+                                | "context" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"This model's maximum context length is 4096 tokens. You requested 4900 tokens in the messages."}}"""
+                                | "prompt-count"
+                                | "combined-count" ->
+                                    let count = if scenario = "prompt-count" then 150000 else 9000
 
-    /// Verifies that a version that doesn't exist passes the length check and doesn't hide another version that is over the limit.
-    [<Test>]
-    member _.LengthCheckHandlesAbsentVersions() =
-        let absent = { sampleRequest with BaseContent = None; OursContent = None; TheirsContent = None }
-        Assert.That(tryGetLengthError absent, Is.EqualTo(None))
+                                    let message =
+                                        $"This endpoint's maximum context length is 131072 tokens. However, you requested about 150000 tokens ({count} of text input)."
 
-        let onlyTheirs = { absent with TheirsContent = Some(String('x', 12001)) }
-        Assert.That((tryGetLengthError onlyTheirs).IsSome, Is.True)
+                                    Net.HttpStatusCode.BadRequest, JsonSerializer.Serialize({| error = {| message = message |} |})
+                                | "plain-rate" -> Net.HttpStatusCode.TooManyRequests, "Prompt exceeds the token limit"
+                                | "mixed-budget" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Maximum context length is 4096 tokens. You requested 5000 tokens (3000 of text input).","param":"messages","metadata":{"error_type":"context_length_exceeded"}}}"""
+                                | "messages-count" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"This model's maximum context length is 4096 tokens. However, your messages resulted in 4900 tokens."}}"""
+                                | "token-count" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."}}"""
+                                | "rate" -> Net.HttpStatusCode.TooManyRequests, """{"error":{"message":"Prompt exceeds the token limit per minute"}}"""
+                                | "metadata-input" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Invalid request","param":"input","metadata":{"error_type":"context_length_exceeded"}}}"""
+                                | "metadata-output" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Maximum context length exceeded","param":"max_tokens","metadata":{"error_type":"context_length_exceeded"}}}"""
+                                | "nested" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    JsonSerializer.Serialize({| error = {| message = "Upstream error"; metadata = {| raw = refusal |} |} |})
+                                | "output" -> Net.HttpStatusCode.BadRequest, """{"error":{"message":"Output exceeds the maximum context length."}}"""
+                                | "embedded" -> Net.HttpStatusCode.OK, refusal
+                                | "exception" -> raise (HttpRequestException("Input is too long for private.txt"))
+                                | "unrelated" -> Net.HttpStatusCode.BadRequest, """{"error":{"message":"Output too long for private.txt"}}"""
+                                | _ -> Net.HttpStatusCode.BadRequest, "private.txt"
+
+                            return new HttpResponseMessage(status, Content = new StringContent(body))
+                        }
+                }
+
+            use client = new HttpClient(handler)
+            let settings = { ApiBase = "https://example.invalid"; ApiKeyEnvVar = ""; Model = "fake"; RequestHeaders = None }
+            let provider = OpenRouterConflictResolutionModelProvider(settings, client, fun () -> "synthetic") :> IConflictResolutionModelProvider
+            let! result = provider.SuggestResolution request
+
+            for name in [ "base"; "ours"; "theirs" ] do
+                Assert.That(prompt.Contains(version name), Is.True, name)
+
+            match scenario, result with
+            | "accepted", Ok proposal ->
+                Assert.That(compressionDisabled, Is.True)
+                Assert.That(proposal.ProposedContent, Is.EqualTo(Some(version "merged")))
+            | ("error" | "embedded" | "exception" | "plain" | "context" | "prompt-count" | "messages-count" | "token-count" | "metadata-input" | "nested"),
+              Error message -> Assert.That(message, Is.EqualTo("Model input is too long."))
+            | ("unrelated" | "malformed" | "output" | "combined-count" | "metadata-output" | "rate" | "plain-rate" | "mixed-budget"), Error message ->
+                Assert.That(message, Is.Not.EqualTo("Model input is too long."))
+                Assert.That(message, Does.Not.Contain("private.txt"))
+            | _ -> Assert.Fail("Unexpected provider outcome.")
+        }
 
     /// Verifies that parse model response rejects missing confidence.
     [<Test>]

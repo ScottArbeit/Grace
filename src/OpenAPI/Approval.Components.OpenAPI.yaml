@@ -2,6 +2,7 @@ ApprovalPolicyParameters:
   allOf:
     - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CommonParameters'
     - type: object
+      required: [RepositoryId]
       properties:
         OwnerId:
           type: string
@@ -36,19 +37,9 @@ CreateApprovalPolicyParameters:
           example: promotion-set.apply
         RequiredResponder:
           type: string
-        NotificationUrl:
-          type: string
-          format: uri
-        NotificationUrlSafety:
-          $ref: '#/OutboundUrlSafety'
-        AcknowledgeUnsafeLocalDevelopment:
-          type: boolean
-          default: false
         TimeoutSeconds:
           type: integer
           nullable: true
-        OnTimeout:
-          $ref: '#/ApprovalTimeoutAction'
 UpdateApprovalPolicyParameters:
   $ref: '#/CreateApprovalPolicyParameters'
 ListApprovalPoliciesParameters:
@@ -128,11 +119,6 @@ OutboundUrlSafety:
   enum:
     - publicHttps
     - localUnsafeDevOnly
-ApprovalTimeoutAction:
-  type: string
-  enum:
-    - reject
-    - expire
 ApprovalPolicyStatus:
   type: string
   enum:
@@ -145,9 +131,6 @@ ApprovalRequestStatus:
     - pending
     - approved
     - rejected
-    - expired
-    - cancelled
-    - superseded
 ApprovalDecision:
   type: string
   enum:
@@ -160,7 +143,6 @@ PromotionSetApprovalState:
     - pending
     - approved
     - rejected
-    - expired
     - stale
 ScopedOutboundUrl:
   type: object
@@ -217,14 +199,9 @@ ApprovalPolicy:
       $ref: '#/ApprovalScope'
     RequiredResponder:
       type: string
-    NotificationUrl:
-      $ref: '#/ScopedOutboundUrl'
-      nullable: true
     TimeoutSeconds:
       type: integer
       nullable: true
-    OnTimeout:
-      $ref: '#/ApprovalTimeoutAction'
     Status:
       $ref: '#/ApprovalPolicyStatus'
     CreatedBy:
@@ -281,10 +258,6 @@ ApprovalRequest:
       nullable: true
     UpdatedAt:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
-      nullable: true
-    SupersededByApprovalRequestId:
-      type: string
-      format: uuid
       nullable: true
 ApprovalPolicyResponse:
   description: OK

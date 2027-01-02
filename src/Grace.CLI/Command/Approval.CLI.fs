@@ -23,11 +23,7 @@ module ApprovalCommand =
         let policyId =
             new Option<string>(
                 "--policy",
-                [|
-                    "--policy-id"
-                    "--approval-policy"
-                    "--approval-policy-id"
-                |],
+                [| "--policy-id"; "--approval-policy"; "--approval-policy-id" |],
                 Required = true,
                 Description = "The approval policy ID <Guid>.",
                 Arity = ArgumentArity.ExactlyOne
@@ -36,11 +32,7 @@ module ApprovalCommand =
         let requestId =
             new Option<string>(
                 "--request",
-                [|
-                    "--request-id"
-                    "--approval-request"
-                    "--approval-request-id"
-                |],
+                [| "--request-id"; "--approval-request"; "--approval-request-id" |],
                 Required = true,
                 Description = "The approval request ID <Guid>.",
                 Arity = ArgumentArity.ExactlyOne
@@ -66,21 +58,6 @@ module ApprovalCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let notificationUrl =
-            new Option<string>("--notification-url", Required = false, Description = "Optional approval notification URL.", Arity = ArgumentArity.ExactlyOne)
-
-        let allowUnsafeLocal =
-            new Option<bool>(
-                "--allow-unsafe-local-development",
-                [|
-                    "--acknowledge-unsafe-local-development"
-                |],
-                Required = false,
-                Description = "Allow unsafe local-development notification URLs.",
-                Arity = ArgumentArity.ZeroOrOne,
-                DefaultValueFactory = (fun _ -> false)
-            )
-
         let timeoutSeconds =
             new Option<int>(
                 "--timeout-seconds",
@@ -88,15 +65,6 @@ module ApprovalCommand =
                 Description = "Optional approval timeout in seconds.",
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> 0)
-            )
-
-        let onTimeout =
-            new Option<ApprovalTimeoutAction>(
-                "--on-timeout",
-                Required = false,
-                Description = "Action when approval times out.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> ApprovalTimeoutAction.Reject)
             )
 
         let includeDeleted =
@@ -210,13 +178,6 @@ module ApprovalCommand =
         let value = parseResult.GetValue(Options.targetBranchId)
         if value = BranchId.Empty then String.Empty else value.ToString()
 
-    /// Coordinates url safety behavior for this CLI command path.
-    let private urlSafety allowUnsafe =
-        if allowUnsafe then
-            OutboundUrlSafety.LocalUnsafeDevOnly
-        else
-            OutboundUrlSafety.PublicHttps
-
     /// Coordinates nullable timeout behavior for this CLI command path.
     let private nullableTimeout seconds = if seconds <= 0 then Nullable<int>() else Nullable<int>(seconds)
 
@@ -247,10 +208,7 @@ module ApprovalCommand =
 
     /// Renders approval summary results only when the selected output mode includes human-readable console text.
     let internal renderApprovalSummary (parseResult: ParseResult) (summary: PromotionSetApprovalSummary) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -276,12 +234,7 @@ module ApprovalCommand =
             )
             |> ignore
 
-            table.AddRow(
-                "RequiredResponder",
-                summary.RequiredResponder
-                |> Option.defaultValue "-"
-                |> Markup.Escape
-            )
+            table.AddRow("RequiredResponder", summary.RequiredResponder |> Option.defaultValue "-" |> Markup.Escape)
             |> ignore
 
             table.AddRow(
@@ -302,12 +255,7 @@ module ApprovalCommand =
             )
             |> ignore
 
-            table.AddRow(
-                "Reason",
-                summary.Reason
-                |> Option.defaultValue "-"
-                |> Markup.Escape
-            )
+            table.AddRow("Reason", summary.Reason |> Option.defaultValue "-" |> Markup.Escape)
             |> ignore
 
             match summary.ApprovalRequestId with
@@ -320,19 +268,13 @@ module ApprovalCommand =
 
     /// Renders pending approval results only when the selected output mode includes human-readable console text.
     let internal renderPendingApproval (parseResult: ParseResult) (summary: PromotionSetApprovalSummary) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             AnsiConsole.MarkupLine("[yellow]Promotion set apply is waiting for approval.[/]")
             renderApprovalSummary parseResult summary
 
     /// Renders approval policy results only when the selected output mode includes human-readable console text.
     let internal renderApprovalPolicy (parseResult: ParseResult) (policy: ApprovalPolicy) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -340,11 +282,9 @@ module ApprovalCommand =
             table.AddRow("ApprovalPolicyId", Markup.Escape(policy.ApprovalPolicyId.ToString()))
             |> ignore
 
-            table.AddRow("Name", Markup.Escape(policy.Name))
-            |> ignore
+            table.AddRow("Name", Markup.Escape(policy.Name)) |> ignore
 
-            table.AddRow("Subject", Markup.Escape(policy.Subject))
-            |> ignore
+            table.AddRow("Subject", Markup.Escape(policy.Subject)) |> ignore
 
             table.AddRow("RequiredResponder", Markup.Escape(policy.RequiredResponder))
             |> ignore
@@ -352,22 +292,14 @@ module ApprovalCommand =
             table.AddRow("Status", Markup.Escape(getDiscriminatedUnionCaseName policy.Status))
             |> ignore
 
-            table.AddRow(
-                "TimeoutSeconds",
-                policy.TimeoutSeconds
-                |> Option.map string
-                |> Option.defaultValue "-"
-            )
+            table.AddRow("TimeoutSeconds", policy.TimeoutSeconds |> Option.map string |> Option.defaultValue "-")
             |> ignore
 
             AnsiConsole.Write(table)
 
     /// Renders approval policies results only when the selected output mode includes human-readable console text.
     let internal renderApprovalPolicies (parseResult: ParseResult) (policies: ApprovalPolicy seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("ApprovalPolicyId") |> ignore
             table.AddColumn("Name") |> ignore
@@ -390,10 +322,7 @@ module ApprovalCommand =
 
     /// Renders approval request results only when the selected output mode includes human-readable console text.
     let internal renderApprovalRequest (parseResult: ParseResult) (request: ApprovalRequest) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("Field") |> ignore
             table.AddColumn("Value") |> ignore
@@ -404,8 +333,7 @@ module ApprovalCommand =
             table.AddRow("ApprovalPolicyId", Markup.Escape(request.ApprovalPolicyId.ToString()))
             |> ignore
 
-            table.AddRow("Subject", Markup.Escape(request.Subject))
-            |> ignore
+            table.AddRow("Subject", Markup.Escape(request.Subject)) |> ignore
 
             table.AddRow("RequiredResponder", Markup.Escape(request.RequiredResponder))
             |> ignore
@@ -426,10 +354,7 @@ module ApprovalCommand =
 
     /// Renders approval requests results only when the selected output mode includes human-readable console text.
     let internal renderApprovalRequests (parseResult: ParseResult) (requests: ApprovalRequest seq) =
-        if
-            not (parseResult |> json)
-            && not (parseResult |> silent)
-        then
+        if not (parseResult |> json) && not (parseResult |> silent) then
             let table = Table(Border = TableBorder.Rounded)
             table.AddColumn("ApprovalRequestId") |> ignore
             table.AddColumn("Policy") |> ignore
@@ -464,50 +389,28 @@ module ApprovalCommand =
                     render returnValue.ReturnValue
                     return Ok returnValue
                 | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" String.Empty)
+            with ex ->
+                return Error(GraceError.Create $"{ExceptionResponse.Create ex}" String.Empty)
         }
 
     /// Copies parsed CLI values into the policy parameter object passed to the handler.
     let private createPolicyParameters (parseResult: ParseResult) =
-        let allowUnsafe = parseResult.GetValue(Options.allowUnsafeLocal)
-
         let parameters = Grace.Shared.Parameters.Approval.CreateApprovalPolicyParameters()
         parameters.ApprovalPolicyId <- Guid.NewGuid().ToString()
         parameters.Name <- parseResult.GetValue(Options.name)
         parameters.Subject <- parseResult.GetValue(Options.subject)
         parameters.RequiredResponder <- parseResult.GetValue(Options.requiredResponder)
-
-        parameters.NotificationUrl <-
-            parseResult.GetValue(Options.notificationUrl)
-            |> Option.ofObj
-            |> Option.defaultValue String.Empty
-
-        parameters.NotificationUrlSafety <- urlSafety allowUnsafe
-        parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
         parameters.TimeoutSeconds <- nullableTimeout (parseResult.GetValue(Options.timeoutSeconds))
-        parameters.OnTimeout <- parseResult.GetValue(Options.onTimeout)
         parameters
 
     /// Carries the parsed values consumed by the update policy command handler.
     let private updatePolicyParameters (parseResult: ParseResult) =
-        let allowUnsafe = parseResult.GetValue(Options.allowUnsafeLocal)
-
         let parameters = Grace.Shared.Parameters.Approval.UpdateApprovalPolicyParameters()
         parameters.ApprovalPolicyId <- parseResult.GetValue(Options.policyId)
         parameters.Name <- parseResult.GetValue(Options.name)
         parameters.Subject <- parseResult.GetValue(Options.subject)
         parameters.RequiredResponder <- parseResult.GetValue(Options.requiredResponder)
-
-        parameters.NotificationUrl <-
-            parseResult.GetValue(Options.notificationUrl)
-            |> Option.ofObj
-            |> Option.defaultValue String.Empty
-
-        parameters.NotificationUrlSafety <- urlSafety allowUnsafe
-        parameters.AcknowledgeUnsafeLocalDevelopment <- allowUnsafe
         parameters.TimeoutSeconds <- nullableTimeout (parseResult.GetValue(Options.timeoutSeconds))
-        parameters.OnTimeout <- parseResult.GetValue(Options.onTimeout)
         parameters
 
     /// Routes the create policy command from parsed options through validation, the SDK call, and result rendering.
@@ -667,7 +570,7 @@ module ApprovalCommand =
                 | _ -> do! Task.Delay(TimeSpan.FromSeconds(float pollSeconds))
 
             match lastResult with
-            | Some (Ok returnValue) when not returnValue.ReturnValue.Status.IsTerminal ->
+            | Some(Ok returnValue) when not returnValue.ReturnValue.Status.IsTerminal ->
                 return
                     Error(
                         GraceError.Create
@@ -708,17 +611,19 @@ module ApprovalCommand =
             |> addOption Options.targetBranchId
 
         let approvalCommand = new Command("approval", Description = "Manage approval policies and approval requests.")
-        let policyCommand = new Command("policy", Description = "Manage approval policies.")
+
+        let policyCommand =
+            new Command(
+                "policy",
+                Description = "Manage approval policies in the configured Repository or specify --repository-id. A Repository name alone is insufficient."
+            )
 
         let createPolicyCommand =
             new Command("create", Description = "Create an approval policy.")
             |> addOption Options.name
             |> addOption Options.subject
             |> addOption Options.requiredResponder
-            |> addOption Options.notificationUrl
-            |> addOption Options.allowUnsafeLocal
             |> addOption Options.timeoutSeconds
-            |> addOption Options.onTimeout
             |> addCommonOptions
 
         createPolicyCommand.Action <- action createPolicyHandler
@@ -746,10 +651,7 @@ module ApprovalCommand =
             |> addOption Options.name
             |> addOption Options.subject
             |> addOption Options.requiredResponder
-            |> addOption Options.notificationUrl
-            |> addOption Options.allowUnsafeLocal
             |> addOption Options.timeoutSeconds
-            |> addOption Options.onTimeout
             |> addCommonOptions
 
         updatePolicyCommand.Action <- action updatePolicyHandler
@@ -804,6 +706,18 @@ module ApprovalCommand =
 
         evaluatePolicyCommand.Action <- action evaluatePolicyHandler
         policyCommand.Subcommands.Add(evaluatePolicyCommand)
+
+        // An explicit name suppresses the configured ID during normalization.
+        for command in policyCommand.Subcommands do
+            command.Validators.Add(fun result ->
+                let name = result.GetResult(Options.repositoryName)
+                let id = result.GetResult(Options.repositoryId)
+
+                if not (isNull id) && not id.Implicit then
+                    if id.GetValueOrDefault<RepositoryId>() = RepositoryId.Empty then
+                        result.AddError("Approval policies require a non-empty --repository-id.")
+                elif not (isNull name) && not name.Implicit then
+                    result.AddError("Specify --repository-id with --repository-name or omit both to use the configured Repository."))
 
         approvalCommand.Subcommands.Add(policyCommand)
 

@@ -2979,7 +2979,7 @@ module HelpDoesNotReadConfigTests =
     [<TestCase("", "commit|-m|-h|--help", 0)>]
     [<TestCase("-m", "commit|@|-h|-h", 0)>]
     [<TestCase("--help", "commit|@", 0)>]
-    [<TestCase("", "repository|set-record-saves|--record-saves|--help", 1)>]
+    [<TestCase("", "repository|set-allows-large-files|--allows-large-files|--help", 1)>]
     [<TestCase("", "branch|get-commits|--max-count|--help", 1)>]
     [<TestCase("", "commit|-m|-h|--bogus", 1)>]
     let ``a request for help never runs the command`` (contents: string) (typed: string) (expectedExitCode: int) =
@@ -4410,6 +4410,21 @@ module RootHelpGroupingTests =
             ]
 
         Assert.That(mismatches, Is.Empty, String.Join(Environment.NewLine, mismatches))
+
+    /// Check each option's own rendered description, including wrapped continuation lines.
+    [<Test>]
+    let ``branch create help explains the default for both parent options`` () =
+        let exitCode, output = runWithCapturedOutput [| "branch"; "create"; "--help" |]
+        Assert.That(exitCode, Is.Zero, output)
+        let options = Regex.Split(output, @"(?m)^[ \t]+(?=(?:-\w, )?--)")
+
+        for flag in [ "--parent-branch-name"; "--parent-branch-id" ] do
+            let option =
+                options
+                |> Array.find (fun text -> text.StartsWith(flag, StringComparison.Ordinal))
+
+            let description = Regex.Replace(option, @"\s+", " ")
+            Assert.That(description, Does.Contain("current Branch if it accepts Promotions").And.Contain("otherwise its parent"), flag)
 
     /// Verifies that work item help exposes only the explicit status mutation verb in its update group.
     [<Test>]

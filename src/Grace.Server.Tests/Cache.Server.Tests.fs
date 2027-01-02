@@ -35,7 +35,8 @@ type ForwardedRequest = { Method: string; Path: string; Status: int; ResponseByt
 /// Forwards loopback HTTP to one upstream and records every request, so the Connect tracer can count what each hop
 /// sent. `rewrite` changes JSON and download URI response bodies; the tracer uses it to send object-storage URIs through another
 /// counting proxy, so every ZIP byte read from object storage is counted against the process that read it.
-type CountingProxy(upstream: Uri, rewrite: string -> string) =
+type CountingProxy(upstream: Uri, rewrite: string -> string, ?expectedDownloadReference: Guid) =
+    let downloadMatches = ConcurrentQueue<bool>()
     let mutable beforeRequest: string -> Task<unit> = fun _ -> Task.FromResult()
     let client = new HttpClient(new SocketsHttpHandler(AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None), true)
     let requests = ConcurrentQueue<ForwardedRequest>()
@@ -111,7 +112,15 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
             if context.Request.Method <> "GET" && context.Request.Method <> "HEAD" then
                 use buffer = new MemoryStream()
                 do! context.Request.Body.CopyToAsync(buffer)
-                request.Content <- new ByteArrayContent(buffer.ToArray())
+                let bytes = buffer.ToArray()
+                request.Content <- new ByteArrayContent(bytes)
+
+                // Compare only the download ID. Never retain the body or authentication headers.
+                match expectedDownloadReference with
+                | Some expected when context.Request.Path.Value.Equals("/storage/getDownloadUri", StringComparison.OrdinalIgnoreCase) ->
+                    use json = JsonDocument.Parse(ReadOnlyMemory<byte>(bytes))
+                    downloadMatches.Enqueue(json.RootElement.GetProperty("ReferenceId").GetGuid() = expected)
+                | _ -> ()
 
             copyRequestHeaders context request
             do! beforeRequest (string context.Request.Path)
@@ -191,7 +200,12 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
         with set callback = beforeRequest <- callback
 
     /// Forgets the recorded requests, so the next measurement starts from zero.
-    member _.Clear() = requests.Clear()
+    member _.Clear() =
+        requests.Clear()
+        downloadMatches.Clear()
+
+    /// One comparison per download request when the caller supplied an expected ReferenceId.
+    member _.DownloadMatches = downloadMatches.ToArray()
 
     interface IDisposable with
         member _.Dispose() =
@@ -963,6 +977,13 @@ type CacheServerIntegrationTests() =
                                 cacheArguments
 
                         let! elapsed = requireGrace cacheUri token cliServer.Authority workingDirectory arguments
+
+                        let catalogReads =
+                            cliServer.Requests
+                            |> Array.filter (fun request -> request.Path.Equals("/libraries/catalog/get", StringComparison.OrdinalIgnoreCase))
+
+                        Assert.That(catalogReads, Has.Length.EqualTo(1), $"{mode}: Connect reads the Library catalog once.")
+
                         let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
                         let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
 
@@ -990,7 +1011,7 @@ type CacheServerIntegrationTests() =
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
 
-                Assert.That([ direct.CliServerRequests; cold.CliServerRequests; warm.CliServerRequests ], Is.EqualTo([ 7; 7; 7 ]))
+                Assert.That([ direct.CliServerRequests; cold.CliServerRequests; warm.CliServerRequests ], Is.EqualTo([ 8; 8; 8 ]))
 
                 let row (measurement: ConnectMeasurement) =
                     let downloads = measurement.CliZipDownloads + measurement.CacheZipDownloads

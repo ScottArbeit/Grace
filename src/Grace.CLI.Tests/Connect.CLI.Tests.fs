@@ -867,7 +867,13 @@ module ConnectTests =
 
     /// Serves one Repository with the named files from loopback, so Connect runs its real SDK calls, downloads and working-directory update offline.
     /// `refuse` receives each route with its request count, including this request, and can return a failure for it.
-    let private withConnectServerFor fileNames filtered (refuse: string -> int -> (HttpStatusCode * GraceError) option) (action: ConnectServer -> unit) =
+    let private withRepositoryServer
+        repositoryId
+        fileNames
+        filtered
+        (refuse: string -> int -> (HttpStatusCode * GraceError) option)
+        (action: ConnectServer -> unit)
+        =
         let bytes = Encoding.UTF8.GetBytes "permitted bytes"
 
         let file path =
@@ -898,7 +904,7 @@ module ConnectTests =
             { Grace.Types.Repository.RepositoryDto.Default with
                 OwnerId = owner.OwnerId
                 OrganizationId = organization.OrganizationId
-                RepositoryId = Guid.NewGuid()
+                RepositoryId = repositoryId
                 RepositoryName = "reader"
                 DefaultBranchName = "main"
                 ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
@@ -993,6 +999,10 @@ module ConnectTests =
                                 | "/owner/get" -> envelope owner
                                 | "/organization/get" -> envelope organization
                                 | "/repository/get" -> envelope repository
+                                | "/libraries/catalog/get" ->
+                                    envelope (
+                                        Grace.Types.Library.LibraryCatalogDto.CreateInitial(repository.RepositoryId, NodaTime.Instant.MinValue, "loopback")
+                                    )
                                 | "/branch/get" -> envelope { BranchDto.Default with BranchId = view.Boundary.BranchId; BranchName = view.BranchName }
                                 | "/branch/getconnect" -> envelope view
                                 | "/directory/getdirectoryversionsrecursive" ->
@@ -1032,6 +1042,9 @@ module ConnectTests =
             SqliteConnection.ClearAllPools()
             stop.Cancel()
             server.GetAwaiter().GetResult()
+
+    /// Give a fresh Connect its own Repository, while status can use the Repository already configured on disk.
+    let private withConnectServerFor fileNames filtered refuse action = withRepositoryServer (Guid.NewGuid()) fileNames filtered refuse action
 
     /// Serves a Repository with two files, which is enough for every test that does not interrupt an update.
     let private withConnectServer filtered refuse action = withConnectServerFor [| "one.bin"; "two.bin" |] filtered refuse action
@@ -1787,20 +1800,23 @@ module ConnectTests =
 
                 let status () = runWithCapturedOutput [| "--output"; "Json"; "status" |]
 
-                let exitCode, output = status ()
-
                 if finished then
-                    Assert.That(exitCode, Is.Zero, output)
-                    Assert.That(output, Does.Contain "No differences")
+                    // Only a completed Connect reaches the working-tree scan and needs a Library catalog.
+                    withRepositoryServer configuration.RepositoryId [| "selected.txt" |] true (fun _ _ -> None) (fun server ->
+                        let exitCode, output = status ()
+                        Assert.That(exitCode, Is.Zero, output)
+                        Assert.That(output, Does.Contain "No differences")
+                        Assert.That(server.Count "/libraries/catalog/get", Is.EqualTo 1)
 
-                    if stopAt = "MarkerCleanup" then
-                        // The marker is still there, so only the sidecar shows that Connect finished once the database is lost.
-                        SqliteConnection.ClearAllPools()
-                        File.Delete configuration.GraceStatusFile
-                        let afterLoss, listing = status ()
-                        Assert.That(afterLoss, Is.Zero, listing)
-                        Assert.That(listing, Does.Not.Contain "did not finish")
+                        if stopAt = "MarkerCleanup" then
+                            // The marker is still there, so only the sidecar shows that Connect finished once the database is lost.
+                            SqliteConnection.ClearAllPools()
+                            File.Delete configuration.GraceStatusFile
+                            let afterLoss, listing = status ()
+                            Assert.That(afterLoss, Is.Zero, listing)
+                            Assert.That(listing, Does.Not.Contain "did not finish"))
                 else
+                    let exitCode, output = status ()
                     Assert.That(exitCode, Is.Not.Zero, output)
                     Assert.That(output, Does.Contain "Connect did not finish")
 

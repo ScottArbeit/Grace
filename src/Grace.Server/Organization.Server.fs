@@ -89,6 +89,8 @@ module Organization =
                                 |> ignore
 
                                 return! context |> CreatorScopeAdminGrant.postSuccessFailureResult failure
+                        | Error graceError when graceError.Error = QueryUnavailableMessage ->
+                            return! returnResult StatusCodes.Status503ServiceUnavailable graceError context
                         | Error graceError ->
                             graceError
                                 .enhance(parameterDictionary)
@@ -147,7 +149,10 @@ module Organization =
                             .enhance("Error", errorMessage)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? QueryUnavailableException as ex ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+            | ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Organization.Server.processCommand. CorrelationId: {correlationId}.",
@@ -221,7 +226,10 @@ module Organization =
                             .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with ex ->
+            with
+            | :? System.InvalidOperationException as ex when ex.Message = QueryUnavailableMessage ->
+                return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create QueryUnavailableMessage correlationId) context
+            | ex ->
                 let graceError =
                     (GraceError.Create $"{ExceptionResponse.Create ex}" correlationId)
                         .enhance(parameterDictionary)
@@ -229,7 +237,10 @@ module Organization =
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                let! response = context |> result500ServerError graceError
+                let route = Middleware.ValidateIdsDecisions.endpointPath (context.GetEndpoint()) "/organization"
+                do! logRequestFailure context route (ex.GetType().Name)
+                return response
         }
 
     /// Generic processor for Organization queries that answer with the query's result wrapped in a GraceReturnValue.
@@ -416,9 +427,12 @@ module Organization =
                     // The documented answer is the RepositoryId -> RepositoryName map itself.
                     return! processRawQuery context parameters validations 1 query
                 with ex ->
-                    return!
+                    let! response =
                         context
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
+
+                    do! logRequestFailure context "/organization/listRepositories" (ex.GetType().Name)
+                    return response
             }
 
     /// Delete an organization.
@@ -492,13 +506,13 @@ module Organization =
 
                     return result
                 with ex ->
-                    let duration_ms = getDurationRightAligned_ms startTime
-
                     let graceError =
                         (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance("Path", context.Request.Path.Value)
 
-                    return! context |> result500ServerError graceError
+                    let! response = context |> result500ServerError graceError
+                    do! logRequestFailure context "/organization/get" (ex.GetType().Name)
+                    return response
             }

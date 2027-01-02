@@ -335,11 +335,14 @@ module Utilities =
             innerException: string
         }
 
-        /// Returns the display representation for this value.
+        /// Omit the inner label for both null and the string "null" stored by Create.
         override this.ToString() =
+            let outer = $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}"
+
             match this.innerException with
-            | null -> $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}"
-            | innerEx -> $"Exception: {this.``exception``}{Environment.NewLine}{Environment.NewLine}Inner exception: {this.innerException}{Environment.NewLine}"
+            | null
+            | "null" -> outer
+            | inner -> $"{outer}Inner exception: {inner}{Environment.NewLine}"
 
         /// Builds an ExceptionResponse instance from an Exception-based instance from the validated inputs used by this contract.
         static member Create(ex: Exception) =
@@ -414,7 +417,7 @@ module Utilities =
 
     /// Gets a value for the Content-Type HTTP header for storing a file.
     ///
-    /// If the file extension is found in the MimeTypes package, we'll use the content type from there.
+    /// If the file extension is found in the MimeTypeMapOfficial package, we'll use the content type from there.
     /// If it's not, and the file is binary, we'll use "application/octet-stream", otherwise we'll use "application/text".
     let getContentType (fileInfo: FileInfo) isBinary =
         let mutable mimeType = String.Empty

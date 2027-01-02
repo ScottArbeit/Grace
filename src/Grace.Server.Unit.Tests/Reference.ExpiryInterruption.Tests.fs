@@ -86,7 +86,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     /// The Save or Checkpoint was created on a Private Branch, so it can still be revealed.
     let createdMetadata =
         let created = metadata "reference-created"
-        created.Properties[ "InheritedVisibility" ] <- "Private"
+        created.Properties["InheritedVisibility"] <- "Private"
         created
 
     let created: ReferenceEvent =
@@ -116,7 +116,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
             [
                 {
                     Event =
-                        RepositoryEventType.Created(
+                        RepositoryEventType.Initialized(
                             RepositoryName "expiry-interruption",
                             repositoryId,
                             ownerId,
@@ -301,9 +301,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
 
             ActorTestHarness.attachGrain grain (grainId grainType key) factory.Value (fun () -> activations.Remove((grainType, key)) |> ignore)
 
-            (grain.OnActivateAsync CancellationToken.None)
-                .GetAwaiter()
-                .GetResult()
+            (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
             let activation = grain, SimulatedGrainTurns($"{grainType}/{key:N}", TimeSpan.FromSeconds 5.0)
             activations[(grainType, key)] <- activation
@@ -311,7 +309,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
 
     /// Records each call to a grain reference.
     let recorded name (target: 'Actor) =
-        ActorTestHarness.dispatchProxy<'Actor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<'Actor>(fun methodInfo arguments ->
             if methodInfo.Name <> "get_GrainContext" then
                 operations.Enqueue $"{name}.{methodInfo.Name}"
 
@@ -322,9 +320,9 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
         let gated = ActorTestHarness.turnGated<IGatedRepositoryActor> turns (grainId "repository" repositoryId) grain
         let repository = box grain :?> IRepositoryActor
 
-        ActorTestHarness.dispatchProxy<IGatedRepositoryActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IGatedRepositoryActor>(fun methodInfo arguments ->
             let request =
-                ActorTestHarness.dispatchProxy<Orleans.Serialization.Invocation.IInvokable> (fun requestMember _ ->
+                ActorTestHarness.dispatchProxy<Orleans.Serialization.Invocation.IInvokable>(fun requestMember _ ->
                     match requestMember.Name with
                     | "GetInterfaceType" -> box methodInfo.DeclaringType
                     | "GetMethod" -> box methodInfo
@@ -336,8 +334,10 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
                 else
                     gated
 
-            if methodInfo.Name = nameof repository.GetExpiryHold
-               && beforeExpiryCheck.Value.IsSome then
+            if
+                methodInfo.Name = nameof repository.GetExpiryHold
+                && beforeExpiryCheck.Value.IsSome
+            then
                 box (
                     task {
                         do! runOnce beforeExpiryCheck
@@ -351,7 +351,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     let mutable directoryVersionTurns: SimulatedGrainTurns option = None
 
     let branch =
-        ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
             match methodInfo.Name with
             | "MarkForRecompute" ->
                 interrupt "branch"
@@ -369,28 +369,24 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
 
                     let grain, turns = activation "reminder" key (fun () -> Grace.Actors.Reminder.ReminderActor((reminderDocument key).Activate()))
                     box (recorded "Reminder" (ActorTestHarness.turnGated<IGatedReminderActor> turns (grainId "reminder" key) grain))
-                elif grainInterface = typeof<IReferenceActor>
-                     && key = referenceId then
+                elif grainInterface = typeof<IReferenceActor> && key = referenceId then
                     let grain, turns =
                         activation "reference" key (fun () -> Grace.Actors.Reference.ReferenceActor(clearInterruptedAt "clear" referenceDocument, store))
 
                     box (recorded "Reference" (ActorTestHarness.turnGated<IGatedReferenceActor> turns (grainId "reference" key) grain))
-                elif grainInterface = typeof<IRepositoryActor>
-                     && key = repositoryId then
+                elif grainInterface = typeof<IRepositoryActor> && key = repositoryId then
                     let grain, turns =
                         activation "repository" key (fun () -> Grace.Actors.Repository.RepositoryActor(repositoryDocument.Activate(), factory.Value))
 
                     box (recorded "Repository" (repositoryReference turns grain))
-                elif grainInterface = typeof<IDirectoryVersionActor>
-                     && key = rootId then
+                elif grainInterface = typeof<IDirectoryVersionActor> && key = rootId then
                     let grain, turns =
                         activation "directoryversion" key (fun () ->
                             Grace.Actors.DirectoryVersion.DirectoryVersionActor(clearInterruptedAt "root-clear" directoryVersionDocument, store))
 
                     directoryVersionTurns <- Some turns
                     box (recorded "DirectoryVersion" (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (grainId "directoryversion" key) grain))
-                elif grainInterface = typeof<IBranchActor>
-                     && key = branchId then
+                elif grainInterface = typeof<IBranchActor> && key = branchId then
                     let turns = SimulatedGrainTurns($"branch/{key:N}", TimeSpan.FromSeconds 5.0)
                     box (ActorTestHarness.turnGated<Grace.Server.Unit.Tests.IGatedBranchActor> turns (grainId "branch" key) branch)
                 else
@@ -411,12 +407,10 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
         {
             GetReference = fun _ _ correlationId -> (reference ()).Get correlationId
             GetDirectoryVersion = fun _ _ correlationId -> (directoryVersion ()).Get correlationId
+            BeginGroup = fun _ _ keys _ -> Task.FromResult(Some(keys.Length, fun () -> Task.CompletedTask))
             AcceptsOutgoingEdges = fun repositoryId _ correlationId -> (directoryVersion ()).AcceptsOutgoingEdges repositoryId correlationId
             ExactRelationships = store
-            EnsureAutomaticPhysicalDeletionReminder =
-                fun _ _ correlationId _ ->
-                    (reference ())
-                        .EnsureAutomaticPhysicalDeletionReminderAsync correlationId
+            EnsureAutomaticPhysicalDeletionReminder = fun _ _ correlationId _ -> (reference ()).EnsureAutomaticPhysicalDeletionReminderAsync correlationId
             EnsureDirectoryVersionManifest = fun _ _ _ _ -> failwith "The root has no files."
             ScheduleRootReclaim =
                 fun repositoryId referenceId rootId ownerId organizationId correlationId ->
@@ -470,9 +464,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
         let document = reminderDocument expiryReminderId
         let stored = unbox<ReminderDto> document.Document.Value
 
-        let due =
-            (getCurrentInstant ())
-                .Minus(NodaTime.Duration.FromMinutes 1L)
+        let due = (getCurrentInstant ()).Minus(NodaTime.Duration.FromMinutes 1L)
 
         document.Document <- Some(box { stored with ReminderTime = due })
 
@@ -480,7 +472,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     member _.HeldUntil =
         let deadline =
             match Grace.Actors.Repository.committedPhysicalDeletion (BranchDeleteCascadeStorage.storedEvents<RepositoryEvent> repositoryDocument) with
-            | Grace.Actors.Repository.RecordedPhysicalDeletion.Recorded (_, deadline) -> deadline
+            | Grace.Actors.Repository.RecordedPhysicalDeletion.Recorded(_, deadline) -> deadline
             | other -> failwith $"The Repository's delete recorded {other}."
 
         let days = if referenceType = ReferenceType.Save then saveDays else checkpointDays
@@ -598,7 +590,7 @@ type ReferenceExpiryInterruptionTests() =
 
     /// Asserts the Reference was kept, with its root, and its own Reminder moved to the deadline plus retention.
     let assertHeld (host: ExpiryInterruptionHost) =
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(host.ReferenceStored, Is.True, "The Reference is kept.")
             Assert.That(host.RootPresent, Is.True, "Its ReferenceRoot is kept.")
             Assert.That(host.DirectoryVersionStored, Is.True, "Its root DirectoryVersion is kept.")
@@ -609,7 +601,7 @@ type ReferenceExpiryInterruptionTests() =
 
     /// Asserts the expiry finished.
     let assertFinished (host: ExpiryInterruptionHost) =
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(host.ReferenceStored, Is.False, "The Reference is cleared.")
             Assert.That(host.RootPresent, Is.False, "The ReferenceRoot is gone.")
             Assert.That(host.ExpiryReminder.IsNone, Is.True, "The finished Reminder is deleted."))
@@ -631,7 +623,7 @@ type ReferenceExpiryInterruptionTests() =
         let readableAtDelete = ref false
 
         host.BeforeEnsureAbsent.Value <-
-            Some (fun () ->
+            Some(fun () ->
                 task {
                     do! host.DeleteRepository()
                     readableAtDelete.Value <- host.ReferenceStored && host.RootPresent
@@ -661,7 +653,7 @@ type ReferenceExpiryInterruptionTests() =
 
                 let! replayed = host.DeliverExpiry()
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(Result.isOk replayed, Is.True, $"The replay answered {replayed}.")
                     Assert.That(host.ReferenceStored, Is.False, "The replay clears the Reference.")
                     Assert.That(host.RootPresent, Is.False, "The ReferenceRoot stays gone.")
@@ -748,7 +740,10 @@ type ReferenceExpiryInterruptionTests() =
                 do! host.DeliverCreated()
                 Assert.That(host.RootPresent, Is.True, "Accounting restored the ReferenceRoot.")
                 do! host.DeleteRepository()
-                if undelete then do! host.UndeleteRepository()
+
+                if undelete then
+                    do! host.UndeleteRepository()
+
                 host.Restart()
 
                 let! replayed = host.DeliverExpiry()
@@ -776,7 +771,7 @@ type ReferenceExpiryInterruptionTests() =
                 let accountingAtWrite, writeRoot = signal (), signal ()
 
                 host.BeforeEnsurePresent.Value <-
-                    Some (fun () ->
+                    Some(fun () ->
                         accountingAtWrite.SetResult()
                         writeRoot.Task)
 
@@ -788,10 +783,10 @@ type ReferenceExpiryInterruptionTests() =
                 let reclaim = ref None
 
                 host.BeforeVerify.Value <-
-                    Some (fun () ->
+                    Some(fun () ->
                         task {
                             host.AfterEnumerate.Value <-
-                                Some (fun () ->
+                                Some(fun () ->
                                     reclaimChecked.SetResult()
                                     mark.Task)
 
@@ -831,7 +826,10 @@ type ReferenceExpiryInterruptionTests() =
 
                 do! host.DeleteRepository()
                 do! host.UndeleteRepository()
-                if deletedAgain then do! host.DeleteRepository()
+
+                if deletedAgain then
+                    do! host.DeleteRepository()
+
                 host.Restart()
                 let! _ = host.DeliverExpiry()
                 assertHeld host
@@ -904,7 +902,7 @@ type ReferenceExpiryInterruptionTests() =
                 let! waiting = host.DeliverExpiry()
                 Assert.That(host.ReferenceStorage.StaleReads, Is.Zero, "The recovery read reached the older record.")
 
-                Assert.Multiple (fun () ->
+                Assert.Multiple(fun () ->
                     Assert.That(host.ExpiryReminder.IsSome, Is.True, "The expiry keeps its Reminder until a read confirms what was saved.")
                     Assert.That(Result.isError waiting, Is.True, "The delivery asks to be retried.")
                     Assert.That(host.ReferenceStored && host.RootPresent, Is.True, "Nothing is erased.")
@@ -930,11 +928,7 @@ type ReferenceExpiryInterruptionTests() =
                         host.RepositoryStorage.BeforeCommit <- ignore
 
                         if deliverDuringWrite then
-                            delivered.Value <-
-                                Task
-                                    .Run<Result<unit, GraceError>>(fun () -> host.DeliverExpiry())
-                                    .GetAwaiter()
-                                    .GetResult()
+                            delivered.Value <- Task.Run<Result<unit, GraceError>>(fun () -> host.DeliverExpiry()).GetAwaiter().GetResult()
 
                         raise (TimeoutException "The delete was not written.")
 
@@ -995,7 +989,8 @@ type ReferenceExpiryInterruptionTests() =
             task {
                 let readableAtDelete = deleteAfterCheck host
 
-                if interruptedAt <> "" then do! interruptExpiry host interruptedAt
+                if interruptedAt <> "" then
+                    do! interruptExpiry host interruptedAt
 
                 let! delivered = host.DeliverExpiry()
                 Assert.That(readableAtDelete.Value, Is.True, "The Reference was readable when the Repository's delete committed.")
@@ -1025,7 +1020,9 @@ type ReferenceExpiryInterruptionTests() =
                 if interruptedAt = "root-remove" then
                     let! interrupted = host.DeliverExpiry interruptedAt
                     Assert.That(Result.isError interrupted, Is.True, "The delivery is interrupted before the root is removed.")
-                    if restart then host.Restart()
+
+                    if restart then
+                        host.Restart()
                 else
                     do! interruptExpiry host interruptedAt
                     do! host.DeliverCreated()
@@ -1034,6 +1031,23 @@ type ReferenceExpiryInterruptionTests() =
                 Assert.That(host.RootPresent, Is.True, "The redelivery finds the ReferenceRoot.")
                 let! _ = host.DeliverExpiry()
                 assertHeld host
+            })
+
+    /// Accounting schedules the expiry. One uninterrupted pass must reach its Reference once and remove the Reminder.
+    [<TestCase("Save"); TestCase("Checkpoint")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.Issue1696ReferenceExpiryIsDeliveredOnce(referenceTypeName: string) =
+        withOverdueReference (referenceTypeOf referenceTypeName) (fun host ->
+            task {
+                Assert.That(host.ExpiryReminder.IsSome, Is.True)
+                let! delivered = host.DeliverExpiry()
+                Assert.That(Result.isOk delivered, Is.True, $"Expiry returned {delivered}.")
+
+                let calls = host.Operations.Split(", ")
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reference.ReceiveReminderAsync"))
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reminder.Remind"))
+                Assert.That(calls, Has.Exactly(1).EqualTo("Reminder.DeleteIfUnchanged"))
+                assertFinished host
             })
 
     /// Failures 16 and 19: every delivery reads the Repository once, and the next thing it does is remove the ReferenceRoot.
@@ -1049,9 +1063,7 @@ type ReferenceExpiryInterruptionTests() =
                     TestContext.Out.WriteLine $"LOGICAL {delivery} delivery: {host.Operations}"
                     let operations = host.Operations.Split(", ")
 
-                    let repositoryCalls =
-                        operations
-                        |> Array.filter (fun operation -> operation.StartsWith "Repository.")
+                    let repositoryCalls = operations |> Array.filter (fun operation -> operation.StartsWith "Repository.")
 
                     Assert.That(
                         repositoryCalls,
@@ -1060,8 +1072,7 @@ type ReferenceExpiryInterruptionTests() =
                     )
 
                     Assert.That(
-                        operations[Array.IndexOf(operations, "Repository.GetExpiryHold")
-                                   + 1],
+                        operations[Array.IndexOf(operations, "Repository.GetExpiryHold") + 1],
                         Is.EqualTo "root.EnsureAbsent",
                         $"The {delivery} delivery removes the root straight after the check."
                     )

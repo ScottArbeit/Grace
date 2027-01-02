@@ -54,10 +54,7 @@ module OpenApiStructureWalker =
         | None -> Ok(node, schemaName)
         | Some refNode ->
             match scalarText refNode with
-            | Some value when
-                value.StartsWith(schemaPrefix, StringComparison.Ordinal)
-                && depth < 32
-                ->
+            | Some value when value.StartsWith(schemaPrefix, StringComparison.Ordinal) && depth < 32 ->
                 let name = value.Substring(schemaPrefix.Length)
 
                 match
@@ -65,7 +62,7 @@ module OpenApiStructureWalker =
                     |> tryChild "components"
                     |> Option.bind (tryChild "schemas")
                     |> Option.bind (tryChild name)
-                    with
+                with
                 | Some target -> resolve root (depth + 1) name target
                 | None -> Error $"$ref '{value}' names no schema in components.schemas"
             | Some value -> Error $"$ref '{value}' is not a resolvable component reference"
@@ -97,7 +94,7 @@ module OpenApiStructureWalker =
         let rec visit (location: string) (jsonPath: string) (schemaName: string) (schemaNode: YamlNode) (json: JsonElement) =
             match resolve root 0 schemaName schemaNode with
             | Error message -> structural.Add($"{location}: {message}")
-            | Ok (schema, owner) ->
+            | Ok(schema, owner) ->
                 let typeName = tryChild "type" schema |> Option.bind scalarText
                 let shownType = typeName |> Option.defaultValue "<none>"
                 let properties = tryChild "properties" schema
@@ -113,9 +110,7 @@ module OpenApiStructureWalker =
                 else
                     match json.ValueKind with
                     | JsonValueKind.Object ->
-                        if typeName <> Some "object"
-                           && properties.IsNone
-                           && additionalProperties.IsNone then
+                        if typeName <> Some "object" && properties.IsNone && additionalProperties.IsNone then
                             structural.Add($"{location}: sends an object, but schema {owner} has type {shownType}")
                         else
                             for property in json.EnumerateObject() do
@@ -127,12 +122,12 @@ module OpenApiStructureWalker =
 
                                 match properties |> Option.bind (tryChild property.Name), additionalProperties with
                                 | Some propertySchema, _ -> visit $"{owner}.{property.Name}" propertyPath owner propertySchema property.Value
-                                | None, Some (:? YamlMappingNode as valueSchema) ->
+                                | None, Some(:? YamlMappingNode as valueSchema) ->
                                     visit $"{owner}[{property.Name}]" propertyPath owner valueSchema property.Value
                                 | None, _ -> structural.Add($"{location}: sends property '{property.Name}', which schema {owner} does not declare")
 
                             match tryChild "required" schema with
-                            | Some (:? YamlSequenceNode as required) ->
+                            | Some(:? YamlSequenceNode as required) ->
                                 for requiredName in required.Children |> Seq.choose scalarText do
                                     match json.TryGetProperty(requiredName) with
                                     | true, _ -> ()
@@ -152,9 +147,7 @@ module OpenApiStructureWalker =
                         | Some "array" -> structural.Add($"{location}: sends a {kind}, but schema {owner} has type {shownType}")
                         | _ when properties.IsSome -> structural.Add($"{location}: sends a {kind}, but schema {owner} declares properties")
                         | _ ->
-                            let nullable =
-                                tryChild "nullable" schema
-                                |> Option.bind scalarText = Some "true"
+                            let nullable = tryChild "nullable" schema |> Option.bind scalarText = Some "true"
 
                             let compatible =
                                 match typeName with
@@ -167,11 +160,8 @@ module OpenApiStructureWalker =
                                 values.Add($"{jsonPath}: sends {kind} {json.GetRawText()}, but schema {owner} has type {shownType}")
                             else
                                 match tryChild "enum" schema with
-                                | Some (:? YamlSequenceNode as members) ->
-                                    let memberTexts =
-                                        members.Children
-                                        |> Seq.choose scalarText
-                                        |> List.ofSeq
+                                | Some(:? YamlSequenceNode as members) ->
+                                    let memberTexts = members.Children |> Seq.choose scalarText |> List.ofSeq
 
                                     let text =
                                         if json.ValueKind = JsonValueKind.String then
@@ -272,30 +262,9 @@ type OpenApiDiffStructureTests() =
             "FileDiff", [ "properties"; "CreatedAt1" ], "Instant"
             "FileDiff", [ "properties"; "FileSha2" ], "Sha256Hash"
             "FileDiff", [ "properties"; "CreatedAt2" ], "Instant"
-            "FileDiff",
-            [
-                "properties"
-                "InlineDiff"
-                "items"
-                "items"
-            ],
-            "DiffPiece"
-            "FileDiff",
-            [
-                "properties"
-                "SideBySideOld"
-                "items"
-                "items"
-            ],
-            "DiffPiece"
-            "FileDiff",
-            [
-                "properties"
-                "SideBySideNew"
-                "items"
-                "items"
-            ],
-            "DiffPiece"
+            "FileDiff", [ "properties"; "InlineDiff"; "items"; "items" ], "DiffPiece"
+            "FileDiff", [ "properties"; "SideBySideOld"; "items"; "items" ], "DiffPiece"
+            "FileDiff", [ "properties"; "SideBySideNew"; "items"; "items" ], "DiffPiece"
             "DiffPiece", [ "properties"; "SubPieces"; "items" ], "DiffPiece"
             "DiffPiece", [ "properties"; "Type" ], "ChangeType"
         ]
@@ -311,17 +280,12 @@ type OpenApiDiffStructureTests() =
         let fileDiff = returnValue |> property "FileDiffs" |> element 0
         Assert.That(returnValue["Differences"].AsArray().Count, Is.EqualTo(2))
 
-        for section in
-            [
-                "InlineDiff"
-                "SideBySideOld"
-                "SideBySideNew"
-            ] do
+        for section in [ "InlineDiff"; "SideBySideOld"; "SideBySideNew" ] do
             let firstSection = fileDiff |> property section |> element 0
             Assert.That(firstSection.AsArray().Count, Is.GreaterThan(0), $"{section} has no first section")
 
         let hasSubPieces =
-            fileDiff[ "SideBySideNew" ].AsArray()
+            fileDiff["SideBySideNew"].AsArray()
             |> Seq.collect (fun sectionNode -> sectionNode.AsArray())
             |> Seq.exists (fun piece -> piece["SubPieces"].AsArray().Count > 0)
 
@@ -350,20 +314,13 @@ type OpenApiDiffStructureTests() =
                 let location = String.Join(".", schemaName :: path)
 
                 let reference =
-                    (schemas
-                     |> Option.bind (OpenApiStructureWalker.tryChild schemaName),
-                     path @ [ "$ref" ])
-                    ||> List.fold (fun node key ->
-                        node
-                        |> Option.bind (OpenApiStructureWalker.tryChild key))
+                    (schemas |> Option.bind (OpenApiStructureWalker.tryChild schemaName), path @ [ "$ref" ])
+                    ||> List.fold (fun node key -> node |> Option.bind (OpenApiStructureWalker.tryChild key))
                     |> Option.bind OpenApiStructureWalker.scalarText
 
                 match reference with
                 | Some value when value = $"#/components/schemas/{expected}" ->
-                    match
-                        schemas
-                        |> Option.bind (OpenApiStructureWalker.tryChild expected)
-                        with
+                    match schemas |> Option.bind (OpenApiStructureWalker.tryChild expected) with
                     | Some _ -> None
                     | None -> Some $"{location}: names {expected}, which is not in components.schemas"
                 | other -> Some $"{location}: expected $ref '#/components/schemas/{expected}', found {other}")
@@ -384,14 +341,12 @@ type OpenApiDiffStructureTests() =
             |> Option.bind (OpenApiStructureWalker.tryChild "oneOf")
 
         match alternatives with
-        | Some (:? YamlSequenceNode as entries) ->
+        | Some(:? YamlSequenceNode as entries) ->
             let resolved =
                 entries.Children
                 |> Seq.map (fun entry ->
                     match entry with
-                    | :? YamlMappingNode ->
-                        OpenApiStructureWalker.resolve root 0 "GraceResult" entry
-                        |> Result.map snd
+                    | :? YamlMappingNode -> OpenApiStructureWalker.resolve root 0 "GraceResult" entry |> Result.map snd
                     | other -> Error $"oneOf entry is a {other.NodeType}, not a schema object")
                 |> Seq.map (fun result ->
                     match result with
@@ -407,15 +362,9 @@ type OpenApiDiffStructureTests() =
     member _.``walker reports a FileDiff section that loses a level of nesting``() =
         let payload = JsonNode.Parse(serializedDiffResponse ())
 
-        let fileDiff =
-            payload
-            |> property "ReturnValue"
-            |> property "FileDiffs"
-            |> element 0
+        let fileDiff = payload |> property "ReturnValue" |> property "FileDiffs" |> element 0
 
-        let firstSection =
-            (fileDiff |> property "InlineDiff" |> element 0)
-                .AsArray()
+        let firstSection = (fileDiff |> property "InlineDiff" |> element 0).AsArray()
 
         let flattened = JsonArray()
 
@@ -470,7 +419,7 @@ module OpenApiWireValues =
     let wireText (value: 'T) = JsonSerializer.Deserialize<string>(JsonSerializer.Serialize(value, Constants.JsonSerializerOptions))
 
     /// Pairs an OpenAPI component with the text the server writes for each case of a union.
-    let union<'T> schemaName = schemaName, unionCases<'T> () |> List.map (snd >> wireText)
+    let union<'T> schemaName = schemaName, unionCases<'T>() |> List.map (snd >> wireText)
 
 /// Compares the enum values in both checked-in OpenAPI exports with the values Grace's own types produce through
 /// Constants.JsonSerializerOptions, which Grace Server uses for its responses.
@@ -489,18 +438,13 @@ type OpenApiEnumWireTests() =
             OpenApiWireValues.union<ReferenceType> "ReferenceType"
             OpenApiWireValues.union<FileSystemEntryType> "FileSystemEntryType"
             OpenApiWireValues.union<DifferenceType> "DifferenceType"
-            "ChangeType",
-            Enum.GetValues<ChangeType>()
-            |> Seq.map OpenApiWireValues.wireText
-            |> List.ofSeq
+            "ChangeType", Enum.GetValues<ChangeType>() |> Seq.map OpenApiWireValues.wireText |> List.ofSeq
             OpenApiWireValues.union<ObjectStorageProvider> "ObjectStorageProvider"
             OpenApiWireValues.union<RepositoryType> "RepositoryVisibility"
             OpenApiWireValues.union<Grace.Types.Visibility.ResourceVisibility> "ResourceVisibility"
             OpenApiWireValues.union<Grace.Types.Visibility.ResourceOwnership> "ResourceOwnership"
-            OpenApiWireValues.union<RepositoryStatus> "RepositoryStatus"
             OpenApiWireValues.union<Grace.Types.UploadSession.UploadSessionLifecycleState> "UploadSessionLifecycleState"
             OpenApiWireValues.union<Grace.Types.Webhooks.OutboundUrlSafety> "OutboundUrlSafety"
-            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalTimeoutAction> "ApprovalTimeoutAction"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalPolicyStatus> "ApprovalPolicyStatus"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalRequestStatus> "ApprovalRequestStatus"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalDecision> "ApprovalDecision"
@@ -511,10 +455,7 @@ type OpenApiEnumWireTests() =
 
     /// Builds an annotation that names every ReferenceType in its filter and in one source Reference.
     let annotation () =
-        let referenceTypes =
-            OpenApiWireValues.unionCases<ReferenceType> ()
-            |> List.map snd
-            |> Array.ofList
+        let referenceTypes = OpenApiWireValues.unionCases<ReferenceType>() |> List.map snd |> Array.ofList
 
         Grace.Types.Annotation.BranchAnnotationDto.Create(
             { StartLine = 1; EndLine = 1 },
@@ -527,9 +468,7 @@ type OpenApiEnumWireTests() =
             Array.empty,
             Array.empty,
             Array.empty,
-            [|
-                Grace.Types.Annotation.AnnotationSourceReference.Default
-            |]
+            [| Grace.Types.Annotation.AnnotationSourceReference.Default |]
         )
 
     /// Checks each named enum against every case of its type, so a missing, extra or misspelled value fails.
@@ -544,9 +483,7 @@ type OpenApiEnumWireTests() =
         let problems =
             wireEnums ()
             |> List.choose (fun (schemaName, written) ->
-                let schema =
-                    schemas
-                    |> Option.bind (OpenApiStructureWalker.tryChild schemaName)
+                let schema = schemas |> Option.bind (OpenApiStructureWalker.tryChild schemaName)
 
                 let schemaType =
                     schema
@@ -554,18 +491,11 @@ type OpenApiEnumWireTests() =
                     |> Option.bind OpenApiStructureWalker.scalarText
 
                 let listed =
-                    match
-                        schema
-                        |> Option.bind (OpenApiStructureWalker.tryChild "enum")
-                        with
-                    | Some (:? YamlSequenceNode as members) ->
-                        members.Children
-                        |> Seq.choose OpenApiStructureWalker.scalarText
-                        |> List.ofSeq
+                    match schema |> Option.bind (OpenApiStructureWalker.tryChild "enum") with
+                    | Some(:? YamlSequenceNode as members) -> members.Children |> Seq.choose OpenApiStructureWalker.scalarText |> List.ofSeq
                     | _ -> []
 
-                if schemaType = Some "string"
-                   && List.sort listed = List.sort written then
+                if schemaType = Some "string" && List.sort listed = List.sort written then
                     None
                 else
                     let listedText = String.Join(", ", listed)
@@ -581,8 +511,6 @@ type OpenApiEnumWireTests() =
     member _.``serialized responses use only enum values their schemas list``(exportFileName: string) =
         let root = loadExport exportFileName
 
-        let approvalPolicy = { Grace.Types.Webhooks.ApprovalPolicy.Default with NotificationUrl = Some Grace.Types.Webhooks.ScopedOutboundUrl.Default }
-
         let fileVersion =
             FileVersion.CreateWithHashes
                 "src/large.bin"
@@ -597,7 +525,8 @@ type OpenApiEnumWireTests() =
                 "RepositoryDto", box Grace.Types.Repository.RepositoryDto.Default
                 "ReferenceApiDto", box Grace.Types.Reference.ReferenceDto.Default
                 "ReferenceDefaultSentinel", box Grace.Types.Reference.ReferenceDto.Default
-                "ApprovalPolicy", box approvalPolicy
+                "ApprovalPolicy", box Grace.Types.Webhooks.ApprovalPolicy.Default
+                "WebhookRule", box Grace.Types.Webhooks.WebhookRule.Default
                 "UploadSessionDto", box Grace.Types.UploadSession.UploadSessionDto.Default
                 "FileVersion", box fileVersion
                 "BranchAnnotationApiDto", box (annotation ())
@@ -608,8 +537,7 @@ type OpenApiEnumWireTests() =
             |> List.collect (fun (schemaName, payload) ->
                 use document = JsonDocument.Parse(JsonSerializer.Serialize(payload, payload.GetType(), Constants.JsonSerializerOptions))
 
-                (OpenApiStructureWalker.walk root schemaName document.RootElement)
-                    .Values
+                (OpenApiStructureWalker.walk root schemaName document.RootElement).Values
                 |> List.filter (fun problem -> problem.Contains(" allows [", StringComparison.Ordinal))
                 |> List.map (fun problem -> $"{schemaName} {problem}"))
 
@@ -619,19 +547,11 @@ type OpenApiEnumWireTests() =
     /// fields through the serializer and parses others from strings, so both ways must accept both spellings.
     [<Test>]
     member _.``requests accept the older PascalCase spelling and the listed one``() =
-        for name, expected in OpenApiWireValues.unionCases<ReferenceType> () do
-            for spelling in
-                [
-                    name
-                    OpenApiWireValues.wireText expected
-                ] do
+        for name, expected in OpenApiWireValues.unionCases<ReferenceType>() do
+            for spelling in [ name; OpenApiWireValues.wireText expected ] do
                 Assert.That(JsonSerializer.Deserialize<ReferenceType>($"\"{spelling}\"", Constants.JsonSerializerOptions), Is.EqualTo(expected))
                 Assert.That(Utilities.discriminatedUnionFromString<ReferenceType> spelling, Is.EqualTo(Some expected))
 
         for expected in Enum.GetValues<FileContentReferenceType>() do
-            for spelling in
-                [
-                    string expected
-                    OpenApiWireValues.wireText expected
-                ] do
+            for spelling in [ string expected; OpenApiWireValues.wireText expected ] do
                 Assert.That(JsonSerializer.Deserialize<FileContentReferenceType>($"\"{spelling}\"", Constants.JsonSerializerOptions), Is.EqualTo(expected))

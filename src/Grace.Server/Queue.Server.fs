@@ -32,12 +32,7 @@ module Queue =
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
             let! promotionSet = promotionSetActorProxy.Get correlationId
 
-            if promotionSet.PromotionSetId = PromotionSetId.Empty then
-                return None
-            else
-                let! canObserve = Grace.Server.PromotionSet.canObservePromotionSet context promotionSet
-
-                if canObserve then return Some promotionSet else return None
+            return! Grace.Server.PromotionSet.observableRequestedPromotionSet context repositoryId promotionSet
         }
 
     /// Projects queue status from the caller-visible PromotionSet set so hidden private work cannot affect public shape.
@@ -223,9 +218,7 @@ module Queue =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance("Path", context.Request.Path.Value)
 
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                return! context |> QueryFailure.answer "/queue" ex graceError
         }
 
     /// Returns queue status for a target branch.
@@ -288,7 +281,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -328,7 +321,7 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: QueueActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
                     |]
 
                 let! parameters = context |> parse<QueueActionParameters>
@@ -368,8 +361,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: EnqueueParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<EnqueueParameters>
@@ -423,8 +416,8 @@ module Queue =
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: PromotionSetActionParameters) =
                     [|
-                        Guid.isValidAndNotEmptyGuid parameters.TargetBranchId QueueError.InvalidTargetBranchId
-                        Guid.isValidAndNotEmptyGuid parameters.PromotionSetId QueueError.InvalidPromotionSetId
+                        RequiredInputs.validateId parameters.TargetBranchId QueueError.InvalidTargetBranchId
+                        RequiredInputs.validateId parameters.PromotionSetId QueueError.InvalidPromotionSetId
                     |]
 
                 let! parameters = context |> parse<PromotionSetActionParameters>

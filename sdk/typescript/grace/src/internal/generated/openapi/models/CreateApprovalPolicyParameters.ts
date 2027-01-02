@@ -13,21 +13,6 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { OutboundUrlSafety } from './OutboundUrlSafety.js';
-import {
-    OutboundUrlSafetyFromJSON,
-    OutboundUrlSafetyFromJSONTyped,
-    OutboundUrlSafetyToJSON,
-    OutboundUrlSafetyToJSONTyped,
-} from './OutboundUrlSafety.js';
-import type { ApprovalTimeoutAction } from './ApprovalTimeoutAction.js';
-import {
-    ApprovalTimeoutActionFromJSON,
-    ApprovalTimeoutActionFromJSONTyped,
-    ApprovalTimeoutActionToJSON,
-    ApprovalTimeoutActionToJSONTyped,
-} from './ApprovalTimeoutAction.js';
-
 /**
  *
  * @export
@@ -75,7 +60,7 @@ export interface CreateApprovalPolicyParameters {
      * @type {string}
      * @memberof CreateApprovalPolicyParameters
      */
-    RepositoryId?: string;
+    RepositoryId: string;
     /**
      *
      * @type {string}
@@ -114,42 +99,17 @@ export interface CreateApprovalPolicyParameters {
     RequiredResponder?: string;
     /**
      *
-     * @type {string}
-     * @memberof CreateApprovalPolicyParameters
-     */
-    NotificationUrl?: string;
-    /**
-     *
-     * @type {OutboundUrlSafety}
-     * @memberof CreateApprovalPolicyParameters
-     */
-    NotificationUrlSafety?: OutboundUrlSafety;
-    /**
-     *
-     * @type {boolean}
-     * @memberof CreateApprovalPolicyParameters
-     */
-    AcknowledgeUnsafeLocalDevelopment?: boolean;
-    /**
-     *
      * @type {number}
      * @memberof CreateApprovalPolicyParameters
      */
     TimeoutSeconds?: number;
-    /**
-     *
-     * @type {ApprovalTimeoutAction}
-     * @memberof CreateApprovalPolicyParameters
-     */
-    OnTimeout?: ApprovalTimeoutAction;
 }
-
-
 
 /**
  * Check if a given object implements the CreateApprovalPolicyParameters interface.
  */
 export function instanceOfCreateApprovalPolicyParameters(value: object): value is CreateApprovalPolicyParameters {
+    if (!('RepositoryId' in value) || value['RepositoryId'] === undefined) return false;
     return true;
 }
 
@@ -169,18 +129,14 @@ export function CreateApprovalPolicyParametersFromJSONTyped(json: any, ignoreDis
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
         'OrganizationId': json['OrganizationId'] == null ? undefined : json['OrganizationId'],
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
-        'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
+        'RepositoryId': json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'TargetBranchId': json['TargetBranchId'] == null ? undefined : json['TargetBranchId'],
         'ApprovalPolicyId': json['ApprovalPolicyId'] == null ? undefined : json['ApprovalPolicyId'],
         'Name': json['Name'] == null ? undefined : json['Name'],
         'Subject': json['Subject'] == null ? undefined : json['Subject'],
         'RequiredResponder': json['RequiredResponder'] == null ? undefined : json['RequiredResponder'],
-        'NotificationUrl': json['NotificationUrl'] == null ? undefined : json['NotificationUrl'],
-        'NotificationUrlSafety': json['NotificationUrlSafety'] == null ? undefined : OutboundUrlSafetyFromJSON(json['NotificationUrlSafety']),
-        'AcknowledgeUnsafeLocalDevelopment': json['AcknowledgeUnsafeLocalDevelopment'] == null ? undefined : json['AcknowledgeUnsafeLocalDevelopment'],
         'TimeoutSeconds': json['TimeoutSeconds'] == null ? undefined : json['TimeoutSeconds'],
-        'OnTimeout': json['OnTimeout'] == null ? undefined : ApprovalTimeoutActionFromJSON(json['OnTimeout']),
     };
 }
 
@@ -208,10 +164,6 @@ export function CreateApprovalPolicyParametersToJSONTyped(value?: CreateApproval
         'Name': value['Name'],
         'Subject': value['Subject'],
         'RequiredResponder': value['RequiredResponder'],
-        'NotificationUrl': value['NotificationUrl'],
-        'NotificationUrlSafety': OutboundUrlSafetyToJSON(value['NotificationUrlSafety']),
-        'AcknowledgeUnsafeLocalDevelopment': value['AcknowledgeUnsafeLocalDevelopment'],
         'TimeoutSeconds': value['TimeoutSeconds'],
-        'OnTimeout': ApprovalTimeoutActionToJSON(value['OnTimeout']),
     };
 }

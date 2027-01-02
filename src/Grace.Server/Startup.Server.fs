@@ -504,19 +504,23 @@ module Application =
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
 
-        /// Requires OrganizationAdmin on the organization the request names. ValidateIds resolves an organization by its ID without checking its owner, and inherited permissions come from
-        /// the owner the request names, so this wrapper first confirms that owner is the one Grace recorded for the
-        /// organization. That costs one Organization actor read per request. An organization doesn't exist under any other
-        /// owner, so a request that names one gets the not-found answer (#1704).
+        /// Read the recorded Owner once before evaluating inherited permissions.
+        let getRecordedOrganizationOwner context organizationId =
+            Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context)
+
+        /// Organization administration requires the recorded Owner and OrganizationAdmin (#1704).
         let requireOrganizationAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionOnRecordedScope
+            AuthorizationMiddleware.requiresRecordedOrganizationPermission
                 Operation.OrganizationAdmin
                 organizationResourceFromContext
-                EntityVisibility.Hidden
-                (fun context resource ->
-                    AuthorizationMiddleware.organizationRecordedUnderRequestOwner
-                        (fun organizationId -> Grace.Actors.Services.getRecordedOrganizationOwner organizationId (Services.getCorrelationId context))
-                        resource)
+                getRecordedOrganizationOwner
+
+        /// Repository listings require the recorded Owner and OrganizationRead (#1924).
+        let requireRepositoryListing: HttpHandler =
+            AuthorizationMiddleware.requiresRecordedOrganizationPermission
+                Operation.OrganizationRead
+                organizationResourceFromContext
+                getRecordedOrganizationOwner
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
@@ -568,18 +572,6 @@ module Application =
         let requireBranchWrite: HttpHandler =
             composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext)
 
-        /// Implements approval policy resource from context for the server request pipeline.
-        let approvalPolicyResourceFromContext (context: HttpContext) =
-            task {
-                context.Request.EnableBuffering()
-                let! parameters = context.BindJsonAsync<Approval.ApprovalPolicyParameters>()
-
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
-
-                let scope = ApprovalCommon.scopeFromPolicyParameters parameters
-                return ApprovalCommon.resourceFromApprovalScope scope
-            }
-
         /// Implements approval request list resource from context for the server request pipeline.
         let approvalRequestListResourceFromContext (context: HttpContext) =
             task {
@@ -617,8 +609,7 @@ module Application =
             }
 
         /// Handles the Grace Server require approval policy manage request.
-        let requireApprovalPolicyManage: HttpHandler =
-            AuthorizationMiddleware.requiresPermission Operation.ApprovalPolicyManage approvalPolicyResourceFromContext
+        let requireApprovalPolicyManage: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolvePolicyForManage
 
         /// Handles the Grace Server require approval policy show request.
         let requireApprovalPolicyShow: HttpHandler =
@@ -1560,7 +1551,7 @@ module Application =
                                 route "/get" (composeHandlers requireOrganizationRead Organization.Get)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/listRepositories" (composeHandlers requireOrganizationRead Organization.ListRepositories)
+                                route "/listRepositories" (composeHandlers requireRepositoryListing Organization.ListRepositories)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
                                 route "/setDescription" (composeHandlers requireOrganizationAdmin Organization.SetDescription)
@@ -1778,6 +1769,12 @@ module Application =
                                 route "/update-input-promotions" PromotionSet.UpdateInputPromotions
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters>
 
+                                route "/recompute-status" PromotionSet.RecomputeStatus
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputeStatusParameters>
+
+                                route "/restart-recompute" PromotionSet.RestartRecompute
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RestartRecomputeParameters>
+
                                 route "/recompute" PromotionSet.Recompute
                                 |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputePromotionSetParameters>
 
@@ -1891,29 +1888,26 @@ module Application =
                                 route "/delete" (composeHandlers requireRepositoryAdmin Repository.Delete)
                                 |> addMetadata typeof<Repository.DeleteRepositoryParameters>
 
-                                route "/exists" Repository.Exists
+                                route "/exists" (composeHandlers requireRepositoryRead Repository.Exists)
                                 |> addMetadata typeof<Repository.RepositoryParameters>
 
                                 route "/get" (composeHandlers requireRepositoryRead Repository.Get)
                                 |> addMetadata typeof<Repository.RepositoryParameters>
 
-                                route "/getBranches" Repository.GetBranches
+                                route "/getBranches" (composeHandlers requireRepositoryRead Repository.GetBranches)
                                 |> addMetadata typeof<Repository.GetBranchesParameters>
 
-                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
+                                route "/getBranchesByBranchId" (composeHandlers requireRepositoryRead Repository.GetBranchesByBranchId)
                                 |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
                                 route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
                                 |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
-                                route "/isEmpty" Repository.IsEmpty
+                                route "/isEmpty" (composeHandlers requireRepositoryRead Repository.IsEmpty)
                                 |> addMetadata typeof<Repository.IsEmptyParameters>
 
-                                route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
+                                route "/setAllowsLargeFiles" (composeHandlers requireRepositoryAdmin Repository.SetAllowsLargeFiles)
                                 |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
-
-                                route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
-                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
 
                                 route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
                                 |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
@@ -1924,10 +1918,7 @@ module Application =
                                 route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
                                 |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
 
-                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
-                                |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
-
-                                route "/setConflictResolutionPolicy" Repository.SetConflictResolutionPolicy
+                                route "/setConflictResolutionPolicy" (composeHandlers requireRepositoryAdmin Repository.SetConflictResolutionPolicy)
                                 |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
 
                                 route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
@@ -1936,17 +1927,11 @@ module Application =
                                 route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
                                 |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
 
-                                route "/setName" Repository.SetName
+                                route "/setName" (composeHandlers requireRepositoryAdmin Repository.SetName)
                                 |> addMetadata typeof<Repository.SetRepositoryNameParameters>
-
-                                route "/setRecordSaves" Repository.SetRecordSaves
-                                |> addMetadata typeof<Repository.RecordSavesParameters>
 
                                 route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                 |> addMetadata typeof<Repository.SetSaveDaysParameters>
-
-                                route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
-                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
                                 route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
                                 |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>

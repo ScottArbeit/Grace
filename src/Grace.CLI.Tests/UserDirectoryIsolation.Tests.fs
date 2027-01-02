@@ -1038,6 +1038,24 @@ public class StartupHook {
         let report = System.Text.Json.JsonSerializer.SerializeToElement({| ReturnValue = {| Checks = checks |} |})
         Assert.That(foundMalformedConfig expected report, Is.False)
 
+    /// Answer the child Doctor's single health check on loopback without a Grace Server or Repository.
+    let private answerDoctorHealth (listener: Net.Sockets.TcpListener) (cancellationToken: CancellationToken) =
+        task {
+            use! client = listener.AcceptTcpClientAsync(cancellationToken)
+            use stream = client.GetStream()
+            use reader = new StreamReader(stream, Text.Encoding.ASCII, false, 1024, true)
+            let! request = reader.ReadLineAsync(cancellationToken)
+            let mutable reading = true
+
+            while reading do
+                let! header = reader.ReadLineAsync(cancellationToken)
+                reading <- not (String.IsNullOrEmpty header)
+
+            let response = Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            do! stream.WriteAsync(response.AsMemory(), cancellationToken)
+            return request
+        }
+
     /// Verifies a separate CLI process reads the test's user configuration. The command is read-only, so if isolation
     /// ever breaks, this test fails without changing the developer's files.
     [<Test>]
@@ -1068,6 +1086,12 @@ public class StartupHook {
                     startInfo.ArgumentList.Add(argument)
 
                 TestUserDirectory.addTo startInfo
+                use listener = new Net.Sockets.TcpListener(Net.IPAddress.Loopback, 0)
+                listener.Start()
+                let port = (listener.LocalEndpoint :?> Net.IPEndPoint).Port
+                startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- $"http://127.0.0.1:{port}"
+                use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 60.0)
+                let health = answerDoctorHealth listener timeout.Token
                 use cli = Process.Start(startInfo)
                 let output = cli.StandardOutput.ReadToEndAsync()
                 let error = cli.StandardError.ReadToEndAsync()
@@ -1077,6 +1101,7 @@ public class StartupHook {
                     Assert.Fail("grace doctor did not exit within 60 seconds.")
 
                 Assert.That(cli.ExitCode, Is.EqualTo(1), error.Result)
+                Assert.That(health.GetAwaiter().GetResult(), Does.StartWith("GET /healthz "))
                 use document = System.Text.Json.JsonDocument.Parse(output.Result)
                 Assert.That(foundMalformedConfig configPath document.RootElement, Is.True, "The child did not find the test's userconfig.json."))
         finally

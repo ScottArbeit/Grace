@@ -274,13 +274,27 @@ module CommandOutputContract =
         elif FSharpType.IsRecord(resultType, reflectionFlags) then
             let fields = FSharpType.GetRecordFields(resultType, reflectionFlags)
 
+            // Skippable fields are absent or carry their bare value on the wire.
+            let skippable = isGenericTypeOf typedefof<System.Text.Json.Serialization.Skippable<_>>
+
             let properties =
                 fields
-                |> Array.map (fun field -> KeyValuePair(field.Name, nestedSchema field.PropertyType))
+                |> Array.map (fun field ->
+                    let wireType =
+                        if skippable field.PropertyType then
+                            field.PropertyType.GetGenericArguments()[0]
+                        else
+                            field.PropertyType
+
+                    KeyValuePair(field.Name, nestedSchema wireType))
 
             let required =
                 fields
-                |> Array.filter (fun field -> not (isGenericTypeOf typedefof<option<_>> field.PropertyType))
+                |> Array.filter (fun field ->
+                    not (
+                        skippable field.PropertyType
+                        || isGenericTypeOf typedefof<option<_>> field.PropertyType
+                    ))
                 |> Array.map (fun field -> field.Name)
 
             let schema = Dictionary<string, obj>(StringComparer.Ordinal)
@@ -619,6 +633,8 @@ module CommandOutputContract =
             "promotion-set.create", typeof<string>
             "promotion-set.delete", typeof<string>
             "promotion-set.recompute", typeof<string>
+            "promotion-set.recompute-status", typeof<Grace.Types.PromotionSet.RecomputeStatusDto>
+            "promotion-set.restart-recompute", typeof<string>
             "promotion-set.update-input-promotions", typeof<string>
             "promotion-set.conflicts.show", cliLocalResultType "Grace.CLI.Command.PromotionSetCommand+ConflictShowResult"
             "promotion-set.get", typeof<Grace.Types.PromotionSet.PromotionSetDto>
@@ -633,18 +649,14 @@ module CommandOutputContract =
             "repository.create", typeof<string>
             "repository.delete", typeof<string>
             "repository.set-allows-large-files", typeof<string>
-            "repository.set-anonymous-access", typeof<string>
             "repository.set-checkpoint-days", typeof<string>
             "repository.set-conflict-resolution-policy", typeof<string>
-            "repository.set-default-server-api-version", typeof<string>
             "repository.set-description", typeof<string>
             "repository.set-diff-cache-days", typeof<string>
             "repository.set-directory-version-cache-days", typeof<string>
             "repository.set-logical-delete-days", typeof<string>
             "repository.set-name", typeof<string>
-            "repository.set-record-saves", typeof<string>
             "repository.set-save-days", typeof<string>
-            "repository.set-status", typeof<string>
             "repository.set-visibility", typeof<string>
             "repository.undelete", typeof<string>
             "repository.get", typeof<Grace.Types.Repository.RepositoryDto>
@@ -687,7 +699,7 @@ module CommandOutputContract =
             "workitem.attachments.undelete", typeof<string>
             "workitem.description.clear", typeof<string>
             "workitem.description.set", typeof<string>
-            "workitem.create", typeof<string>
+            "workitem.create", typeof<Grace.Types.WorkItem.CreateWorkItemResult>
             "workitem.link.prset", typeof<string>
             "workitem.link.ref", typeof<string>
             "workitem.links.remove.prset", typeof<string>

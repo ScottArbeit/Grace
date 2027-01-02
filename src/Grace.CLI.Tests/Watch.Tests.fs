@@ -3053,7 +3053,15 @@ module WatchTests =
 
                 let readStatus () = Task.FromResult(statusB)
 
-                let rebaseCurrentBranch (status: GraceStatus) = task { rebasedStatuses.Add(status.RootDirectoryId) }
+                let scopes = ResizeArray<RepositoryId * BranchId>()
+
+                /// Capture the scope passed to Rebase after Watch reloads the working tree.
+                let rebaseCurrentBranch config (status: GraceStatus) =
+                    task {
+                        let ids = Watch.automaticRebaseIds config "promotion"
+                        scopes.Add(ids.RepositoryId, ids.BranchId)
+                        rebasedStatuses.Add(status.RootDirectoryId)
+                    }
 
                 Watch.setSignalRSubscriptionRefreshForWatchTests (fun () ->
                     let current = Current()
@@ -3065,7 +3073,7 @@ module WatchTests =
                     |> Option.map (fun status -> status.RootDirectoryId)
                     |> refreshObservedStatusRoots.Add
 
-                    (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
+                    (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
                         .GetAwaiter()
                         .GetResult()
 
@@ -3095,18 +3103,21 @@ module WatchTests =
                 Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentBId
                 |> should equal true
 
-                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentAId (Guid.NewGuid())))
+                (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentAId (Guid.NewGuid())))
                     .GetAwaiter()
                     .GetResult()
 
                 rebasedStatuses.ToArray() |> should equal [| statusB.RootDirectoryId |]
 
-                (Watch.handleSignalRAutomationEventForWatchTests readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
+                (Watch.handleSignalRAutomationEvent readStatus rebaseCurrentBranch (promotionAppliedEnvelope parentBId (Guid.NewGuid())))
                     .GetAwaiter()
                     .GetResult()
 
                 rebasedStatuses.ToArray()
                 |> should equal [| statusB.RootDirectoryId; statusB.RootDirectoryId |]
+
+                scopes.ToArray()
+                |> should equal [| (repositoryId, branchBId); (repositoryId, branchBId) |]
             finally
                 Watch.resetCurrentBranchReferenceReplayRequestForWatchTests ()
                 Watch.resetSignalRSubscriptionRefreshForWatchTests ())
@@ -6328,9 +6339,8 @@ module WatchTests =
     let private processPendingWatchWorkWithUploadForTest upload =
         processPendingWatchWorkWithUploadAndIncrementalForTest upload (fun _ _ _ -> Task.FromResult(()))
 
-    /// Runs one pending-file pass whose copy step may request a resync, then counts the uploads the guarded production
-    /// uploader starts with the pending file's check.
-    let private pendingFileUploadsAfterCopy (supersedeDuringCopy: bool) =
+    /// Changes the pending work after capturing the bytes, then counts writes through the guarded production uploader.
+    let private pendingFileUploadsAfterCopy afterCopy =
         let mutable uploadsStarted = 0
 
         withTempRepo (fun root ->
@@ -6342,14 +6352,14 @@ module WatchTests =
             File.WriteAllText(filePath, "pending bytes")
             Watch.OnChanged(changedEvent filePath)
 
-            // The copy to the object cache, during which a resync supersedes the pending work.
+            /// Keep the captured version even if the working file changes before the first write.
             let copyToObjectCache (fullPath: FilePath) =
                 task {
-                    if supersedeDuringCopy then
-                        Watch.requestGraceWatchExplicitResyncForWatchTests "superseded while the pending file was copied"
-
                     match! Services.createLocalFileVersion (FileInfo($"{fullPath}")) with
-                    | Some localFileVersion -> return Some localFileVersion.ToFileVersion
+                    | Some localFileVersion ->
+                        afterCopy filePath
+                        Watch.processDueLocalObservationCandidatesForWatchTests (DateTime.UtcNow.AddSeconds(2.0))
+                        return Some localFileVersion.ToFileVersion
                     | None -> return None
                 }
 
@@ -6381,7 +6391,7 @@ module WatchTests =
                 guardedCopyAndUpload
                 (fun status _ -> Task.FromResult(Some status))
                 scannerHostileDifferenceDiscovery
-                (fun status _ _ -> Task.FromResult(Some status))
+                (fun _ status _ _ -> Task.FromResult(Some status))
                 (fun _ _ _ -> Task.FromResult(()))
                 (fun _ _ -> Task.FromResult(())))
                 .GetAwaiter()
@@ -6396,9 +6406,258 @@ module WatchTests =
     /// writes, while unsuperseded work uploads once.
     [<Test>]
     let ``watch pending file upload starts no write after a resync supersedes it during the copy`` () =
-        pendingFileUploadsAfterCopy false |> should equal 1
+        pendingFileUploadsAfterCopy ignore |> should equal 1
 
-        pendingFileUploadsAfterCopy true |> should equal 0
+        pendingFileUploadsAfterCopy (fun _ -> Watch.requestGraceWatchExplicitResyncForWatchTests "superseded while the pending file was copied")
+        |> should equal 0
+
+    /// A replacement or deletion invalidates the captured generation even when Watch stays healthy.
+    [<Test>]
+    let ``watch skips a captured file replaced or deleted before the first write`` () =
+        pendingFileUploadsAfterCopy (fun path ->
+            File.WriteAllText(path, "replacement")
+            Watch.OnChanged(changedEvent path))
+        |> should equal 0
+
+        pendingFileUploadsAfterCopy (fun path ->
+            File.Delete(path)
+            Watch.OnDeleted(deletedEvent path))
+        |> should equal 0
+
+    /// Holds one write across a timer interval and checks that later files get independent requests before it finishes.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``watch uploads past the first fifty while one file waits`` (resync: bool) =
+        withTempRepo (fun root ->
+            let paths = [| for index in 1..55 -> Path.Combine(root, $"pending-{index:D2}.txt") |]
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let othersFinished = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let writes = ConcurrentDictionary<string, GetUploadMetadataForFilesParameters>()
+
+            let starts = ConcurrentQueue<string>()
+            Watch.setLocalObservationCandidateSchedulingForWatchTests (not resync)
+
+            for path in (if resync then paths else paths[..53]) do
+                File.WriteAllText(path, Path.GetFileName(path))
+                Watch.OnChanged(changedEvent path)
+
+            if resync then
+                Watch.requestGraceWatchExplicitResyncForWatchTests "pending files retained for resync"
+
+            /// Simulates authorized storage that accepts every file except the first immediately.
+            let upload (stillAllowed: unit -> bool) parameters (filePath: FilePath) =
+                task {
+                    let path = $"{filePath}"
+
+                    starts.Enqueue(path)
+
+                    if path = paths[0] then
+                        if not resync then
+                            File.WriteAllText(paths[54], "arrived during upload")
+                            Watch.OnChanged(changedEvent paths[54])
+
+                        do! release.Task
+
+                    if stillAllowed () then
+                        recordUploadedFileVersion path
+                        writes.TryAdd(path, parameters) |> ignore
+
+                        if writes.Count = paths.Length - 1 then
+                            othersFinished.TrySetResult(()) |> ignore
+                }
+
+            let readStatus () = Task.FromResult(GraceStatus.Default)
+
+            let pass =
+                Watch.processChangedFilesWithGuardedClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    (if resync then scanForNoDifferences else scannerHostileDifferenceDiscovery)
+                    (fun _ status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(()))
+
+            try
+                othersFinished.Task.Wait(TimeSpan.FromSeconds(10.0)) |> should equal true
+                writes.Keys |> Seq.sort |> Seq.toArray |> should equal paths[1..]
+            finally
+                release.TrySetResult(()) |> ignore
+                pass.GetAwaiter().GetResult() |> ignore
+
+            starts.ToArray() |> Array.sort |> should equal paths
+            writes.Count |> should equal paths.Length
+            Object.ReferenceEquals(writes[paths[0]], writes[paths[1]]) |> should equal false
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal Array.empty<string>)
+
+    /// A timeout that is already due for retry must wait for another pass even if another upload spans a tick.
+    [<Test>]
+    let ``watch retries failed generations only on the next pass`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let second = Path.Combine(root, "b.txt")
+            let late = Path.Combine(root, "c.txt")
+            let laterStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let starts = ConcurrentQueue<string>()
+            let mutable now = DateTime.UtcNow
+            Watch.setStableFileIdentityNowForWatchTests (fun () -> now)
+
+            for path in [ first; second ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            /// The third file proves that Watch refreshed the queue while the second write was waiting.
+            let upload _ (filePath: FilePath) =
+                task {
+                    let path = $"{filePath}"
+                    starts.Enqueue(path)
+
+                    if path = late then
+                        recordUploadedFileVersion path
+                        laterStarted.TrySetResult(()) |> ignore
+                    else
+                        if path = second then
+                            File.WriteAllText(late, "new")
+                            Watch.OnChanged(changedEvent late)
+                            now <- now.AddSeconds(2.0)
+                            do! laterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+
+                        raise (Watch.stableFileUploadFailureForWatchTests "timeout")
+                }
+
+            processPendingWatchWorkWithUploadForTest upload
+            starts.ToArray() |> should equal [| first; second; late |]
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> Seq.sort
+            |> Seq.toArray
+            |> should equal [| first; second |])
+
+    /// A synchronous copy must not prevent the next file from reaching its copy step.
+    [<Test>]
+    let ``watch starts another copy while a synchronous copy waits`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let second = Path.Combine(root, "b.txt")
+            use otherCopy = new ManualResetEventSlim(false)
+            let mutable overlapped = false
+
+            for path in [ first; second ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            /// Model synchronous copy work before the first await, without locking any file.
+            let copy (path: FilePath) =
+                if $"{path}" = first then
+                    overlapped <- otherCopy.Wait(TimeSpan.FromSeconds(5.0))
+                else
+                    otherCopy.Set()
+
+                task {
+                    let! version = Services.createLocalFileVersion (FileInfo($"{path}"))
+                    return version |> Option.map (fun local -> local.ToFileVersion)
+                }
+
+            let accept (parameters: GetUploadMetadataForFilesParameters) = Task.FromResult(Ok(GraceReturnValue.Create parameters.FileVersions "copy-overlap"))
+
+            processPendingWatchWorkWithUploadForTest (
+                Watch.copyFileToObjectDirectoryAndUploadToStorageWithClients copy (fun _ -> Task.FromResult(None)) accept
+            )
+
+            overlapped |> should equal true
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal Array.empty<string>)
+
+    /// Resync must retire successful siblings before a copy failure can invalidate the attempt.
+    [<Test>]
+    let ``watch resync keeps successful siblings when a copy exhausts retries`` () =
+        withTempRepo (fun root ->
+            let first = Path.Combine(root, "a.txt")
+            let blocked = Path.Combine(root, "b.txt")
+            let last = Path.Combine(root, "c.txt")
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let finished = ConcurrentQueue<string>()
+            let unreadable () = Task.FromException<unit>(IOException("synthetic copy unavailable"))
+            File.WriteAllText(blocked, "pending")
+            Watch.OnChanged(changedEvent blocked)
+
+            for _ in 1..2 do
+                processPendingWatchWorkWithUploadForTest (fun _ _ -> unreadable ())
+
+            for path in [ first; last ] do
+                File.WriteAllText(path, "pending")
+                Watch.OnChanged(changedEvent path)
+
+            Watch.requestGraceWatchExplicitResyncForWatchTests "retry retained files"
+
+            /// Release the earlier copy as the middle file reaches its retry limit.
+            let upload _ (path: FilePath) =
+                if $"{path}" = blocked then
+                    release.TrySetResult(()) |> ignore
+                    unreadable ()
+                else
+                    task {
+                        if $"{path}" = first then
+                            do! release.Task
+
+                        recordUploadedFileVersion $"{path}"
+                        finished.Enqueue($"{path}")
+                    }
+
+            processPendingWatchWorkWithUploadForTest upload
+            finished.ToArray() |> Array.sort |> should equal [| first; last |]
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal [| blocked |]
+
+            Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true)
+
+    /// Hold the first eight writes and check that the ninth waits for a free slot.
+    [<Test>]
+    let ``watch bounds concurrent pending uploads`` () =
+        withTempRepo (fun root ->
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let started = ConcurrentQueue<string>()
+            let bytes = Array.zeroCreate<byte> 128
+
+            for index in 1..9 do
+                let path = Path.Combine(root, $"bounded-{index}.txt")
+                File.WriteAllBytes(path, bytes)
+                Watch.OnChanged(changedEvent path)
+
+            /// Hold all mock writes until the first group has been admitted.
+            let upload _ (path: FilePath) =
+                started.Enqueue($"{path}")
+
+                task {
+                    do! release.Task
+                    recordUploadedFileVersion $"{path}"
+                }
+
+            let readStatus () = Task.FromResult(GraceStatus.Default)
+
+            let pass =
+                Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    scannerHostileDifferenceDiscovery
+                    (fun status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(()))
+
+            try
+                started.Count |> should equal 8
+            finally
+                release.TrySetResult(()) |> ignore
+                pass.GetAwaiter().GetResult() |> ignore
+
+            started.Count |> should equal 9)
 
     /// Verifies that an unstable first identity attempt waits for its deterministic retry boundary and uploads only final bytes.
     [<Test>]
@@ -18798,6 +19057,71 @@ module WatchTests =
             Watch.requestGraceWatchExplicitResyncForWatchTests "superseding recovery cancellation"
             Task.FromResult(List<FileSystemDifference>()))
 
+    /// A replayed replacement can report both deletion and change. Only the scanned deletion is covered.
+    [<TestCase(false); TestCase(true); Category("CurrentBranchMaterializationPublication")>]
+    let ``resync retires only the scanned deletion after replacement upload`` (deleteAgain: bool) =
+        withTempRepo (fun root ->
+            use _scope = Watch.usePathRootForWatchTests root
+            let path = Path.Combine(root, "note.txt")
+            let status = graceStatusTracking [| "note.txt" |] Array.empty<string>
+            let readStatus () = Task.FromResult(status)
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests readStatus
+            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests readStatus
+            Watch.setGraceWatchPendingWorkStatusFlagForWatchTests true
+            Watch.requestGraceWatchExplicitResyncForWatchTests "replacement during replay"
+            Watch.enqueueStatusUpdateTriggerFrom root path |> should equal true
+            File.WriteAllText(path, "changed")
+            Watch.OnChanged(changedEvent path)
+            let mutable uploads = 0
+            let mutable scans = 0
+
+            let upload _ file =
+                File.ReadAllText(file) |> should equal "changed"
+                uploads <- uploads + 1
+                recordUploadedFileVersion file
+                Task.FromResult(())
+
+            let scan _ =
+                scans <- scans + 1
+
+                if deleteAgain && scans = 1 then
+                    Watch.enqueueStatusUpdateTriggerFrom root path |> should equal true
+
+                Task.FromResult(List<FileSystemDifference>())
+
+            let recover () =
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    upload
+                    (fun _ _ -> failwith "unexpected incremental Save")
+                    scan
+                    (fun _ _ _ -> failwith "unexpected duplicate Save")
+                    (fun _ _ _ -> Task.FromResult(()))
+                    Services.updateGraceWatchInterprocessFile)
+                    .GetAwaiter()
+                    .GetResult()
+
+            recover ()
+            uploads |> should equal 1
+            scans |> should equal 1
+
+            if deleteAgain then
+                Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+
+                Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+                |> should equal [| "note.txt" |]
+
+                recover ()
+
+            Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests().StatusUpdateTriggers
+            |> should be Empty
+
+            Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+            Watch.hasManualPendingWatchWorkStatusFlagForWatchTests () |> should equal false
+            uploads |> should equal 1)
+
     /// Verifies successful active resync retains its pending anchors until clean IPC is republished and verified.
     [<Test; Category("CurrentBranchMaterializationPublication")>]
     let ``successful resync clears materialization pending latch only after verified clean publication`` () =
@@ -19598,6 +19922,150 @@ module WatchTests =
             finally
                 Watch.resetWatchJournalClientsForWatchTests ())
 
+    /// A resync can discover an Add before the writer releases it. Use the real DirectoryVersion build on both passes.
+    [<Test>]
+    let ``resync queues a locked Add and saves it after the writer closes`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "busy.txt")
+            File.WriteAllText(path, "ready after close")
+            activateWatchIgnoreSnapshot ()
+            let previous = graceStatusTracking [||] [||]
+
+            let savedRoot = (Services.getRootDirectoryVersion previous).ToDirectoryVersion
+
+            let effects = List<string>()
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions =
+                                fun _ ->
+                                    effects.Add("directories")
+                                    Task.FromResult(Ok())
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    CreateSaveReference =
+                        fun _ _ ->
+                            effects.Add("save")
+                            Task.FromResult(Ok(GraceReturnValue.Create "saved" "resync"))
+                    UpdateObjectCache = fun _ -> Task.FromResult(())
+                    ApplyGraceStatusIncremental =
+                        fun status _ _ ->
+                            let file = (Services.getRootDirectoryVersion status).Files |> Seq.exactlyOne
+
+                            effects.Add(string file.RelativePath)
+                            Task.FromResult(())
+                }
+
+            /// Each attempt starts from the persisted empty root.
+            let read () = Task.FromResult(previous)
+
+            /// Record the actual bytes Watch can open on retry.
+            let upload _ filePath =
+                recordUploadedFileVersion filePath
+                effects.Add("upload")
+                Task.FromResult(())
+
+            /// Run one resync pass with the production status update and local substitutes for publication.
+            let pass () =
+                (Watch.processChangedFilesWithClients
+                    read
+                    read
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    Watch.scanForDifferencesWithWatchIgnoreSnapshotForWatchTests
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients)
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(())))
+                    .GetAwaiter()
+                    .GetResult()
+
+            Watch.requestGraceWatchExplicitResyncForWatchTests "locked Add"
+
+            do
+                use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                pass ()
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal [| path |]
+
+            Assert.That(effects, Is.Empty)
+            pass ()
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
+
+            Assert.That(Watch.pendingWatchWorkSnapshotForTests().FilesToProcess, Is.Empty)
+
+            effects.ToArray()
+            |> should equal [| "upload"; "directories"; "save"; "busy.txt" |])
+
+    /// When several files are locked, Watch queues the first and saves nothing. The next attempt finds the next locked file.
+    [<Test>]
+    let ``a build with two locked files queues one retry each time`` () =
+        withTempRepo (fun root ->
+            let paths = [ "first.txt"; "second.txt" ] |> List.map (fun name -> Path.Combine(root, name))
+
+            for path in paths do
+                File.WriteAllText(path, "still being written")
+
+            let differences =
+                List<FileSystemDifference>(
+                    [
+                        FileSystemDifference.Create Add FileSystemEntryType.File "first.txt"
+                        FileSystemDifference.Create Add FileSystemEntryType.File "second.txt"
+                    ]
+                )
+
+            let previous = graceStatusTracking [||] [||]
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions = fun _ -> failwith "Uploaded DirectoryVersions."
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> failwith "Read the saved tree."
+                    CreateSaveReference = fun _ _ -> failwith "Created a Save."
+                    UpdateObjectCache = fun _ -> failwith "Updated the object cache."
+                    ApplyGraceStatusIncremental = fun _ _ _ -> failwith "Updated Grace Status."
+                }
+
+            /// Tries the save, and returns the files waiting for a retry.
+            let attempt () =
+                let result =
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients previous differences "locked files")
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.That(result.IsNone, Is.True)
+
+                Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+                |> Seq.sort
+                |> Seq.toArray
+
+            use _second = new FileStream(paths[1], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            do
+                use _first = new FileStream(paths[0], FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                attempt () |> should equal [| paths[0] |]
+
+            attempt () |> should equal (List.toArray paths))
+
     /// Verifies that scan-derived file uploads keep resync retryable instead of suspending Watch.
     [<Test>]
     let ``resync retries after queued file uploads complete`` () =
@@ -19873,6 +20341,329 @@ module WatchTests =
 
             Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
             |> should equal Array.empty<string>)
+
+    /// A listed edit lost before hashing must keep Watch in recovery, even with another readable edit.
+    [<Test>]
+    let ``resync refuses a partial scan when a tracked edit vanishes before hashing`` () =
+        withTempRepo (fun root ->
+            let missing = Path.Combine(root, "vanished.txt")
+            File.WriteAllText(missing, "edited before removal")
+            File.WriteAllText(Path.Combine(root, "other.txt"), "another edit")
+            let previous = graceStatusTracking [| "vanished.txt"; "other.txt" |] [||]
+            activateWatchIgnoreSnapshot ()
+            Watch.requestGraceWatchExplicitResyncForWatchTests "edit vanished during scan"
+            use _listing = Services.afterCopiedScanListingForTests (fun () -> File.Delete missing)
+            let effects = List<string>()
+
+            /// Supply the tracked snapshot to the production resync pass.
+            let read () = Task.FromResult(previous)
+
+            (Watch.processChangedFilesWithClients
+                read
+                read
+                (fun _ _ ->
+                    effects.Add "upload"
+                    Task.FromResult(()))
+                (fun status _ -> Task.FromResult(Some status))
+                Watch.scanForDifferencesWithWatchIgnoreSnapshotForWatchTests
+                (fun _ _ _ ->
+                    effects.Add "publish"
+                    Task.FromResult(None))
+                (fun _ _ _ ->
+                    effects.Add "apply"
+                    Task.FromResult(()))
+                (fun _ _ -> Task.FromResult(())))
+                .GetAwaiter()
+                .GetResult()
+
+            Assert.That(File.Exists missing, Is.False)
+            Assert.That(effects, Is.Empty)
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.Suspended)
+
+    /// Exercises the runtime HTTP wrapper without opening a socket or reading credentials.
+    [<Test>]
+    let ``SDK recognizes dropped DirectoryVersion replies only on the two retryable routes`` () =
+        use handler = new System.Net.Http.SocketsHttpHandler(UseProxy = false)
+
+        handler.ConnectCallback <-
+            fun _ _ ->
+                let stream =
+                    { new MemoryStream() with
+                        override _.ReadAsync(_: Memory<byte>, _: CancellationToken) = ValueTask.FromException<int>(IOException("synthetic reset"))
+                    }
+
+                ValueTask<Stream>(stream :> Stream)
+
+        use client = new System.Net.Http.HttpClient(handler)
+        use body = new System.Net.Http.StringContent("synthetic")
+
+        let dropped =
+            Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(fun () -> client.PostAsync("http://test.invalid/", body) :> Task).GetAwaiter().GetResult()
+
+        dropped.HttpRequestError
+        |> should equal System.Net.Http.HttpRequestError.Unknown
+
+        Assert.That(dropped.InnerException, Is.InstanceOf<IOException>())
+
+        for route in [ "directory/GetDirectoryVersionsRecursive"; "directory/SaveDirectoryVersions" ] do
+            let error = Grace.SDK.Common.postException route "test" dropped
+            error.Properties["TransportFailure"] |> should equal (box "true")
+            let unrelated = Grace.SDK.Common.postException route "test" (System.Net.Http.HttpRequestException("unknown"))
+            unrelated.Properties.ContainsKey("TransportFailure") |> should equal false
+
+        (Grace.SDK.Common.postException "branch/Save" "test" dropped).Properties.ContainsKey("TransportFailure")
+        |> should equal false
+
+    /// Drives a deletion through the real Watch Save and timer paths with an in-memory server and clock.
+    /// After a recoverable refusal, the same Watch session must also save a later file incrementally.
+    [<TestCase("ServiceUnavailable")>]
+    [<TestCase("TooManyRequests")>]
+    [<TestCase("transport")>]
+    [<TestCase("Forbidden")>]
+    [<TestCase("lost-reply")>]
+    [<TestCase("timeout")>]
+    [<TestCase("changed")>]
+    [<TestCase("queued")>]
+    [<TestCase("superseded")>]
+    let ``resync deletion retries only a recoverable Save before Reference creation`` (failure: string) =
+        withTempRepo (fun temp ->
+            let queued = Path.Combine(temp, "queued.txt")
+            let stored = HashSet<DirectoryVersionId>()
+            let mutable uploads = 0
+            let mutable heartbeats = 0
+            let before = graceStatusTrackingFileVersions [| localFileVersion "deleted.txt" |]
+            let after = graceStatusTrackingFileVersions Array.empty
+            let changed = graceStatusTrackingFileVersions Array.empty
+            changed.Index[changed.RootDirectoryId].Sha256Hash <- Sha256Hash "changed-root"
+            let deletion = FileSystemDifference.Create Delete FileSystemEntryType.File "deleted.txt"
+            let mutable now = DateTime.UtcNow
+            let mutable scans = 0
+            let mutable saves = 0
+            let applied = ResizeArray<DirectoryVersionId>()
+            let referenceRoots = ResizeArray<DirectoryVersionId>()
+            let mutable currentStatus = before
+
+            let delays =
+                if failure = "TooManyRequests" then [ 5; 10; 20; 40; 80; 160; 300; 300 ]
+                elif failure = "timeout" then [ 5; 10 ]
+                else [ 5 ]
+
+            Watch.setStableFileIdentityNowForWatchTests (fun () -> now)
+            Watch.requestGraceWatchExplicitResyncForWatchTests "deletion"
+
+            /// Refuses the upload before the server can create a Reference.
+            let save (versions: List<DirectoryVersion>) =
+                saves <- saves + 1
+
+                if failure = "timeout" then
+                    for version in versions do
+                        stored.Add version.DirectoryVersionId |> ignore
+
+                if failure = "queued" && saves = 1 then
+                    File.WriteAllText(queued, "pending")
+                    Watch.OnChanged(changedEvent queued)
+
+                if failure = "superseded" && saves = 1 then
+                    Watch.requestGraceWatchExplicitResyncForWatchTests "new overflow"
+
+                if saves > delays.Length || failure = "lost-reply" then
+                    Task.FromResult(Ok())
+                elif failure = "timeout" || failure = "changed" then
+                    Task.FromResult(
+                        Error(Grace.SDK.Common.postException "directory/SaveDirectoryVersions" "test" (TaskCanceledException("timeout", TimeoutException())))
+                    )
+                else
+                    let error = GraceError.Create "synthetic Save failure" "test"
+
+                    if failure = "transport" then
+                        error.enhance ("TransportFailure", "true") |> ignore
+                    else
+                        error.enhance (
+                            "StatusCode",
+                            if failure = "superseded" || failure = "queued" then
+                                "ServiceUnavailable"
+                            else
+                                failure
+                        )
+                        |> ignore
+
+                    Task.FromResult(Error error)
+
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus =
+                        fun _ _ ->
+                            let fresh =
+                                if failure = "timeout" && saves > 0 then
+                                    graceStatusTrackingFileVersions Array.empty
+                                elif failure = "changed" && saves > 0 then
+                                    changed
+                                else
+                                    after
+
+                            Task.FromResult(fresh, List([ fresh.Index[fresh.RootDirectoryId] ]))
+                    Recovery =
+                        {
+                            SaveDirectoryVersions = save
+                            EnsureLocalFileContent = fun _ -> failwith "unexpected file"
+                            UploadFileVersions = fun _ -> failwith "unexpected upload"
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "unexpected lookup"
+                        }
+                    ReadSavedTree = fun _ -> Task.FromResult(Ok Array.empty)
+                    CreateSaveReference =
+                        fun root _ ->
+                            referenceRoots.Add root.DirectoryVersionId
+
+                            if failure = "lost-reply" then
+                                Task.FromResult(Error((GraceError.Create "lost reply" "test").enhance("StatusCode", "ServiceUnavailable")))
+                            else
+                                Task.FromResult(Ok(GraceReturnValue.Create (string (Guid.NewGuid())) "test"))
+                    UpdateObjectCache = fun _ -> Task.FromResult(())
+                    ApplyGraceStatusIncremental =
+                        fun status _ _ ->
+                            currentStatus <- status
+                            applied.Add status.RootDirectoryId
+                            Task.FromResult(())
+                }
+
+            /// Reports the deletion until Watch applies it.
+            let scan _ =
+                scans <- scans + 1
+                Services.setLastScanForDifferencesSuccessfulForWatchTests true
+                Task.FromResult(List([ deletion ]))
+
+            /// Runs a timer tick without starting Watch.
+            let tick () =
+                let read () = Task.FromResult(currentStatus)
+
+                // Once recovery has applied the deletion, build the next tree from actual test file differences.
+                let saveClients =
+                    if applied.Count = 0 then
+                        clients
+                    else
+                        { clients with BuildUpdatedGraceStatus = fun status differences -> Services.getNewGraceStatusAndDirectoryVersions status differences }
+
+                let upload _ _ path =
+                    uploads <- uploads + 1
+                    recordUploadedFileVersion $"{path}"
+                    Task.FromResult(())
+
+                let publish _ _ =
+                    if Watch.currentGraceWatchRuntimeModeForWatchTests () = Services.GraceWatchRuntimeMode.Resynchronizing then
+                        heartbeats <- heartbeats + 1
+
+                    Task.FromResult(())
+
+                (Watch.processChangedFilesWithGuardedClients
+                    read
+                    read
+                    upload
+                    (fun _ _ -> failwith "unexpected incremental update")
+                    scan
+                    (Watch.updateGraceStatusFromDifferencesWith saveClients)
+                    (fun _ _ _ -> Task.FromResult(()))
+                    publish)
+                    .GetAwaiter()
+                    .GetResult()
+
+            tick ()
+            applied.Count |> should equal 0
+
+            if failure = "queued" then
+                tick ()
+                uploads |> should equal 1
+                scans |> should equal 1
+
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess
+            |> should equal Array.empty<string>
+
+            if failure = "Forbidden" || failure = "lost-reply" then
+                now <- now.AddHours(1)
+                tick ()
+
+                Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                |> should equal Services.GraceWatchRuntimeMode.Suspended
+
+                scans |> should equal 1
+                referenceRoots.Count |> should equal (if failure = "lost-reply" then 1 else 0)
+                applied.Count |> should equal 0
+            else
+                if failure = "superseded" then
+                    tick ()
+                else
+                    for delay in delays do
+                        let prior = scans
+                        let priorHeartbeats = heartbeats
+
+                        if delay = 300 then
+                            Services.graceWatchStatusUpdateTime <- Instant.MinValue
+
+                        now <- now.AddSeconds(float delay).AddTicks(-1L)
+                        tick ()
+
+                        if delay = 300 then
+                            heartbeats |> should equal (priorHeartbeats + 1)
+
+                        scans |> should equal prior
+                        referenceRoots.Count |> should equal 0
+                        applied.Count |> should equal 0
+                        Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+
+                        Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                        |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+                        now <- now.AddTicks(1L)
+                        tick ()
+                        scans |> should equal (prior + 1)
+
+                tick ()
+                referenceRoots.Count |> should equal 1
+
+                if failure = "timeout" then
+                    stored.Count |> should equal 1
+
+                applied.ToArray()
+                |> should
+                    equal
+                    [|
+                        if failure = "changed" then changed.RootDirectoryId else after.RootDirectoryId
+                    |]
+
+                Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+
+                Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
+
+                if failure = "ServiceUnavailable" then
+                    let nextFile = Path.Combine(temp, "after-recovery.txt")
+                    File.WriteAllText(nextFile, "second edit")
+                    Watch.OnCreated(createdEvent nextFile)
+                    tick ()
+                    // An idle tick must not replay either Save.
+                    tick ()
+
+                    scans |> should equal 2
+                    uploads |> should equal 1
+                    saves |> should equal 3
+                    let root = currentStatus.Index[currentStatus.RootDirectoryId]
+                    root.DirectoryVersionId |> should not' (equal after.RootDirectoryId)
+
+                    root.Files
+                    |> Seq.map (fun file -> string file.RelativePath)
+                    |> Seq.toArray
+                    |> should equal [| "after-recovery.txt" |]
+
+                    referenceRoots.ToArray()
+                    |> should equal [| after.RootDirectoryId; root.DirectoryVersionId |]
+
+                    applied.ToArray() |> should equal (referenceRoots.ToArray())
+                    Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+
+                    Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                    |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental)
 
     /// Verifies that a swallowed scan failure cannot complete resync as a clean empty scan.
     [<Test>]
@@ -24430,6 +25221,147 @@ module WatchTests =
     let private appliedReplayOutcome referenceId : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied; Decision = None }
         : Watch.CurrentBranchMaterializationCoordinatorOutcome)
+
+    /// Replay the draft Save and merged Save after Rebase has already installed the merged files.
+    [<Test; Category("CurrentBranchCursorReplay")>]
+    let AutomaticRebaseReplaysDistinctDraftAndMergedRoots () =
+        withTempRepo (fun root ->
+            let current = Current()
+            let token = CancellationToken.None
+            use gate = new SemaphoreSlim(1, 1)
+            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+            let ipc = writeLiveWatchStatusFile ()
+            let draft = cacheRemoteFileVersion root "draft.txt" "my draft"
+            let parent = cacheRemoteFileVersion root "parent.txt" "promoted"
+            let draftTree = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| draft |]
+            let mergedTree = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| draft; parent |]
+
+            let files =
+                [| "draft.txt"; "parent.txt" |]
+                |> Array.map (localFileVersionFromWorkingTree root)
+
+            let local =
+                LocalDirectoryVersion.CreateWithHashes
+                    mergedTree.DirectoryVersionId
+                    current.OwnerId
+                    current.OrganizationId
+                    current.RepositoryId
+                    Constants.RootDirectoryPath
+                    mergedTree.Sha256Hash
+                    mergedTree.Blake3Hash
+                    (List<DirectoryVersionId>())
+                    (List<LocalFileVersion>(files))
+                    (draft.Size + parent.Size)
+                    DateTime.UtcNow
+
+            let status = graceStatusFromRootDirectory local
+            (Services.writeGraceStatusFile status).GetAwaiter().GetResult()
+            Watch.setGraceStatusForWatchTests status
+
+            let snapshot =
+                { liveWatchStatus status.RootDirectoryId with
+                    RootDirectorySha256Hash = status.RootDirectorySha256Hash
+                    RootDirectoryBlake3Hash = status.RootDirectoryBlake3Hash
+                }
+
+            File.WriteAllText(ipc, serialize snapshot)
+
+            /// Give each Save its own identity and replay position.
+            let saved cursor (tree: DirectoryVersion) =
+                let payload =
+                    { CurrentBranchReferenceNotification.Default with
+                        RepositoryId = current.RepositoryId
+                        BranchId = current.BranchId
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Save
+                        DirectoryId = tree.DirectoryVersionId
+                        Sha256Hash = tree.Sha256Hash
+                        Blake3Hash = tree.Blake3Hash
+                        CorrelationId = cursor
+                    }
+
+                { ReferenceReplayEventDto.Default with EventCursor = cursor; Reference = payload }
+
+            let first = saved "draft" draftTree
+            let merged = saved "merged" mergedTree
+            let draftPath = Path.Combine(root, "draft.txt")
+            let parentPath = Path.Combine(root, "parent.txt")
+            let announcements = ResizeArray<string>()
+
+            /// Observe the committed boundary independently of the coordinator.
+            let read () = LocalStateDb.readRemoteReferenceBoundary current.GraceStatusFile current.RepositoryId current.BranchId
+
+            let completion =
+                Watch.AutomaticRebaseCompletion(
+                    gate,
+                    fun () ->
+                        let boundary = (read ()).Result.Value
+                        announcements.Add boundary.EventCursor
+                        Assert.That(boundary.DirectoryId, Is.EqualTo mergedTree.DirectoryVersionId)
+                        Assert.That(File.ReadAllText draftPath, Is.EqualTo "my draft")
+                        Assert.That(File.ReadAllText parentPath, Is.EqualTo "promoted")
+                        File.WriteAllText(draftPath, "edited on success")
+                )
+
+            /// Only the remote metadata is synthetic. Both file versions are already cached.
+            let processReference sameRootOnly (payload: CurrentBranchReferenceNotification) cursor =
+                let tree =
+                    if payload.ReferenceId = first.Reference.ReferenceId then
+                        draftTree
+                    else
+                        mergedTree
+
+                let metadata _ =
+                    let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = tree }
+                    Task.FromResult(Ok(GraceReturnValue.Create (Seq.singleton dto) cursor))
+
+                let apply reference prior =
+                    Watch.applyCurrentBranchReferenceWithClients
+                        metadata
+                        (fun _ -> failwith "Unexpected manifest")
+                        (fun _ _ _ -> failwith "Unexpected download")
+                        reference
+                        prior
+                        cursor
+                        token
+
+                task {
+                    let! result =
+                        Watch.processReplayWithRootCheckForWatchTests
+                            sameRootOnly
+                            Services.inspectGraceWatchStatus
+                            Watch.requestGraceWatchExplicitResyncForWatchTests
+                            apply
+                            payload
+
+                    return Option.get result
+                }
+
+            let clients: Watch.CurrentBranchReferenceReplayClients =
+                {
+                    ReadBoundary = read
+                    ResolveMissingBoundary = fun _ -> failwith "Missing original cursor"
+                    Replay =
+                        fun prior ->
+                            Assert.That(prior.EventCursor, Is.EqualTo "branch-event-v1:1")
+                            Task.FromResult(Ok(replayReturnValue prior [| first; merged |] merged.EventCursor))
+                    ProcessReference = processReference
+                    AcknowledgeCursor = Watch.acknowledgeCurrentBranchReferenceReplayCursorForWatchTests
+                }
+
+            let rebase completed =
+                completed (current.RepositoryId, current.BranchId, merged.Reference.ReferenceId, false)
+                Task.FromResult(0)
+
+            Assert.That(completion.Run(rebase, ignore, token).Result, Is.Zero)
+            let result = completion.Replay((fun () -> true), clients, token).Result
+            Assert.That(result.ScannedThroughAcknowledged, Is.True)
+            Assert.That(result.AcknowledgedEventCount, Is.EqualTo 2)
+            Assert.That(announcements, Is.EqualTo [| merged.EventCursor |])
+            Assert.That((read ()).Result.Value.EventCursor, Is.EqualTo merged.EventCursor)
+            Assert.That(Services.readGraceStatusFile().Result.RootDirectoryId, Is.EqualTo mergedTree.DirectoryVersionId)
+            Assert.That(File.ReadAllText draftPath, Is.EqualTo "edited on success")
+            Assert.That(File.ReadAllText parentPath, Is.EqualTo "promoted"))
 
     /// An edit made as soon as Watch announces success must survive replay of the merged Save.
     [<TestCase(false, false, false);

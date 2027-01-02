@@ -57,6 +57,8 @@
     <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="StorageUsageAccess.Diagnostics.Tests.fs" />
     <Compile Include="Reference.Server.Tests.fs" />
+    <Compile Include="WatchAcceptance.fs" />
+    <Compile Include="LiveWatch.Server.Tests.fs" />
     <Compile Include="Diff.Server.Tests.fs" />
     <Compile Include="Visibility.Server.Tests.fs" />
     <Compile Include="Reminder.Server.Tests.fs" />

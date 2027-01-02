@@ -923,6 +923,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let setEvent eventType : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                 {
                     Event = eventType
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                     Metadata = EventMetadata.New "mark-interleave-set" Grace.Shared.Constants.GraceSystemUser
                 }
@@ -1429,7 +1430,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let factory =
                 ActorTestHarness.grainFactory (fun grain key ->
-                    if grain = typeof<IAccessControlActor> then
+                    if grain = typeof<IApprovalPoliciesActor> then
+                        box (siloFactory.GetGrain<IApprovalPoliciesActor>(unbox<Guid> key))
+                    elif grain = typeof<IAccessControlActor> then
                         if this.FailGrantRead then
                             failwith "Repository assignments unavailable"
 
@@ -3598,6 +3601,7 @@ type ReferenceRevealSiloTests() =
                 let stored event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
                     {
                         Event = event
+                        RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                         BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                         Metadata = EventMetadata.New (generateCorrelationId ()) creator
                     }
@@ -3725,6 +3729,7 @@ type ReferenceRevealSiloTests() =
                         [
                             typeof<IBranchActor>
                             typeof<IReferenceActor>
+                            typeof<IApprovalPoliciesActor>
                             typeof<IPromotionSetActor>
                             typeof<IPromotionQueueActor>
                         ]

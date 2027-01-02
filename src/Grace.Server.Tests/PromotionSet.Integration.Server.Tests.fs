@@ -19,7 +19,7 @@ open System.Threading.Tasks
 /// Groups shared helpers for promotion set integration helpers.
 module private PromotionSetIntegrationHelpers =
     /// Defines scoped behavior for the surrounding tests used by the server integration promotion Set Integration scenario.
-    let private scoped<'T when 'T :> PromotionSetParameters> (parameters: 'T) repositoryId promotionSetId : 'T =
+    let scoped<'T when 'T :> PromotionSetParameters> (parameters: 'T) repositoryId promotionSetId : 'T =
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
@@ -198,6 +198,67 @@ module private PromotionSetIntegrationHelpers =
 
         postBadRequestContainsAsync $"/promotion-set/{promotionSetId}/resolve-conflicts" parameters "PromotionSet is not blocked for conflict resolution."
 
+    /// Read the complete conflict and require the block reported by the failed command.
+    let readBlock (body: string) (expectedCorrelationId: string) =
+        use document = JsonDocument.Parse body
+        let report = document.RootElement.GetProperty("Properties").GetProperty("ConflictInspection").GetRawText()
+        let inspection = deserialize<ConflictInspection> report
+        let dto = (deserialize<GraceReturnValue<PromotionSetDto>> body).ReturnValue
+        Assert.That(dto.Status, Is.EqualTo PromotionSetStatus.Blocked)
+        Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+        Assert.That(inspection.PromotionSetId, Is.EqualTo dto.PromotionSetId)
+        Assert.That(inspection.StepId, Is.EqualTo (List.exactlyOne dto.Steps).StepId)
+        Assert.That(inspection.BlockedCorrelationId, Is.Not.Empty)
+        Assert.That(inspection.BlockedCorrelationId, Is.EqualTo expectedCorrelationId)
+        Assert.That(inspection.Complete, Is.True)
+        Assert.That(string (List.exactlyOne inspection.Entries).RelativePath, Is.EqualTo "conflict.txt")
+        inspection
+
+    /// Record just the events, excluding the correlation ID of each read.
+    let eventHistory (body: string) =
+        use document = JsonDocument.Parse body
+        document.RootElement.GetProperty("ReturnValue").GetRawText()
+
+    /// Upload the exact replacement bytes through the Artifact's write URI.
+    let uploadOverrideAsync repositoryId (payload: byte array) =
+        task {
+            let parameters =
+                Parameters.Artifact.CreateArtifactParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    ArtifactType = "ValidationOutput",
+                    MimeType = "text/plain",
+                    Size = int64 payload.Length,
+                    Sha256 = "",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! body = postOkAsync "/artifact/create" parameters
+            let artifact = (deserialize<GraceReturnValue<Artifact.ArtifactCreateResult>> body).ReturnValue
+            use stream = new IO.MemoryStream(payload, writable = false)
+            let! _ = Azure.Storage.Blobs.Specialized.BlockBlobClient(artifact.UploadUri).UploadAsync(stream)
+            return artifact.ArtifactId
+        }
+
+    /// Build the decision from the inspection the caller actually saw.
+    let decision repositoryId setId (inspection: ConflictInspection) artifactId =
+        let parameters = scoped (ResolvePromotionSetConflictsParameters()) repositoryId setId
+        parameters.StepId <- string inspection.StepId
+        parameters.BlockedCorrelationId <- inspection.BlockedCorrelationId
+
+        parameters.Decisions <-
+            [
+                {
+                    FilePath = string (List.exactlyOne inspection.Entries).RelativePath
+                    Accepted = true
+                    OverrideContentArtifactId = Some artifactId
+                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                }
+            ]
+
+        parameters
+
     /// Defines delete behavior for the surrounding tests used by the server integration promotion Set Integration scenario.
     let deleteAsync repositoryId promotionSetId =
         task {
@@ -350,6 +411,94 @@ module private PromotionBaseHelpers =
 [<NonParallelizable>]
 type PromotionSetRouteIntegrationTests() =
 
+    /// A recompute invalidates the first decision. Only the refreshed decision may supply the published bytes.
+    [<Test>]
+    member _.ResolveConflictsPublishesOnlyTheCurrentOverride() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "Override"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId testUserId "RepositoryAdmin"
+            let! branch, pointer, assignedId, assignedRoot = BranchServerTestHelpers.conflictingPromotionAsync repositoryId Threading.CancellationToken.None
+            let branchId = string branch.BranchId
+
+            /// The receiving Branch must keep its assigned Promotion until Apply.
+            let assertUnchangedAsync () =
+                task {
+                    let! receiving = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                    Assert.That(receiving.LatestPromotion.ReferenceId, Is.EqualTo assignedId)
+                    Assert.That(receiving.LatestPromotion.DirectoryId, Is.EqualTo assignedRoot)
+                }
+
+            let! setId, status, body = PromotionBaseHelpers.submitInputsAsync repositoryId branch [ pointer ]
+            Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, body)
+            let firstId = (deserialize<GraceError> body).CorrelationId
+
+            /// Ask for the current block without supplying a previous page's ID.
+            let inspect expectedId =
+                task {
+                    let parameters = PromotionSetIntegrationHelpers.scoped (GetPromotionSetParameters()) repositoryId setId
+                    parameters.ConflictInspection <- Some { BlockedCorrelationId = ""; Offset = 0; PageSize = 10; Path = "" }
+                    let! response = PromotionSetIntegrationHelpers.postOkAsync "/promotion-set/get" parameters
+                    let block = PromotionSetIntegrationHelpers.readBlock response expectedId
+                    Assert.That(string block.PromotionSetId, Is.EqualTo setId)
+                    return block
+                }
+
+            let! first = inspect firstId
+            do! assertUnchangedAsync ()
+            let bytes = Text.Encoding.UTF8.GetBytes($"resolved café {setId}\r\nlast line")
+            let! artifactId = PromotionSetIntegrationHelpers.uploadOverrideAsync repositoryId bytes
+            /// Keep the Artifact fixed across both attempts.
+            let decide inspection = PromotionSetIntegrationHelpers.decision repositoryId setId inspection artifactId
+            let obsolete = decide first
+            let recompute = PromotionSetIntegrationHelpers.scoped (RecomputePromotionSetParameters()) repositoryId setId
+            recompute.Reason <- "Recheck the same conflict"
+            use! response = PromotionSetIntegrationHelpers.postAsync "/promotion-set/recompute" (createJsonContent recompute)
+            let! error = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, error)
+            let currentId = (deserialize<GraceError> error).CorrelationId
+            Assert.That(currentId, Is.Not.EqualTo firstId)
+            do! assertUnchangedAsync ()
+            let route = $"/promotion-set/{setId}/resolve-conflicts"
+            /// Read the saved events on each side of the rejected request.
+            let events () = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
+            let! before = events ()
+
+            let! _ =
+                PromotionSetIntegrationHelpers.postBadRequestContainsAsync
+                    route
+                    obsolete
+                    "Decisions do not match the current blocked step. Inspect conflicts again."
+
+            let! after = events ()
+            Assert.That(PromotionSetIntegrationHelpers.eventHistory after, Is.EqualTo(PromotionSetIntegrationHelpers.eventHistory before))
+            let! current = inspect currentId
+            Assert.That(current.StepId, Is.EqualTo first.StepId)
+            do! assertUnchangedAsync ()
+            let! _ = PromotionSetIntegrationHelpers.postOkAsync route (decide current)
+            let! resolved = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            Assert.That(resolved.Status, Is.EqualTo PromotionSetStatus.Ready)
+            Assert.That(resolved.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+            let step = List.exactlyOne resolved.Steps
+            Assert.That(step.StepId, Is.EqualTo current.StepId)
+            do! assertUnchangedAsync ()
+
+            // The download route needs a Reference. Apply and verify it publishes the root we inspected.
+            do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            Assert.That(applied.Status, Is.EqualTo PromotionSetStatus.Succeeded)
+            let! published = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let terminal = published.LatestPromotion
+            Assert.That(terminal.DirectoryId, Is.EqualTo step.AppliedDirectoryVersionId)
+            let! root = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
+
+            // The incoming Promotion left receiving.txt unchanged, so it stays absent here.
+            let file = root.DirectoryVersion.Files |> Seq.exactlyOne
+            Assert.That(string file.RelativePath, Is.EqualTo "conflict.txt")
+
+            let! actual = PromotionBaseHelpers.downloadFileAsync repositoryId terminal.ReferenceId file
+            Assert.That(actual, Is.EqualTo bytes)
+        }
+
     /// Verifies the promotion set lifecycle preserves state events projection order and guarded mutations scenario.
     [<Test>]
     member _.PromotionSetLifecyclePreservesStateEventsProjectionOrderAndGuardedMutations() =
@@ -412,8 +561,7 @@ type PromotionSetRouteIntegrationTests() =
         }
 
     /// Issue #1562: the first Apply on a Branch with an approval policy saves the whole ApprovalRequest and promotes
-    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy lives in
-    /// Grace.Server's memory and covers only the Branch made here, so it needs no cleanup.
+    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy covers only the Branch made here.
     [<Test>]
     member _.ApplyAsksForApprovalAndSucceedsOnceTheRequiredResponderApproves() =
         task {
@@ -788,7 +936,7 @@ type PromotionSetRouteIntegrationTests() =
                 Assert.That(dto.Steps, Is.Empty)
         }
 
-    /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.
+    /// Computes three additions in submission order and checks the recorded Applied event against the receiving Branch and terminal Reference.
     [<Test>]
     member _.ThreeInputApplyPublishesTheComputedTree() =
         task {
@@ -915,6 +1063,24 @@ type PromotionSetRouteIntegrationTests() =
 
             Assert.That(after.LatestPromotion.DirectoryId, Is.EqualTo(previous))
             do! checkTree "after" after.LatestPromotion.DirectoryId 4
+
+            let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
+            use log = JsonDocument.Parse events
+
+            let recordedId =
+                log.RootElement.GetProperty("ReturnValue").EnumerateArray()
+                |> Seq.choose (fun e ->
+                    match e.GetProperty("Event").Deserialize<PromotionSetEventType>(Constants.JsonSerializerOptions) with
+                    | PromotionSetEventType.Applied id -> Some id
+                    | _ -> Option.None)
+                |> Seq.exactlyOne
+
+            Assert.That(recordedId, Is.EqualTo(after.LatestPromotion.ReferenceId))
+            let! terminal = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId recordedId
+            Assert.That(terminal.ReferenceId, Is.EqualTo(recordedId))
+            Assert.That(terminal.BranchId, Is.EqualTo(branch.BranchId))
+            Assert.That(terminal.DirectoryId, Is.EqualTo(previous))
+            TestContext.Out.WriteLine($"set={setId} Applied={recordedId} terminalRoot={terminal.DirectoryId}")
 
             // Read this fixture's cumulative roots through /directory/get after Apply.
             for index, step in List.indexed computed.Steps do

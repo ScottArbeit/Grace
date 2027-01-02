@@ -25,19 +25,23 @@ module ValidationResult =
     /// Validates is valid steps computation attempt inputs before server processing continues.
     let internal isValidStepsComputationAttempt (stepsComputationAttempt: int) = stepsComputationAttempt > 0
 
-    /// Reads the authenticated principal name for validation-result audit metadata.
-    let private getPrincipal (context: HttpContext) =
-        if
-            isNull context.User
-            || isNull context.User.Identity
-            || String.IsNullOrWhiteSpace(context.User.Identity.Name)
-        then
-            Grace.Shared.Constants.GraceSystemUser
-        else
-            context.User.Identity.Name
-
     /// Accepts absent validation scope identifiers while rejecting malformed non-empty GUID values.
     let private parseOptionalGuid (rawValue: string) = if String.IsNullOrWhiteSpace(rawValue) then None else Some(Guid.Parse(rawValue))
+
+    /// Reject explicit null and invalid IDs while allowing the default empty array.
+    let internal validateArtifactIds (ids: string array) =
+        /// Keep the existing nonempty GUID requirement for every supplied element.
+        let validId (artifactId: string) =
+            if String.IsNullOrWhiteSpace artifactId then
+                false
+            else
+                let mutable parsed = Guid.Empty
+                Guid.TryParse(artifactId, &parsed) && parsed <> Guid.Empty
+
+        if not (isNull ids) && Array.forall validId ids then
+            Ok()
+        else
+            Error ValidationResultError.InvalidArtifactId
 
     /// Implements validations for record for the server request pipeline.
     let internal validationsForRecord (parameters: RecordValidationResultParameters) =
@@ -61,19 +65,7 @@ module ValidationResult =
             String.isNotEmpty parameters.ValidationName ValidationResultError.ValidationNameRequired
             String.isNotEmpty parameters.ValidationVersion ValidationResultError.ValidationVersionRequired
             DiscriminatedUnion.isMemberOf<ValidationStatus, ValidationResultError> parameters.Status ValidationResultError.InvalidValidationStatus
-            (if parameters.ArtifactIds
-                |> Seq.forall (fun artifactId ->
-                    if String.IsNullOrWhiteSpace artifactId then
-                        false
-                    else
-                        let mutable parsed = Guid.Empty
-
-                        Guid.TryParse(artifactId, &parsed)
-                        && parsed <> Guid.Empty) then
-                 Ok()
-             else
-                 Error ValidationResultError.InvalidArtifactId)
-            |> returnValueTask
+            validateArtifactIds parameters.ArtifactIds |> returnValueTask
             (if hasPromotionSetScope parameters.PromotionSetId then
                  if parameters.StepsComputationAttempt < 0 then
                      Error ValidationResultError.StepsComputationAttemptRequired
@@ -103,14 +95,9 @@ module ValidationResult =
                 let! validationsPassed = validationResults |> allPass
 
                 if validationsPassed then
-                    let validationStatus =
-                        discriminatedUnionFromString<ValidationStatus> parameters.Status
-                        |> Option.get
+                    let validationStatus = discriminatedUnionFromString<ValidationStatus> parameters.Status |> Option.get
 
-                    let artifactIds =
-                        parameters.ArtifactIds
-                        |> Seq.map Guid.Parse
-                        |> Seq.toList
+                    let artifactIds = parameters.ArtifactIds |> Seq.map Guid.Parse |> Seq.toList
 
                     let validationResultId =
                         if String.IsNullOrWhiteSpace(parameters.ValidationResultId) then
@@ -143,14 +130,13 @@ module ValidationResult =
                             ValidationName = parameters.ValidationName
                             ValidationVersion = parameters.ValidationVersion
                             Output = { Status = validationStatus; Summary = parameters.Summary; ArtifactIds = artifactIds }
-                            OnBehalfOf = [ UserId(getPrincipal context) ]
                             CreatedAt = getCurrentInstant ()
                         }
 
                     let actorProxy = ValidationResult.CreateActorProxy validationResultId graceIds.RepositoryId correlationId
                     let metadata = createMetadata context
 
-                    let! handleResult = actorProxy.Handle (ValidationResultCommand.Record validationResultDto) metadata
+                    let! handleResult = actorProxy.Handle (Attribution.recordValidationResult context.User validationResultDto) metadata
 
                     match handleResult with
                     | Error graceError -> return! context |> result400BadRequest graceError
@@ -171,7 +157,7 @@ module ValidationResult =
                                     .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                     .enhance(nameof RepositoryId, graceIds.RepositoryId)
                                     .enhance(nameof ValidationResultId, validationResultId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                    .enhance("Path", context.Request.Path.Value)
 
                             return! context |> result200Ok graceReturnValue
                 else
@@ -179,7 +165,5 @@ module ValidationResult =
 
                     let errorMessage = ValidationResultError.getErrorMessage (validationError: ValidationResultError option)
 
-                    return!
-                        context
-                        |> result400BadRequest (GraceError.Create errorMessage correlationId)
+                    return! context |> result400BadRequest (GraceError.Create errorMessage correlationId)
             }

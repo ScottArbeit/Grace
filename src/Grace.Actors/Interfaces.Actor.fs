@@ -204,6 +204,16 @@ module Interfaces =
         /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
         abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
 
+        /// Returns the group id and number of keys saved, or None if deletion has started.
+        abstract member BeginAccountingGroup:
+            repositoryId: RepositoryId ->
+            keys: Grace.Types.ManifestContributionAccounting.ExactRelationshipKey array ->
+            correlationId: CorrelationId ->
+                Task<(Guid * int) option>
+
+        /// Removes only the named group after all its writes have returned successfully.
+        abstract member CompleteAccountingGroup: groupId: Guid -> Task
+
         /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
         /// that doesn't exist is left out, while its parent still names it.
         ///
@@ -391,6 +401,14 @@ module Interfaces =
         /// Read the committed projection for command visibility without queuing behind the operation.
         [<Orleans.Concurrency.AlwaysInterleave>]
         abstract member GetForOperation: unit -> Task<PromotionSetDto>
+
+        /// Inspect committed recovery evidence while a coordinator is running.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member RecomputeStatus: unit -> Task<RecomputeStatusDto>
+
+        /// Serialize explicit recovery with Apply and ordinary Recompute.
+        [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
+        abstract member RestartRecompute: Guid -> EventMetadata -> Task<GraceResult<string>>
 
         /// Admit one Recompute, allowing another caller to receive a conflict while it runs.
         [<Orleans.Concurrency.AlwaysInterleave; Orleans.ResponseTimeout("00:06:00")>]
@@ -593,6 +611,20 @@ module Interfaces =
 
         /// Validates incoming commands and converts them to persisted events.
         abstract member Handle: command: ApprovalRequestCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestDecisionResult>>
+
+    /// Holds every approval policy of one Repository. The grain key is the RepositoryId.
+    [<Interface>]
+    type IApprovalPoliciesActor =
+        inherit IGrainWithGuidKey
+
+        /// Returns every policy, including disabled and deleted policies. Raises when the saved policies can't be read, so a
+        /// caller can't mistake a failed read for a Repository with no policies.
+        abstract member GetAll: correlationId: CorrelationId -> Task<ApprovalPolicy array>
+
+        /// Saves one change and returns the policy as saved, or None when the Repository has no policy with that ID. Raises
+        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
+        /// is applied again, even over a later change.
+        abstract member Handle: command: ApprovalPolicyCommand -> correlationId: CorrelationId -> Task<ApprovalPolicy option>
 
     /// Holds every webhook rule of one Repository. The grain key is the RepositoryId.
     [<Interface>]
@@ -815,6 +847,12 @@ module Interfaces =
         /// Returns true if this actor already exists in the database, otherwise false.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
 
+        /// Checks that this caller can resume precisely the same unfinished Repository.
+        abstract member CanCreate: command: RepositoryCommand -> creator: string -> Task<bool>
+
+        /// Records successful completion after the server confirms the original creator's access.
+        abstract member CompleteCreation: command: RepositoryCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
+
         /// Returns true if the repository has been created but is empty; otherwise false.
         abstract member IsEmpty: correlationId: CorrelationId -> Task<bool>
 
@@ -942,6 +980,17 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events and zero-crossing intents.
         abstract member Handle: command: RepositoryContentCounterCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
+        /// Finishes an earlier increment before applying this DirectoryVersion add and its first fan-out.
+        abstract member AddDirectoryVersionReference:
+            command: RepositoryContentCounterCommand ->
+            workflowOperationId: ManifestContributionWorkflowOperationId ->
+            ranges: ManifestContributionWorkflowRange array ->
+            eventMetadata: EventMetadata ->
+                Task<GraceResult<unit>>
+
+        /// Lets another holder finish the saved increment using the same manifest.
+        abstract member ResumeFirstFanOut: ranges: ManifestContributionWorkflowRange array -> eventMetadata: EventMetadata -> Task<GraceResult<unit>>
+
         /// Adds one reference whose exact transition remains replayable until its dependent workflow and receipt complete.
         abstract member AddTrackedReference:
             operationId: RepositoryContentCounterOperationId ->
@@ -980,6 +1029,21 @@ module Interfaces =
         /// Atomically raises a logical count to its rebuilt value without emitting physical contribution intents. Refuses to lower it.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
+
+    /// A caller with the manifest can finish the saved increment and retry its own change.
+    [<Literal>]
+    let FirstFanOutRequired = "FirstFanOutRequired"
+
+    /// Supply blocks only when the previous add was interrupted. A second interruption leaves the caller free to retry.
+    let withFirstFanOutRecovery (counter: IRepositoryContentCounterActor) ranges metadata (change: unit -> Task<GraceResult<'T>>) =
+        task {
+            match! change () with
+            | Error error when error.Properties.ContainsKey FirstFanOutRequired ->
+                match! counter.ResumeFirstFanOut (ranges ()) metadata with
+                | Error failure -> return Error failure
+                | Ok _ -> return! change ()
+            | result -> return result
+        }
 
     /// Defines the operations for a repository's storage meter, keyed by the repository ID in "N" format.
     /// The meter reads zero crossings from RepositoryContentCounter actors; it never decides what Grace keeps.

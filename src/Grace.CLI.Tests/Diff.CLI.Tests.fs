@@ -371,6 +371,22 @@ type DiffFileReadFailureTests() =
         | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
         | Ok built -> Assert.Fail $"Continued with {built}."
 
+    /// A build step that raises its read error must still be reported in the diff's own words.
+    [<Test>]
+    member _.``a build that raises a read error reports that the diff stopped``() =
+        let fileErrors = ConcurrentQueue<string>()
+        use _collect = Grace.CLI.Services.collectFileErrors fileErrors
+
+        let failure =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors (fun () ->
+                    Task.FromException<string>(System.IO.IOException "Error reading tracked.txt.")))
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+        Assert.That(failure.Message, Is.EqualTo "The working directory could not be compared. Error reading tracked.txt.")
+
     /// Normal and Verbose output gather no errors, so they always continue.
     [<Test>]
     member _.``building DirectoryVersions without gathered errors continues to the upload``() =
@@ -423,6 +439,7 @@ type DiffWithReferenceCommandTests() =
     /// server received. `respond` can replace the status code and body for a route.
     let withRequestHandler (respond: string -> string -> (int * string) option) (action: string -> ConcurrentQueue<string * string> -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-diff-reference-tests-{Guid.NewGuid():N}")
+        let repositoryId = Guid.NewGuid()
         let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
         let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
         let savedDirectory = Environment.CurrentDirectory
@@ -447,6 +464,9 @@ type DiffWithReferenceCommandTests() =
             let reference = { ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = referenceDirectoryId }
 
             match route.ToLowerInvariant() with
+            | "/libraries/catalog/get" ->
+                let catalog = Grace.Types.Library.LibraryCatalogDto.CreateInitial(repositoryId, NodaTime.Instant.MinValue, "loopback")
+                200, serialize (GraceReturnValue.Create { catalog with Libraries = [| "library" |] } "server")
             | "/branch/getsaves"
             | "/branch/getcommits"
             | "/branch/getcheckpoints" -> 200, serialize (GraceReturnValue.Create [| reference |] "server")
@@ -510,7 +530,7 @@ type DiffWithReferenceCommandTests() =
             let configuration = Current()
             configuration.OwnerId <- Guid.NewGuid()
             configuration.OrganizationId <- Guid.NewGuid()
-            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.RepositoryId <- repositoryId
             configuration.BranchId <- Guid.NewGuid()
             configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
             configuration.ServerUri <- uri
@@ -623,6 +643,23 @@ type DiffWithReferenceCommandTests() =
 
             Assert.That(request.Blake3Hash1, Is.EqualTo firstHash)
             Assert.That(request.Blake3Hash2, Is.EqualTo secondHash))
+
+    /// With Watch stopped, editing only Library content must not stage it for a Reference diff.
+    [<Test>]
+    member _.``diff skips changed Library content without Watch``() =
+        withServer (fun _ -> None) (fun root requests ->
+            requests.Clear()
+
+            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+
+            File.WriteAllText(Path.Combine(root, "library", "private.txt"), "Library edit")
+
+            let exitCode, output, error = run [| "diff"; "save"; "--output"; "Json" |]
+
+            Assert.That(exitCode, Is.Zero, output + error)
+            Assert.That(routes requests, Does.Contain "/diff/getdiff")
+
+            Assert.That(requests |> Seq.exists (fun (_, body) -> body.Contains("private.txt")), Is.False))
 
     /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
     [<TestCase("save")>]

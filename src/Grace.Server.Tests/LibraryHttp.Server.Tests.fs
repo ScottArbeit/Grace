@@ -671,9 +671,8 @@ module ReferenceLibraryAnchorServerTests =
     open Grace.Types.Reference
     open Microsoft.Azure.Cosmos
 
-    /// Creates an isolated repository with one Library named "Library" and saves enabled on its main branch. Returns the
-    /// repository and its main branch.
-    let private createRepositoryAsync () =
+    /// Creates an isolated Repository with one Library and returns its main Branch with the initial Promotion.
+    let internal createLibraryRepositoryAsync () =
         task {
             let repositoryId = Guid.NewGuid()
             let repository = repositoryId.ToString("D")
@@ -701,7 +700,13 @@ module ReferenceLibraryAnchorServerTests =
             getBranch.BranchName <- "main"
             getBranch.CorrelationId <- generateCorrelationId ()
             let! branch, _ = LibraryHttp.post<BranchDto> "/branch/get" getBranch
+            return repository, branch
+        }
 
+    /// Enables Saves for the Reference anchor scenarios.
+    let private createRepositoryAsync () =
+        task {
+            let! repository, branch = createLibraryRepositoryAsync ()
             let enableSave = Parameters.Branch.EnableFeatureParameters()
             LibraryHttp.scope repository enableSave
             enableSave.BranchId <- string branch.BranchId

@@ -462,11 +462,42 @@ module PromotionSetCommandTests =
     /// Runs conflicts show for a PromotionSet whose steps are current.
     let private runConflictsShow = runConflictsShowWith (Some false)
 
-    /// A continuation must use the first block even when the step and computation counter repeat.
-    [<Test>]
-    let ``conflicts show all follows the saved block and returns every path as JSON`` () =
-        let id, step = Guid.NewGuid(), Guid.NewGuid()
-        let dto = { PromotionSetDto.Default with PromotionSetId = id; Status = PromotionSetStatus.Blocked }
+    /// Builds a step with the supplied conflict state.
+    let private step order conflictStatus artifactId =
+        {
+            StepId = Guid.NewGuid()
+            Order = order
+            OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
+            OriginalBasePromotionReferenceId = Guid.NewGuid()
+            OriginalBaseDirectoryVersionId = Guid.NewGuid()
+            ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+            AppliedDirectoryVersionId = Guid.NewGuid()
+            ConflictSummaryArtifactId = artifactId
+            ConflictStatus = conflictStatus
+        }
+
+    /// Builds a blocked PromotionSet whose saved steps carry no conflict rows, as the first blocked computation leaves it.
+    let private blockedPromotionSet (reason: string option) =
+        { PromotionSetDto.Default with
+            PromotionSetId = Guid.NewGuid()
+            Steps =
+                [
+                    step 0 StepConflictStatus.NoConflicts Option.None
+                    step 1 StepConflictStatus.NoConflicts Option.None
+                ]
+            Status = PromotionSetStatus.Blocked
+            StepsComputationStatus = StepsComputationStatus.ComputeFailed
+            StepsComputationAttempt = 0
+            StepsComputationError = reason
+        }
+
+    /// A complete path list can come from reconstruction even when the report cannot be read.
+    [<TestCase("Not saved"); TestCase("Unavailable"); TestCase("Available")>]
+    let ``conflicts show all preserves the blocked step and report status across pages`` (status: string) =
+        let blocked = blockedPromotionSet (Some "binary")
+        let last = step 2 StepConflictStatus.NoConflicts Option.None
+        let dto = { blocked with Steps = blocked.Steps @ [ last ] }
+        let id = dto.PromotionSetId
         let calls = ResizeArray<ConflictInspectionRequest>()
 
         let read _ _ (request: ConflictInspectionRequest) =
@@ -490,11 +521,11 @@ module PromotionSetCommandTests =
             let page =
                 {
                     PromotionSetId = id
-                    StepId = step
+                    StepId = last.StepId
                     Order = 3
                     BlockedCorrelationId = "blocked"
                     Reason = "binary"
-                    ReportStatus = "Not saved"
+                    ReportStatus = status
                     TotalCount = 2
                     AvailableCount = 2
                     ReturnedCount = 1
@@ -545,6 +576,9 @@ module PromotionSetCommandTests =
 
             let page = json.RootElement.GetProperty("ReturnValue").GetProperty("ConflictInspection")
 
+            Assert.That(page.GetProperty("ReportStatus").GetString(), Is.EqualTo status)
+            Assert.That(page.GetProperty("StepId").GetGuid(), Is.EqualTo last.StepId)
+            Assert.That(page.GetProperty("Order").GetInt32(), Is.EqualTo 3)
             Assert.That(page.GetProperty("Entries").GetArrayLength(), Is.EqualTo 2)
             let first = page.GetProperty("Entries")[0]
             Assert.That(first.GetProperty("AccumulatedPath").GetString(), Is.EqualTo "src/b.fs")
@@ -571,6 +605,8 @@ module PromotionSetCommandTests =
                 |> Async.RunSynchronously
 
             Assert.That(textCode, Is.Zero)
+            Assert.That(writer.ToString(), Does.Contain($"Step 3 of 3 ({last.StepId})"))
+            Assert.That(writer.ToString(), Does.Contain($"Conflict report {status}."))
             Assert.That(writer.ToString(), Does.Contain("Accumulated  src/b.fs"))
             Assert.That(writer.ToString(), Does.Contain("Incoming     Src/b.fs"))
             Assert.That(writer.ToString(), Does.Contain("Incoming     (absent)"))
@@ -578,34 +614,114 @@ module PromotionSetCommandTests =
             Console.SetOut original
             setAnsiConsoleOutput original
 
-    /// Builds a step with the supplied conflict state.
-    let private step order conflictStatus artifactId =
-        {
-            StepId = Guid.NewGuid()
-            Order = order
-            OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = Guid.NewGuid() }
-            OriginalBasePromotionReferenceId = Guid.NewGuid()
-            OriginalBaseDirectoryVersionId = Guid.NewGuid()
-            ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
-            AppliedDirectoryVersionId = Guid.NewGuid()
-            ConflictSummaryArtifactId = artifactId
-            ConflictStatus = conflictStatus
-        }
+    /// A reviewer must be able to distinguish an unrepresentable character from a literal question mark.
+    [<Test>]
+    let ``proposal preview escapes only text the console cannot display safely`` () =
+        let text = "λ\r\n?"
+        let label, preview = PromotionSetCommand.proposalPreview Text.Encoding.ASCII text
+        Assert.That(label, Does.Contain "JSON")
+        Assert.That(JsonSerializer.Deserialize<string>(preview), Is.EqualTo text)
+        Assert.That(preview |> Seq.forall Char.IsAscii, Is.True)
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.UTF8 text, Is.EqualTo(("Proposed text:", text)))
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.ASCII "?", Is.EqualTo(("Proposed text:", "?")))
 
-    /// Builds a blocked PromotionSet whose saved steps carry no conflict rows, as the first blocked computation leaves it.
-    let private blockedPromotionSet (reason: string option) =
-        { PromotionSetDto.Default with
-            PromotionSetId = Guid.NewGuid()
-            Steps =
-                [
-                    step 0 StepConflictStatus.NoConflicts Option.None
-                    step 1 StepConflictStatus.NoConflicts Option.None
-                ]
-            Status = PromotionSetStatus.Blocked
-            StepsComputationStatus = StepsComputationStatus.ComputeFailed
-            StepsComputationAttempt = 0
-            StepsComputationError = reason
-        }
+    /// Single-path inspection shows the saved proposal without interpreting file text as markup.
+    [<Test>]
+    let ``conflicts show distinguishes text empty file deletion and missing proposal`` () =
+        let id = Guid.NewGuid()
+        let dto = { PromotionSetDto.Default with PromotionSetId = id; Status = PromotionSetStatus.Blocked }
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds
+                    [|
+                        "promotion-set"
+                        "conflicts"
+                        "show"
+                        "--promotion-set"
+                        string id
+                        "--path"
+                        "a"
+                    |]
+            )
+
+        for proposal, expected in
+            [
+                Some(ConflictProposal.Text "[green]reviewed"), "[green]reviewed"
+                Some(ConflictProposal.Text ""), "keep an empty file"
+                Some ConflictProposal.Delete, "delete this file"
+                Option.None, "No saved proposal"
+            ] do
+            let read _ _ (request: ConflictInspectionRequest) =
+                Assert.That(request.Path, Is.EqualTo "a")
+
+                let outcome =
+                    {
+                        ModelResolution = "reason"
+                        Confidence = 0.1
+                        Accepted = Option.None
+                        Proposal = System.Text.Json.Serialization.Skippable.ofOption proposal
+                    }
+
+                let analysis =
+                    { FilePath = "a"; OriginalHunks = []; ProposedResolution = Some outcome; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+
+                let entry =
+                    {
+                        RelativePath = "a"
+                        Kind = "modify/modify"
+                        IsBinary = Some false
+                        BaseSha256 = Option.None
+                        AccumulatedPath = Option.None
+                        IncomingPath = Option.None
+                        AccumulatedSha256 = Option.None
+                        IncomingSha256 = Option.None
+                        Proposed = Some proposal.IsSome
+                        Accepted = Option.None
+                        Analysis = Some analysis
+                    }
+
+                let page =
+                    {
+                        PromotionSetId = id
+                        StepId = Guid.NewGuid()
+                        Order = 1
+                        BlockedCorrelationId = "blocked"
+                        Reason = "review"
+                        ReportStatus = "Available"
+                        TotalCount = 1
+                        AvailableCount = 1
+                        ReturnedCount = 1
+                        Complete = true
+                        NextOffset = Option.None
+                        Recovery = Option.None
+                        Entries = [ entry ]
+                    }
+
+                Task.FromResult(
+                    Ok(
+                        (GraceReturnValue.Create dto "corr")
+                            .enhance("ConflictInspection", JsonSerializer.SerializeToElement(page, Grace.Shared.Constants.JsonSerializerOptions))
+                    )
+                )
+
+            use writer = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut writer
+                setAnsiConsoleOutput writer
+
+                let code =
+                    PromotionSetCommand.showConflictsWith read (fun _ _ -> failwith "unexpected Artifact lookup") parsed
+                    |> Async.AwaitTask
+                    |> Async.RunSynchronously
+
+                Assert.That(code, Is.Zero)
+                Assert.That(writer.ToString(), Does.Contain expected)
+            finally
+                Console.SetOut original
+                setAnsiConsoleOutput original
 
     /// Verifies that a blocked PromotionSet shows its escaped blocking reason instead of claiming no conflicts.
     [<Test>]

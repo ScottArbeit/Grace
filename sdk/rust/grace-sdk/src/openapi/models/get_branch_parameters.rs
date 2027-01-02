@@ -11,7 +11,7 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// GetBranchParameters : Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+/// GetBranchParameters : Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetBranchParameters {
     /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
@@ -36,18 +36,18 @@ pub struct GetBranchParameters {
     pub branch_id: Option<uuid::Uuid>,
     #[serde(rename = "BranchName", skip_serializing_if = "Option::is_none")]
     pub branch_name: Option<String>,
-    /// Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-    #[serde(rename = "Sha256Hash", skip_serializing_if = "Option::is_none")]
-    pub sha256_hash: Option<String>,
     #[serde(rename = "ReferenceId", skip_serializing_if = "Option::is_none")]
     pub reference_id: Option<uuid::Uuid>,
     /// Accepted for client compatibility; /branch/get and /branch/getParentBranch do not read it.
     #[serde(rename = "IncludeDeleted", skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
+    /// Ask /branch/get to verify whether the latest Reference protects an unchanged Branch Switch root. Ignored by /branch/getParentBranch.
+    #[serde(rename = "IncludeSwitchSaveProtection", skip_serializing_if = "Option::is_none")]
+    pub include_switch_save_protection: Option<bool>,
 }
 
 impl GetBranchParameters {
-    /// Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+    /// Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
     pub fn new() -> GetBranchParameters {
         GetBranchParameters {
             correlation_id: None,
@@ -60,9 +60,9 @@ impl GetBranchParameters {
             repository_name: None,
             branch_id: None,
             branch_name: None,
-            sha256_hash: None,
             reference_id: None,
             include_deleted: None,
+            include_switch_save_protection: None,
         }
     }
 }

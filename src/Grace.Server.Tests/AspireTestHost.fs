@@ -1567,6 +1567,9 @@ module AspireTestHost =
                             for requiredContainerName, partitionKeyPaths in requiredContainers do
                                 let properties = ContainerProperties(requiredContainerName, partitionKeyPaths :> IReadOnlyList<string>)
 
+                                if requiredContainerName = containerName then
+                                    Program.AddReminderIndex properties
+
                                 let! response = database.Database.CreateContainerIfNotExistsAsync(properties).WaitAsync(perCallTimeout)
 
                                 let actualPaths = response.Resource.PartitionKeyPaths |> Seq.toArray

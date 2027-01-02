@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Grace.Server.Middleware
 open Grace.Shared.Validation.Errors
+open Grace.Shared.Parameters.Approval
 open Grace.Types.Common
 open Microsoft.AspNetCore.Http
 open NUnit.Framework
@@ -41,6 +42,48 @@ type ValidateIdsDecisionsTests() =
     /// Builds endpoint With Metadata test data for the server unit validate Ids Decisions scenarios in this file.
     let endpointWithMetadata (metadata: obj array) =
         Endpoint(RequestDelegate(fun _ -> Task.CompletedTask), EndpointMetadataCollection(metadata), "test endpoint")
+
+    /// Policy requests must fail before resolving a name. Other Repository routes still allow lookup by name.
+    [<Test>]
+    member _.PolicyScopeRequiresAnIdBeforeNameResolution() =
+        task {
+            let owner, organization, repository = string (Guid.NewGuid()), string (Guid.NewGuid()), string (Guid.NewGuid())
+
+            for route, (body: ApprovalPolicyParameters) in
+                [
+                    "create", CreateApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "list", ListApprovalPoliciesParameters() :> ApprovalPolicyParameters
+                    "evaluate", EvaluateApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "show", ShowApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "update", UpdateApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "enable", EnableApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "disable", DisableApprovalPolicyParameters() :> ApprovalPolicyParameters
+                    "delete", DeleteApprovalPolicyParameters() :> ApprovalPolicyParameters
+                ] do
+                body.OwnerId <- owner
+                body.OrganizationId <- organization
+                let path = "/approval/policy/" + route
+                let properties = ValidateIdsDecisions.discoverEntityProperties (body.GetType())
+
+                for name in [ "known-repo"; "missing-repo"; "" ] do
+                    body.RepositoryName <- name
+
+                    for id in [ null; ""; " "; string Guid.Empty; "bad"; repository ] do
+                        body.RepositoryId <- id
+                        let! error = ValidateIdsDecisions.firstFormatError path properties body
+
+                        let expected =
+                            if id = repository then
+                                None
+                            else
+                                Some "RepositoryId is required and must be a non-empty GUID."
+
+                        Assert.That(error, Is.EqualTo(expected), route + " " + name)
+
+            let other = ApprovalRequestParameters(OwnerId = owner, OrganizationId = organization, RepositoryName = "known-repo")
+            let! error = ValidateIdsDecisions.firstFormatError "/approval/request/list" (ValidateIdsDecisions.discoverEntityProperties (other.GetType())) other
+            Assert.That(error, Is.EqualTo(None))
+        }
 
     /// A POST and a GET on the same path are different routes: each resolves its own body type, whichever ValidateIds
     /// saw first, and a route with a token in it resolves its own type for every token.

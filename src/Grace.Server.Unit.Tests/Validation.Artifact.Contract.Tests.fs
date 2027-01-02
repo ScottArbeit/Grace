@@ -18,6 +18,25 @@ open System.Threading.Tasks
 [<Parallelizable(ParallelScope.All)>]
 type ValidationArtifactContractTests() =
 
+    /// An omitted list defaults to empty. An explicit null must fail before any Artifact lookup.
+    [<Test>]
+    member _.ArtifactIdsDistinguishNullFromOmittedAndEmpty() =
+        let valid = string (Guid.NewGuid())
+
+        for json, expected in
+            [
+                "{}", Ok()
+                """{"ArtifactIds":[]}""", Ok()
+                $"""{{"ArtifactIds":["{valid}"]}}""", Ok()
+                """{"ArtifactIds":null}""", Error ValidationResultError.InvalidArtifactId
+                """{"ArtifactIds":[null]}""", Error ValidationResultError.InvalidArtifactId
+                """{"ArtifactIds":[" "]}""", Error ValidationResultError.InvalidArtifactId
+                """{"ArtifactIds":["invalid"]}""", Error ValidationResultError.InvalidArtifactId
+                $"""{{"ArtifactIds":["{valid}","{Guid.Empty}"]}}""", Error ValidationResultError.InvalidArtifactId
+            ] do
+            let parameters = Grace.Shared.Utilities.deserialize<RecordValidationResultParameters> json
+            Assert.That(ValidationResult.validateArtifactIds parameters.ArtifactIds, Is.EqualTo(expected), json)
+
     /// Verifies that artifact Blob Path Matches Contract.
     [<Test>]
     member _.ArtifactBlobPathMatchesContract() =

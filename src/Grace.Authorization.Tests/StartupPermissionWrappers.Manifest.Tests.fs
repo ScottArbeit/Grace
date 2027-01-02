@@ -17,7 +17,7 @@ type StartupPermissionWrapperManifestTests() =
     /// The operations and resource kinds a security requirement names.
     let rec checksInSecurity security =
         match security with
-        | Authorized (operation, resourceKind) -> [ operation, resourceKind ]
+        | Authorized(operation, resourceKind) -> [ operation, resourceKind ]
         | AnyOf requirements
         | AllOf requirements -> requirements |> List.collect checksInSecurity
         | AllowAnonymous
@@ -26,11 +26,10 @@ type StartupPermissionWrapperManifestTests() =
     /// Asserts that each route has exactly one manifest entry and that it records `expectedSecurity`.
     let assertRoutesUseSecurity (expectedSecurity: EndpointSecurity) routes =
         for method_, path in routes do
-            match definitions
-                  |> List.filter (fun definition ->
-                      definition.Method = method_
-                      && definition.Path = path)
-                with
+            match
+                definitions
+                |> List.filter (fun definition -> definition.Method = method_ && definition.Path = path)
+            with
             | [ definition ] ->
                 Assert.That(
                     definition.Security,
@@ -55,8 +54,11 @@ type StartupPermissionWrapperManifestTests() =
             "GET",
             "/usage/storage",
             "StorageUsage.GetStorage",
-            AnyOf [ Authorized(Operation.OwnerAdmin, ResourceKind.Owner)
-                    Authorized(Operation.RepositoryAdmin, ResourceKind.Repository) ]
+            AnyOf
+                [
+                    Authorized(Operation.OwnerAdmin, ResourceKind.Owner)
+                    Authorized(Operation.RepositoryAdmin, ResourceKind.Repository)
+                ]
             "GET", "/metrics", "MetricsAuthorization", Authorized(Operation.SystemAdmin, ResourceKind.System)
         ]
 
@@ -69,107 +71,83 @@ type StartupPermissionWrapperManifestTests() =
                 Authorized(Operation.PathWrite, ResourceKind.Path)
             ]
 
-        Map.ofList [ ("POST", "/directory/create"), ("(composeHandlers requireRepositoryRead DirectoryVersion.Create)", stagingChecks)
-                     ("POST", "/directory/saveDirectoryVersions"),
-                     ("(composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)", stagingChecks) ]
+        Map.ofList
+            [
+                ("POST", "/directory/create"), ("(composeHandlers requireRepositoryRead DirectoryVersion.Create)", stagingChecks)
+                ("POST", "/directory/saveDirectoryVersions"), ("(composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)", stagingChecks)
+            ]
 
     /// What StorageAuthorizationResources.requireUploadScope checks for every upload wrapper that delegates to it.
     let uploadScopeSecurity =
-        AnyOf [ Authorized(Operation.PathWrite, ResourceKind.Repository)
-                AllOf [ Authorized(Operation.RepositoryRead, ResourceKind.Repository)
-                        Authorized(Operation.BranchWrite, ResourceKind.Branch) ] ]
+        AnyOf
+            [
+                Authorized(Operation.PathWrite, ResourceKind.Repository)
+                AllOf
+                    [
+                        Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+                        Authorized(Operation.BranchWrite, ResourceKind.Branch)
+                    ]
+            ]
 
     /// What each Startup.Server.fs permission wrapper requires, in the manifest's terms.
     let startupWrapperSecurity =
         let one operation resourceKind = Authorized(operation, resourceKind)
 
-        let upload =
-            AllOf [ one Operation.PathWrite ResourceKind.Path
-                    uploadScopeSecurity ]
+        let upload = AllOf [ one Operation.PathWrite ResourceKind.Path; uploadScopeSecurity ]
 
-        let anyOf operations resourceKind =
-            AnyOf(
-                operations
-                |> List.map (fun operation -> Authorized(operation, resourceKind))
-            )
+        let anyOf operations resourceKind = AnyOf(operations |> List.map (fun operation -> Authorized(operation, resourceKind)))
 
-        Map.ofList [ "requireSystemAdmin", one Operation.SystemAdmin ResourceKind.System
-                     "requireSystemOperateOrAdmin",
-                     anyOf
-                         [
-                             Operation.SystemAdmin
-                             Operation.SystemOperate
-                         ]
-                         ResourceKind.System
-                     "requireOwnerAdmin", one Operation.OwnerAdmin ResourceKind.Owner
-                     "requireOwnerWriteOrAdmin",
-                     anyOf
-                         [
-                             Operation.OwnerAdmin
-                             Operation.OwnerWrite
-                         ]
-                         ResourceKind.Owner
-                     "requireOwnerRead", one Operation.OwnerRead ResourceKind.Owner
-                     "requireOrganizationAdmin", one Operation.OrganizationAdmin ResourceKind.Organization
-                     "requireOrganizationWriteOrAdmin",
-                     anyOf
-                         [
-                             Operation.OrganizationAdmin
-                             Operation.OrganizationWrite
-                         ]
-                         ResourceKind.Organization
-                     "requireOrganizationRead", one Operation.OrganizationRead ResourceKind.Organization
-                     "requireRepositoryAdmin", one Operation.RepositoryAdmin ResourceKind.Repository
-                     "requireRepositoryWriteOrAdmin",
-                     anyOf
-                         [
-                             Operation.RepositoryAdmin
-                             Operation.RepositoryWrite
-                         ]
-                         ResourceKind.Repository
-                     "requireRepositoryRead", one Operation.RepositoryRead ResourceKind.Repository
-                     "requireWholeRootRead", one Operation.RepositoryRead ResourceKind.Repository
-                     "requireRepositoryWrite", one Operation.RepositoryWrite ResourceKind.Repository
-                     "requireLibraryRead", one Operation.LibraryRead ResourceKind.Repository
-                     "requireLibraryWrite", one Operation.LibraryWrite ResourceKind.Repository
-                     "requireArtifactRepositoryRead", one Operation.RepositoryRead ResourceKind.Repository
-                     "requireBranchAdmin", one Operation.BranchAdmin ResourceKind.Branch
-                     "requireBranchWriteOrAdmin",
-                     anyOf
-                         [
-                             Operation.BranchAdmin
-                             Operation.BranchWrite
-                         ]
-                         ResourceKind.Branch
-                     "requireBranchRead", one Operation.BranchRead ResourceKind.Branch
-                     "requireBranchWrite", one Operation.BranchWrite ResourceKind.Branch
-                     "requireApprovalPolicyManage", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalPolicyShow", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalPolicyUpdate", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalPolicyEnable", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalPolicyDisable", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalPolicyDelete", one Operation.ApprovalPolicyManage ResourceKind.Repository
-                     "requireApprovalRequestRead", one Operation.ApprovalRequestRead ResourceKind.Repository
-                     "requireApprovalRequestShow", one Operation.ApprovalRequestRead ResourceKind.Repository
-                     "requireApprovalRequestHistory", one Operation.ApprovalRequestRead ResourceKind.Repository
-                     "requireApprovalRequestApprove", one Operation.ApprovalRequestRespond ResourceKind.Repository
-                     "requireApprovalRequestReject", one Operation.ApprovalRequestRespond ResourceKind.Repository
-                     "requireWebhookRuleManage", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleShow", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleUpdate", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleEnable", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleDisable", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleDelete", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookRuleTest", one Operation.WebhookManage ResourceKind.Repository
-                     "requireWebhookDeliveryRead", one Operation.WebhookDeliveryRead ResourceKind.Repository
-                     "requireWebhookDeliveryShow", one Operation.WebhookDeliveryRead ResourceKind.Repository
-                     "requirePathWrite", upload
-                     "requirePathWriteForUploadUri", upload
-                     "requirePathWriteForContentBlockUploadUri", upload
-                     "requirePathWriteForUploadSession", upload
-                     "requirePathRead", one Operation.PathRead ResourceKind.Path
-                     "requireAnnotatePathRead", one Operation.PathRead ResourceKind.Path
-                     "requirePathReadForContentBlockDownloadUri", one Operation.PathRead ResourceKind.Path ]
+        Map.ofList
+            [
+                "requireSystemAdmin", one Operation.SystemAdmin ResourceKind.System
+                "requireSystemOperateOrAdmin", anyOf [ Operation.SystemAdmin; Operation.SystemOperate ] ResourceKind.System
+                "requireOwnerAdmin", one Operation.OwnerAdmin ResourceKind.Owner
+                "requireOwnerWriteOrAdmin", anyOf [ Operation.OwnerAdmin; Operation.OwnerWrite ] ResourceKind.Owner
+                "requireOwnerRead", one Operation.OwnerRead ResourceKind.Owner
+                "requireOrganizationAdmin", one Operation.OrganizationAdmin ResourceKind.Organization
+                "requireOrganizationWriteOrAdmin", anyOf [ Operation.OrganizationAdmin; Operation.OrganizationWrite ] ResourceKind.Organization
+                "requireOrganizationRead", one Operation.OrganizationRead ResourceKind.Organization
+                "requireRepositoryListing", one Operation.OrganizationRead ResourceKind.Organization
+                "requireRepositoryAdmin", one Operation.RepositoryAdmin ResourceKind.Repository
+                "requireRepositoryWriteOrAdmin", anyOf [ Operation.RepositoryAdmin; Operation.RepositoryWrite ] ResourceKind.Repository
+                "requireRepositoryRead", one Operation.RepositoryRead ResourceKind.Repository
+                "requireWholeRootRead", one Operation.RepositoryRead ResourceKind.Repository
+                "requireRepositoryWrite", one Operation.RepositoryWrite ResourceKind.Repository
+                "requireLibraryRead", one Operation.LibraryRead ResourceKind.Repository
+                "requireLibraryWrite", one Operation.LibraryWrite ResourceKind.Repository
+                "requireArtifactRepositoryRead", one Operation.RepositoryRead ResourceKind.Repository
+                "requireBranchAdmin", one Operation.BranchAdmin ResourceKind.Branch
+                "requireBranchWriteOrAdmin", anyOf [ Operation.BranchAdmin; Operation.BranchWrite ] ResourceKind.Branch
+                "requireBranchRead", one Operation.BranchRead ResourceKind.Branch
+                "requireBranchWrite", one Operation.BranchWrite ResourceKind.Branch
+                "requireApprovalPolicyManage", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalPolicyShow", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalPolicyUpdate", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalPolicyEnable", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalPolicyDisable", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalPolicyDelete", one Operation.ApprovalPolicyManage ResourceKind.Repository
+                "requireApprovalRequestRead", one Operation.ApprovalRequestRead ResourceKind.Repository
+                "requireApprovalRequestShow", one Operation.ApprovalRequestRead ResourceKind.Repository
+                "requireApprovalRequestHistory", one Operation.ApprovalRequestRead ResourceKind.Repository
+                "requireApprovalRequestApprove", one Operation.ApprovalRequestRespond ResourceKind.Repository
+                "requireApprovalRequestReject", one Operation.ApprovalRequestRespond ResourceKind.Repository
+                "requireWebhookRuleManage", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleShow", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleUpdate", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleEnable", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleDisable", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleDelete", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookRuleTest", one Operation.WebhookManage ResourceKind.Repository
+                "requireWebhookDeliveryRead", one Operation.WebhookDeliveryRead ResourceKind.Repository
+                "requireWebhookDeliveryShow", one Operation.WebhookDeliveryRead ResourceKind.Repository
+                "requirePathWrite", upload
+                "requirePathWriteForUploadUri", upload
+                "requirePathWriteForContentBlockUploadUri", upload
+                "requirePathWriteForUploadSession", upload
+                "requirePathRead", one Operation.PathRead ResourceKind.Path
+                "requireAnnotatePathRead", one Operation.PathRead ResourceKind.Path
+                "requirePathReadForContentBlockDownloadUri", one Operation.PathRead ResourceKind.Path
+            ]
 
     /// Matches a Startup.Server.fs permission wrapper name, such as `requireOwnerAdmin`, but not `requiresPermission`.
     let wrapperNameRegex = Regex("\\brequire[A-Z]\\w*", RegexOptions.CultureInvariant)
@@ -194,11 +172,7 @@ type StartupPermissionWrapperManifestTests() =
         | [] when metadata.Contains("AllowAnonymousAttribute", StringComparison.Ordinal) -> AllowAnonymous
         | [] -> Authenticated
         | [ wrapper ] -> startupWrapperSecurity[wrapper]
-        | _ ->
-            AllOf(
-                wrappers
-                |> List.map (fun wrapper -> startupWrapperSecurity[wrapper])
-            )
+        | _ -> AllOf(wrappers |> List.map (fun wrapper -> startupWrapperSecurity[wrapper]))
 
     /// Verifies the manifest records the Startup wrappers and any additional checks in the handler.
     [<Test>]
@@ -212,9 +186,7 @@ type StartupPermissionWrapperManifestTests() =
 
         let manifestSecurity (method_, path) =
             definitions
-            |> List.tryFind (fun definition ->
-                definition.Method = method_
-                && definition.Path = path)
+            |> List.tryFind (fun definition -> definition.Method = method_ && definition.Path = path)
             |> Option.map (fun definition -> definition.Security)
 
         let registeredMoreThanOnce =
@@ -232,11 +204,8 @@ type StartupPermissionWrapperManifestTests() =
 
                 // The handler's own checks count only when the route registers the handler that makes them.
                 let enforced =
-                    match
-                        routesThatAlsoCheckInHandler
-                        |> Map.tryFind (method_, path)
-                        with
-                    | Some (checkingHandler, handlerChecks) when handler = checkingHandler -> AllOf(wrapped :: handlerChecks)
+                    match routesThatAlsoCheckInHandler |> Map.tryFind (method_, path) with
+                    | Some(checkingHandler, handlerChecks) when handler = checkingHandler -> AllOf(wrapped :: handlerChecks)
                     | _ -> wrapped
 
                 match manifestSecurity (method_, path) with
@@ -323,7 +292,7 @@ type StartupPermissionWrapperManifestTests() =
         // makes checks of its own, compared separately below.
         let resolverRegex =
             Regex(
-                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|\\w+Resources?FromContext"
+                "\\b(?:requiresWholeRootRead|artifactRepositoryPermissionFromQuery|resolveStored\\w+|resolvePolicyForManage|\\w+Resources?FromContext"
                 + "|(?<=StorageAuthorizationResources\\.)\\w+Resources?|contentBlockDownloadResource|pathResource)\\b"
             )
 
@@ -335,12 +304,13 @@ type StartupPermissionWrapperManifestTests() =
         let resolverDefinition name =
             let pattern = $"(?ms)^(?<indent> +)let (?:private |internal )?{name}\\b.*?(?=^\\k<indent>\\S|\\z)"
 
-            match resolverSources
-                  |> List.collect (fun source ->
-                      Regex.Matches(source, pattern)
-                      |> Seq.map (fun definition -> definition.Value)
-                      |> Seq.toList)
-                with
+            match
+                resolverSources
+                |> List.collect (fun source ->
+                    Regex.Matches(source, pattern)
+                    |> Seq.map (fun definition -> definition.Value)
+                    |> Seq.toList)
+            with
             | [ definition ] -> definition
             | found -> invalidOp $"Expected one definition of {name} in the resolver sources, found {found.Length}."
 
@@ -356,9 +326,7 @@ type StartupPermissionWrapperManifestTests() =
                 text
             else
                 text
-                + (added
-                   |> Seq.map resolverDefinition
-                   |> String.concat Environment.NewLine)
+                + (added |> Seq.map resolverDefinition |> String.concat Environment.NewLine)
                 |> withResolvers (included + added)
 
         /// The case names of `union` that `source` uses.
@@ -368,7 +336,7 @@ type StartupPermissionWrapperManifestTests() =
             |> Set.ofSeq
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for name, body in definedWrappers do
                     let ownSecurity, tableDelegates =
                         match startupWrapperSecurity[name] with
@@ -386,30 +354,16 @@ type StartupPermissionWrapperManifestTests() =
 
                     Assert.That(
                         casesNamed "Operation" source,
-                        Is.EquivalentTo(
-                            ownChecks
-                            |> List.map (fst >> string)
-                            |> Set.ofList
-                        ),
+                        Is.EquivalentTo(ownChecks |> List.map (fst >> string) |> Set.ofList),
                         $"{name} operations in startupWrapperSecurity"
                     )
 
                     let namedKinds = casesNamed "Resource" source
 
-                    if
-                        not
-                            (
-                                namedKinds.IsEmpty
-                                && scopeDependentResourceRegex.IsMatch source
-                            )
-                    then
+                    if not (namedKinds.IsEmpty && scopeDependentResourceRegex.IsMatch source) then
                         Assert.That(
                             namedKinds,
-                            Is.EquivalentTo(
-                                ownChecks
-                                |> List.map (snd >> string)
-                                |> Set.ofList
-                            ),
+                            Is.EquivalentTo(ownChecks |> List.map (snd >> string) |> Set.ofList),
                             $"{name} resource kinds in startupWrapperSecurity"
                         )
 
@@ -424,10 +378,7 @@ type StartupPermissionWrapperManifestTests() =
 
                 let uploadScopeChecks =
                     Regex.Matches(uploadScope, "\\bOperation\\.(\\w+)\\s+(\\w+)")
-                    |> Seq.map (fun check ->
-                        check.Groups[1].Value,
-                        uploadScopeKinds
-                        |> Map.tryFind check.Groups[2].Value)
+                    |> Seq.map (fun check -> check.Groups[1].Value, uploadScopeKinds |> Map.tryFind check.Groups[2].Value)
                     |> Seq.toList
 
                 Assert.That(
@@ -440,34 +391,36 @@ type StartupPermissionWrapperManifestTests() =
                 ))
         )
 
-    /// Verifies the OrganizationAdmin wrapper confirms the request's owner is the one Grace recorded for the organization
-    /// before it checks the permission, so an admin grant on one owner can't act on another owner's organization (#1254).
+    /// The listing and administration guards both check the recorded Owner before evaluating permissions.
     [<Test>]
-    member _.OrganizationAdminWrapperConfirmsTheRecordedOwner() =
-        let text = File.ReadAllText(startupPath)
+    member _.OrganizationWrappersConfirmTheRecordedOwner() =
+        let text = StartupSource.stripComments (File.ReadAllText(startupPath))
 
-        let definition =
-            Regex("let\\s+requireOrganizationAdmin\\s*:\\s*HttpHandler\\s*=(?<body>.*?)(?=///|\\blet\\s)", RegexOptions.Singleline)
-                .Match(text)
+        for wrapper in [ "requireOrganizationAdmin"; "requireRepositoryListing" ] do
+            let definition = Regex($"let\\s+{wrapper}\\s*:\\s*HttpHandler\\s*=(?<body>.*?)(?=\\blet\\s)", RegexOptions.Singleline).Match(text)
 
-        Assert.That(definition.Success, Is.True, "Startup.Server.fs must define requireOrganizationAdmin.")
+            let body = definition.Groups["body"].Value
+            Assert.That(body, Does.Contain "AuthorizationMiddleware.requiresRecordedOrganizationPermission", wrapper)
+            Assert.That(body, Does.Contain "getRecordedOrganizationOwner", wrapper)
 
-        let body = definition.Groups["body"].Value
-        Assert.That(body, Does.Contain "AuthorizationMiddleware.requiresPermissionOnRecordedScope")
-        Assert.That(body, Does.Contain "AuthorizationMiddleware.organizationRecordedUnderRequestOwner")
-        Assert.That(body, Does.Contain "getRecordedOrganizationOwner")
+        let registered =
+            StartupSource.parseStartupRouteRegistrations ()
+            |> List.filter (fun (_, path, _, _) -> path = "/organization/listRepositories")
+            |> List.map (fun (method_, _, handler, _) -> method_, handler)
+
+        Assert.That(
+            registered,
+            Is.EqualTo
+                [
+                    "POST", "(composeHandlers requireRepositoryListing Organization.ListRepositories)"
+                ]
+        )
 
     /// Verifies deleting or undeleting an owner or an organization requires admin on it (#1254).
     [<Test>]
     member _.OwnerAndOrganizationDeleteAndUndeleteRequireAdmin() =
-        [
-            "POST", "/owner/delete"
-            "POST", "/owner/undelete"
-        ]
+        [ "POST", "/owner/delete"; "POST", "/owner/undelete" ]
         |> assertRoutesUseSecurity (Authorized(Operation.OwnerAdmin, ResourceKind.Owner))
 
-        [
-            "POST", "/organization/delete"
-            "POST", "/organization/undelete"
-        ]
+        [ "POST", "/organization/delete"; "POST", "/organization/undelete" ]
         |> assertRoutesUseSecurity (Authorized(Operation.OrganizationAdmin, ResourceKind.Organization))

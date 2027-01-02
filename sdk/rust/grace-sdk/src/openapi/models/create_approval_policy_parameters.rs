@@ -27,8 +27,8 @@ pub struct CreateApprovalPolicyParameters {
     pub organization_id: Option<uuid::Uuid>,
     #[serde(rename = "OrganizationName", skip_serializing_if = "Option::is_none")]
     pub organization_name: Option<String>,
-    #[serde(rename = "RepositoryId", skip_serializing_if = "Option::is_none")]
-    pub repository_id: Option<uuid::Uuid>,
+    #[serde(rename = "RepositoryId")]
+    pub repository_id: uuid::Uuid,
     #[serde(rename = "RepositoryName", skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
     #[serde(rename = "TargetBranchId", skip_serializing_if = "Option::is_none")]
@@ -41,20 +41,12 @@ pub struct CreateApprovalPolicyParameters {
     pub subject: Option<String>,
     #[serde(rename = "RequiredResponder", skip_serializing_if = "Option::is_none")]
     pub required_responder: Option<String>,
-    #[serde(rename = "NotificationUrl", skip_serializing_if = "Option::is_none")]
-    pub notification_url: Option<String>,
-    #[serde(rename = "NotificationUrlSafety", skip_serializing_if = "Option::is_none")]
-    pub notification_url_safety: Option<models::OutboundUrlSafety>,
-    #[serde(rename = "AcknowledgeUnsafeLocalDevelopment", skip_serializing_if = "Option::is_none")]
-    pub acknowledge_unsafe_local_development: Option<bool>,
     #[serde(rename = "TimeoutSeconds", skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<i32>,
-    #[serde(rename = "OnTimeout", skip_serializing_if = "Option::is_none")]
-    pub on_timeout: Option<models::ApprovalTimeoutAction>,
 }
 
 impl CreateApprovalPolicyParameters {
-    pub fn new() -> CreateApprovalPolicyParameters {
+    pub fn new(repository_id: uuid::Uuid) -> CreateApprovalPolicyParameters {
         CreateApprovalPolicyParameters {
             correlation_id: None,
             principal: None,
@@ -62,18 +54,14 @@ impl CreateApprovalPolicyParameters {
             owner_name: None,
             organization_id: None,
             organization_name: None,
-            repository_id: None,
+            repository_id,
             repository_name: None,
             target_branch_id: None,
             approval_policy_id: None,
             name: None,
             subject: None,
             required_responder: None,
-            notification_url: None,
-            notification_url_safety: None,
-            acknowledge_unsafe_local_development: None,
             timeout_seconds: None,
-            on_timeout: None,
         }
     }
 }

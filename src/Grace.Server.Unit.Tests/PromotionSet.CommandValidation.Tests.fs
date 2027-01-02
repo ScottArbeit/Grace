@@ -16,6 +16,144 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 
+/// Exercise shutdown without a host, credentials, or Azure requests.
+type RecomputeCompletionTests() =
+    /// The CLI must receive the restart token exactly when termination is confirmed.
+    [<Test>]
+    member _.StatusWireIncludesOnlyTheRestartableToken() =
+        for status in
+            [
+                RecomputeStatus.Running
+                RecomputeStatus.Unconfirmed
+                RecomputeStatus.NotComputing
+                RecomputeStatus.Restartable
+            ] do
+            let ready = status = RecomputeStatus.Restartable
+            let id = if ready then Some(Guid.NewGuid()) else Option.None
+            let value = { RecomputeStatus = status; RestartAttemptId = System.Text.Json.Serialization.Skippable.ofOption id }
+            let json = System.Text.Json.JsonSerializer.Serialize(value, Constants.JsonSerializerOptions)
+            Assert.That(json.Contains("RestartAttemptId"), Is.EqualTo(ready))
+            let decoded = System.Text.Json.JsonSerializer.Deserialize<RecomputeStatusDto>(json, Constants.JsonSerializerOptions)
+            Assert.That(decoded, Is.EqualTo(value))
+
+    /// A live coordinator overrides even a positive lookup. A released reservation alone proves nothing.
+    [<Test>]
+    member _.RestartRequiresTheExactReceiptAndAttempt() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            use active = registry.TryEnter().Value
+            let identity = active.Identity
+            let mutable reads = 0
+
+            let lookup id =
+                reads <- reads + 1
+                Task.FromResult((id = identity.ProcessId))
+
+            let inspect = RecomputeCompletion.inspect registry lookup
+            let! running = inspect (Some identity)
+            Assert.That(running.RecomputeStatus, Is.EqualTo(RecomputeStatus.Running))
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption running.RestartAttemptId).IsNone)
+            let! legacy = inspect Option.None
+            Assert.That(legacy.RecomputeStatus, Is.EqualTo(RecomputeStatus.Unconfirmed))
+            Assert.That(reads, Is.Zero)
+            active.Dispose()
+            let! missing = inspect (Some { identity with ProcessId = Guid.NewGuid() })
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption missing.RestartAttemptId).IsNone)
+            let! ready = inspect (Some identity)
+            Assert.That(ready.RecomputeStatus, Is.EqualTo(RecomputeStatus.Restartable))
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption ready.RestartAttemptId).Value, Is.EqualTo(identity.AttemptId))
+            Assert.That(reads, Is.EqualTo(2))
+        }
+
+    /// Releasing the last coordinator after cancellation must not write a receipt or reopen admission.
+    [<Test>]
+    member _.CancelledDrainStaysClosedWithoutWriting() =
+        task {
+            use cancel = new System.Threading.CancellationTokenSource()
+            let registry = RecomputeCompletion.Registry()
+            let active = registry.TryEnter().Value
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, cancel.Token)
+            cancel.Cancel()
+
+            try
+                do! pending
+                Assert.Fail("Shutdown ignored cancellation.")
+            with :? OperationCanceledException ->
+                ()
+
+            active.Dispose()
+            Assert.That(writes, Is.Zero)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
+    /// Sealing is permanent even if the shutdown caller stops waiting.
+    [<Test>]
+    member _.DrainsAllAttemptsBeforeRecordingCompletion() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            let first = registry.TryEnter().Value
+            let second = registry.TryEnter().Value
+            Assert.That(first.AttemptId, Is.Not.EqualTo second.AttemptId)
+            Assert.That(first.ProcessId, Is.EqualTo second.ProcessId)
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, System.Threading.CancellationToken.None)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+            first.Dispose()
+            first.Dispose()
+            Assert.That(pending.IsCompleted, Is.False)
+            Assert.That(writes, Is.Zero)
+            second.Dispose()
+            do! pending
+            Assert.That(writes, Is.EqualTo 1)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
+    /// Missing, conflicting, and inaccessible receipts cannot prove completion.
+    [<Test>]
+    member _.OnlyExactCreateOrReadbackConfirmsCompletion() =
+        task {
+            let id = Guid.NewGuid()
+            let receipt = RecomputeCompletion.Receipt("deployment", id)
+            let mutable reads = 0
+            let mutable stored: string option = Option.None
+
+            let read (name: string) =
+                Assert.That(name, Is.EqualTo $"recompute-completion/v1/deployment/{id:N}.json")
+                reads <- reads + 1
+                Task.FromResult stored
+
+            let create _ body =
+                stored <- Some body
+                Task.CompletedTask
+
+            let lost _ _ = Task.FromException(TimeoutException())
+            let! absent = receipt.Confirm(lost, read)
+            Assert.That(absent, Is.False)
+            let! saved = receipt.Confirm(create, read)
+            Assert.That(saved, Is.True)
+            Assert.That(reads, Is.EqualTo 1)
+            let! replay = receipt.Confirm(lost, read)
+            Assert.That(replay, Is.True)
+            let! wrong = RecomputeCompletion.Receipt("other", id).Exists(fun _ -> Task.FromResult stored)
+            Assert.That(wrong, Is.False)
+            stored <- Some "{}"
+            let! malformed = receipt.Confirm(lost, read)
+            Assert.That(malformed, Is.False)
+            let! unavailable = receipt.Exists(fun _ -> Task.FromException<_>(TimeoutException()))
+            Assert.That(unavailable, Is.False)
+        }
+
 /// Covers private behavior in no-Aspire server unit tests.
 type private FixedApprovalPolicySnapshotResolver(policies: PromotionSetApprovalPolicySnapshot list) =
     interface IApprovalPolicySnapshotResolver with
@@ -59,26 +197,6 @@ type PromotionSetCommandValidationTests() =
             RepositoryId = dto.RepositoryId
             TargetBranchId = dto.TargetBranchId
             RequiredResponder = "role:ApprovalResponder"
-        }
-
-    /// Builds stored Approval Policy For test data for the server unit promotion Set Command Validation scenarios in this file.
-    let storedApprovalPolicyFor (dto: PromotionSetDto) (policy: PromotionSetApprovalPolicySnapshot) =
-        { ApprovalPolicy.Default with
-            ApprovalPolicyId = policy.ApprovalPolicyId
-            Version = policy.Version
-            Subject = policy.Subject
-            Scope =
-                { ApprovalScope.Default with
-                    OwnerId = dto.OwnerId
-                    OrganizationId = dto.OrganizationId
-                    RepositoryId = dto.RepositoryId
-                    TargetBranchId = dto.TargetBranchId
-                    ApprovalPolicyId = Some policy.ApprovalPolicyId
-                    ApprovalPolicyVersion = Some policy.Version
-                }
-            RequiredResponder = policy.RequiredResponder
-            TimeoutSeconds = policy.TimeoutSeconds
-            Status = ApprovalPolicyStatus.Enabled
         }
 
     /// Builds approval Request For test data for the server unit promotion Set Command Validation scenarios in this file.
@@ -202,6 +320,7 @@ type PromotionSetCommandValidationTests() =
                 {
                     Event = PromotionSetEventType.ApplyStarted
                     Metadata = createMetadata duplicateCorrelationId
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                 }
             ]
@@ -305,10 +424,7 @@ type PromotionSetCommandValidationTests() =
             let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
             let invalidPolicy = { approvalPolicyFor dto (Guid.NewGuid()) 1 with RequiredResponder = " " }
 
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto invalidPolicy)
-            |> ignore
-
-            let! summary = Grace.Server.PromotionSet.deriveApprovalSummary dto "corr-invalid-summary"
+            let! summary = Grace.Server.PromotionSet.summaryForPolicies [ invalidPolicy ] dto "corr-invalid-summary"
 
             Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Stale))
             Assert.That(summary.ApprovalPolicyId, Is.EqualTo(Some invalidPolicy.ApprovalPolicyId))
@@ -327,32 +443,12 @@ type PromotionSetCommandValidationTests() =
             let firstPolicy = approvalPolicyFor dto (Guid.NewGuid()) 1
             let secondPolicy = approvalPolicyFor dto (Guid.NewGuid()) 1
 
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto firstPolicy)
-            |> ignore
-
-            Grace.Server.ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto secondPolicy)
-            |> ignore
-
-            let! summary = Grace.Server.PromotionSet.deriveApprovalSummary dto "corr-multiple-summary"
+            let! summary = Grace.Server.PromotionSet.summaryForPolicies [ firstPolicy; secondPolicy ] dto "corr-multiple-summary"
 
             Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Stale))
             Assert.That(summary.ApprovalPolicyId.IsNone, Is.True)
             Assert.That(summary.Reason, Is.EqualTo(Some "Multiple enabled approval policies match promotion apply scope; apply requires exactly one."))
         }
-
-    /// Verifies that derived Approval Summary Keeps Explicit Expired Status When Request Expires At Is Past.
-    [<Test>]
-    member _.DerivedApprovalSummaryKeepsExplicitExpiredStatusWhenRequestExpiresAtIsPast() =
-        let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
-        let policy = approvalPolicyFor dto (Guid.NewGuid()) 1
-
-        let request = { approvalRequestFor dto policy with Status = ApprovalRequestStatus.Expired; ExpiresAt = Some(Instant.FromUtc(2026, 1, 1, 0, 0)) }
-
-        let summary = Grace.Server.PromotionSet.approvalSummaryFromRequest dto policy (Some request)
-
-        Assert.That(summary.State, Is.EqualTo(PromotionSetApprovalState.Expired))
-        Assert.That(summary.ApprovalPolicyId, Is.EqualTo(Some policy.ApprovalPolicyId))
-        Assert.That(summary.Reason, Is.EqualTo(Some "Approval request is expired."))
 
     /// Verifies that derived Approval Summary Reports Past Expires At Pending Request As Stale.
     [<Test>]

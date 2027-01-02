@@ -3526,7 +3526,7 @@ class BranchesApi:
     ) -> BranchReturnValue:
         """Get a branch.
 
-        Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -3597,7 +3597,7 @@ class BranchesApi:
     ) -> ApiResponse[BranchReturnValue]:
         """Get a branch.
 
-        Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -3668,7 +3668,7 @@ class BranchesApi:
     ) -> RESTResponseType:
         """Get a branch.
 
-        Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -4100,7 +4100,7 @@ class BranchesApi:
     ) -> ReferenceReturnValue:
         """Get a branch reference.
 
-        Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
 
         :param get_reference_parameters: (required)
         :type get_reference_parameters: GetReferenceParameters
@@ -4171,7 +4171,7 @@ class BranchesApi:
     ) -> ApiResponse[ReferenceReturnValue]:
         """Get a branch reference.
 
-        Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
 
         :param get_reference_parameters: (required)
         :type get_reference_parameters: GetReferenceParameters
@@ -4242,7 +4242,7 @@ class BranchesApi:
     ) -> RESTResponseType:
         """Get a branch reference.
 
-        Gets the Reference selected by ReferenceId. Sha256Hash is accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+        Gets the Reference selected by ReferenceId. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
 
         :param get_reference_parameters: (required)
         :type get_reference_parameters: GetReferenceParameters
@@ -4964,7 +4964,7 @@ class BranchesApi:
     ) -> BranchReturnValue:
         """Get the parent branch.
 
-        Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+        Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -5035,7 +5035,7 @@ class BranchesApi:
     ) -> ApiResponse[BranchReturnValue]:
         """Get the parent branch.
 
-        Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+        Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -5106,7 +5106,7 @@ class BranchesApi:
     ) -> RESTResponseType:
         """Get the parent branch.
 
-        Gets the parent branch of the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read.
+        Gets the parent branch of the branch selected by BranchId or BranchName. ReferenceId and IncludeDeleted are accepted but not read.
 
         :param get_branch_parameters: (required)
         :type get_branch_parameters: GetBranchParameters
@@ -5251,7 +5251,7 @@ class BranchesApi:
     ) -> ReferenceMaterializationBoundaryReturnValue:
         """Resolve a Connect materialization boundary.
 
-        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
 
         :param get_reference_materialization_boundary_parameters: (required)
         :type get_reference_materialization_boundary_parameters: GetReferenceMaterializationBoundaryParameters
@@ -5322,7 +5322,7 @@ class BranchesApi:
     ) -> ApiResponse[ReferenceMaterializationBoundaryReturnValue]:
         """Resolve a Connect materialization boundary.
 
-        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
 
         :param get_reference_materialization_boundary_parameters: (required)
         :type get_reference_materialization_boundary_parameters: GetReferenceMaterializationBoundaryParameters
@@ -5393,7 +5393,7 @@ class BranchesApi:
     ) -> RESTResponseType:
         """Resolve a Connect materialization boundary.
 
-        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time. Sha256Hash is accepted but not read.
+        Resolves one branch root and the opaque server-ordered Reference event cursor represented by that root. The root is selected by DirectoryVersionId, then ReferenceId, then ReferenceType; when none is given, Grace selects the later of the latest Promotion and the newest Rebase, the branch base, and the Promotion when both were created at the same time.
 
         :param get_reference_materialization_boundary_parameters: (required)
         :type get_reference_materialization_boundary_parameters: GetReferenceMaterializationBoundaryParameters

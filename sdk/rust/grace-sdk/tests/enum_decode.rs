@@ -5,9 +5,9 @@
 mod openapi;
 
 use openapi::models::{
-    ApprovalPolicy, ApprovalPolicyStatus, ApprovalTimeoutAction, FileVersion,
-    ObjectStorageProvider, OutboundUrlSafety, RepositoryDto, RepositoryStatus,
-    RepositoryVisibility, UploadSessionDto, UploadSessionLifecycleState,
+    ApprovalPolicy, ApprovalPolicyStatus, FileVersion,
+    ObjectStorageProvider, OutboundUrlSafety, RepositoryDto,
+    RepositoryVisibility, UploadSessionDto, UploadSessionLifecycleState, WebhookRule,
     file_content_reference::ReferenceType,
 };
 use serde::de::DeserializeOwned;
@@ -28,7 +28,7 @@ fn reject<T: DeserializeOwned>(mut body: Value, path: &str, wrong: &str) {
     assert!(error.to_string().contains(wrong), "{path}: {error}");
 }
 
-/// Check both storage providers, repository status, and the case of the RepositoryType token.
+/// Check both storage providers and the case of the RepositoryType token.
 #[test]
 fn repository() {
     let bodies = vectors();
@@ -42,7 +42,6 @@ fn repository() {
         s3.object_storage_provider,
         Some(ObjectStorageProvider::AwsS3)
     );
-    assert_eq!(repo.repository_status, Some(RepositoryStatus::Active));
     let visibility: RepositoryVisibility =
         from_value(bodies["Repository"]["RepositoryType"].clone()).unwrap();
     assert_eq!(visibility, RepositoryVisibility::Private);
@@ -57,23 +56,25 @@ fn repository() {
         "/ObjectStorageProvider",
         "AWSS3",
     );
-    reject::<RepositoryDto>(bodies["Repository"].clone(), "/RepositoryStatus", "Active");
 }
 
-/// Decode the timeout action, policy status and nested URL safety.
+/// Decode the policy timeout in seconds and its status.
 #[test]
 fn approval_policy() {
     let body = &vectors()["ApprovalPolicy"];
     let policy: ApprovalPolicy = from_value(body.clone()).unwrap();
-    assert_eq!(policy.on_timeout, Some(ApprovalTimeoutAction::Reject));
+    assert_eq!(policy.timeout_seconds, Some(60));
     assert_eq!(policy.status, Some(ApprovalPolicyStatus::Disabled));
-    assert_eq!(
-        policy.notification_url.unwrap().safety,
-        Some(OutboundUrlSafety::PublicHttps)
-    );
-    reject::<ApprovalPolicy>(body.clone(), "/OnTimeout", "Reject");
     reject::<ApprovalPolicy>(body.clone(), "/Status", "Disabled");
-    reject::<ApprovalPolicy>(body.clone(), "/NotificationUrl/Safety", "PublicHttps");
+}
+
+/// Check nested URL safety on a webhook rule.
+#[test]
+fn webhook_rule() {
+    let body = &vectors()["WebhookRule"];
+    let rule: WebhookRule = from_value(body.clone()).unwrap();
+    assert_eq!(rule.url.unwrap().safety, Some(OutboundUrlSafety::PublicHttps));
+    reject::<WebhookRule>(body.clone(), "/Url/Safety", "PublicHttps");
 }
 
 /// Decode the content reference on a nonempty binary file.
