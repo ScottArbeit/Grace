@@ -67,10 +67,14 @@ module Config =
     /// A filtered working directory is read-only, including its subdirectories, with or without `--overwrite`.
     /// A file that names a Repository belongs to a connected working directory. A file that can't be read might.
     /// The caller holds the root's Connect lease, so no Connect can change the answer before the file is written.
-    let private describeWriteRefusal (root: string) graceConfigPath replacesExisting =
+    let internal describeWriteRefusal (inspection: Result<GraceConfigurationInspection, GraceConfigurationInspectionError>) graceConfigPath replacesExisting =
         task {
-            match tryInspectDirectoryConfiguration root with
-            | Error (ConfigurationFileMalformed (_, message)) when replacesExisting ->
+            let unreadable () = Some $"Grace did not overwrite '{graceConfigPath}' because it can't read the existing file. Nothing was changed."
+
+            match inspection with
+            | Ok saved when replacesExisting && saved.Path <> graceConfigPath -> return unreadable ()
+            | Error(ConfigurationFileNotFound _) when replacesExisting -> return unreadable ()
+            | Error(ConfigurationFileMalformed(_, message)) when replacesExisting ->
                 return
                     Some
                         $"Grace did not overwrite '{graceConfigPath}' because it can't read the file, so it can't tell whether this working directory is connected to a Repository. Nothing was changed. Repair the file, or use a new directory. {message}"
@@ -92,23 +96,27 @@ module Config =
     /// Writes the default configuration to a temporary file beside graceConfigPath, then renames it into place.
     /// If either step fails, an existing file keeps its contents, the temporary file is deleted, and the exception is raised.
     let private saveDefaultConfiguration (graceConfigPath: string) replaceExisting =
-        Directory.CreateDirectory(Path.GetDirectoryName(graceConfigPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(graceConfigPath)) |> ignore
 
         let temporaryPath = $"{graceConfigPath}.{Guid.NewGuid():N}.tmp"
 
         try
-            GraceConfiguration()
-            |> saveConfigFile temporaryPath
+            GraceConfiguration() |> saveConfigFile temporaryPath
 
-            File.Move(temporaryPath, graceConfigPath, replaceExisting)
-        with
-        | _ ->
+            if replaceExisting then
+                // ReplaceFile preserves the destination DACL on Windows. Unix rename keeps the staged file's mode.
+                if not (OperatingSystem.IsWindows()) then
+                    File.SetUnixFileMode(temporaryPath, File.GetUnixFileMode(graceConfigPath))
+
+                File.Replace(temporaryPath, graceConfigPath, null)
+            else
+                File.Move(temporaryPath, graceConfigPath)
+        with _ ->
             // Report the write failure, not a failure to delete the temporary file.
             try
                 File.Delete(temporaryPath)
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
             reraise ()
 
@@ -129,7 +137,9 @@ module Config =
                 use! _lease = WorkingDirectoryUpdateCoordination.Lease.acquireConnect root cancellationToken
                 let configurationExists = File.Exists(graceConfigPath)
 
-                match! describeWriteRefusal root graceConfigPath (configurationExists && overwrite) with
+                let inspection = tryInspectDirectoryConfiguration root
+
+                match! describeWriteRefusal inspection graceConfigPath (configurationExists && overwrite) with
                 | Some reason -> return Error(GraceError.Create reason (getCorrelationId parseResult))
                 | None when configurationExists && not overwrite ->
                     if parseResult |> hasOutput then
@@ -144,8 +154,8 @@ module Config =
                     beforeSave ()
                     saveDefaultConfiguration graceConfigPath configurationExists
                     return Ok()
-            with
-            | ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
         }
 
     /// Executes the write command by binding ParseResult values to the SDK request and CLI output contract.
@@ -155,7 +165,8 @@ module Config =
         /// Runs the asynchronous write action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: Threading.CancellationToken) : Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 match parseResult |> CommonValidations with
                 | Ok _ ->
@@ -173,10 +184,7 @@ module Config =
 
     let Build =
         /// Adds options or child commands to a command definition.
-        let addCommonOptions (command: Command) =
-            command
-            |> addOption Options.directory
-            |> addOption Options.overwrite
+        let addCommonOptions (command: Command) = command |> addOption Options.directory |> addOption Options.overwrite
 
         let configCommand = new Command("config", Description = "Initializes a repository with the default Grace configuration.")
 
