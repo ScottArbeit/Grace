@@ -1718,6 +1718,90 @@ module LibraryLocalStateTests =
             Assert.That((readRepository db state.RepositoryId).Value.AppliedCursor, Is.EqualTo(state.AppliedCursor))
         }
 
+    /// Reuses validated operations until another writer changes the batch or a guarded update loses its match.
+    [<Test>]
+    let WatchEchoLookupTracksChangesBetweenPaths () =
+        let _, pending = prepared ()
+        let change = pending.Accepted.Value
+        let content = change.Item.Content.Value
+        let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
+
+        /// Builds a completed publication without touching a working copy.
+        let publication path =
+            incoming "before" path path None EchoState.Pending { change with OperationId = Guid.NewGuid() }
+            |> LibraryOperation.complete
+
+        let first = publication "Library/first"
+        let second = publication "Library/second"
+        let duplicate = publication "LIBRARY/SECOND"
+        let mutable rows = [| first; second |]
+        let mutable version = 1L
+        let mutable reads = 0
+        let writes = ResizeArray<Guid>()
+
+        /// Counts complete reads separately from per-observation version checks.
+        let read () =
+            reads <- reads + 1
+            rows
+
+        /// Only the first publication and the replacement still match at write time.
+        let write (operation: PendingOperation) =
+            writes.Add operation.OperationId
+            operation.OperationId <> second.OperationId
+
+        let consume = watchEchoLookup (fun () -> version) read write
+        Assert.That(consume first.TargetPath None, Is.False)
+        Assert.That(consume "library/FIRST" fingerprint, Is.True)
+        Assert.That(consume first.TargetPath fingerprint, Is.False)
+        Assert.That(reads, Is.EqualTo(1))
+
+        rows <- [| second; duplicate |]
+        version <- 2L
+        Assert.That(consume second.TargetPath fingerprint, Is.False)
+        rows <- [| second |]
+        version <- 3L
+        Assert.That(consume second.TargetPath fingerprint, Is.False)
+        rows <- [| duplicate |]
+        Assert.That(consume second.TargetPath fingerprint, Is.True)
+        Assert.That(reads, Is.EqualTo(4))
+        Assert.That(writes.ToArray(), Is.EqualTo([| first.OperationId; second.OperationId; duplicate.OperationId |]))
+
+    /// Another connection adds an ambiguous echo between paths. The first update must already be visible.
+    [<Test>]
+    let WatchEchoLookupSeesCommittedRowsBetweenPaths () =
+        let db = $"echo-{Guid.NewGuid():N};Mode=Memory;Cache=Shared"
+        use connection = openConnection db
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "CREATE TABLE library_operations(repository_id TEXT,operation_id TEXT,direction TEXT,terminal INTEGER,echo_pending INTEGER,created_at_ticks INTEGER,operation_json TEXT,PRIMARY KEY(repository_id,operation_id));"
+
+        command.ExecuteNonQuery() |> ignore
+        let state, pending = prepared ()
+        let change = pending.Accepted.Value
+        let content = change.Item.Content.Value
+        let fingerprint = Some $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
+
+        /// Insert through a separate connection and give each publication a distinct capture time.
+        let publish ticks path =
+            let operation =
+                incoming "before" path path None EchoState.Pending { change with OperationId = Guid.NewGuid() }
+                |> LibraryOperation.complete
+
+            let row = { operation with CreatedAtTicks = ticks }
+            insertOperation db state.RepositoryId row
+            row
+
+        let second = publish 2L "Library/b"
+        let first = publish 1L "Library/a"
+        let consume = consumeEchoOn connection state.RepositoryId
+        Assert.That(consume first.TargetPath fingerprint, Is.True)
+        let expected = LibraryOperation.setEcho false first
+        Assert.That(readOperations db state.RepositoryId, Is.EqualTo([| expected; second |]))
+        let duplicate = publish 3L "Library/B"
+        Assert.That(consume second.TargetPath fingerprint, Is.False)
+        Assert.That(readOperations db state.RepositoryId, Is.EqualTo([| expected; second; duplicate |]))
+
     /// Consumes the latest completed echo once even when earlier publications contain the same bytes.
     [<Test>]
     let ``terminal echoes follow completed publication rather than repeated byte ambiguity`` () =

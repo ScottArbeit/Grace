@@ -415,6 +415,9 @@ module internal LibrarySynchronization =
             | None -> ()
             | Some current when current.Paused -> ()
             | Some current ->
+                use connection = openConnection configuration.GraceStatusFile
+                let consume = consumeEchoOn connection configuration.RepositoryId
+
                 for path in paths do
                     let relative = Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/')
 
@@ -425,8 +428,7 @@ module internal LibrarySynchronization =
                         try
                             let observed = LibraryFilesystem.watchFingerprint path
 
-                            consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative observed
-                            |> ignore
+                            consume relative observed |> ignore
                         with LibraryFilesystem.CaptureSourceLocked ->
                             retry path
 
