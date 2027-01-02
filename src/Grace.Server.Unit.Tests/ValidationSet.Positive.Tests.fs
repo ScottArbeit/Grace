@@ -34,7 +34,7 @@ type private ValidationSetReply(bytes: byte array) =
     override _.Write(_, _, _) = ()
     override _.WriteAsync(_, _) = ValueTask.CompletedTask
 
-/// Return only the recording actor for the exact ValidationSet requested by the test.
+/// Return the selected recorder or real actor only for the test's ValidationSet ID.
 type ValidationSetGrainFactory() =
     inherit DispatchProxy()
     member val Id = Guid.Empty with get, set
