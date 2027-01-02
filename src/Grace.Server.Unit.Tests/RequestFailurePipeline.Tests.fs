@@ -52,6 +52,8 @@ type RequestFailurePipelineTests() =
     [<TestCase("list")>]
     [<TestCase("diff")>]
     [<TestCase("diffQuery")>]
+    [<TestCase("diffSha256")>]
+    [<TestCase("diffBlake3")>]
     [<TestCase("diffResult")>]
     [<TestCase("review")>]
     [<TestCase("directory")>]
@@ -71,6 +73,8 @@ type RequestFailurePipelineTests() =
     [<TestCase("started")>]
     member _.``a failed request logs once and preserves a started response``(scenario: string) =
         let failure = InvalidOperationException("synthetic query failure")
+        let hashDiff = scenario = "diffSha256" || scenario = "diffBlake3"
+        let mutable pagesRead = 0
         let mutable reachedQuery = false
 
         let branchHandler =
@@ -127,6 +131,8 @@ type RequestFailurePipelineTests() =
                 let route =
                     match scenario with
                     | "list" -> "/owner/listOrganizations"
+                    | "diffSha256" -> "/diff/getDiffBySha256Hash"
+                    | "diffBlake3" -> "/diff/getDiffByBlake3Hash"
                     | "diffResult"
                     | "diffQuery"
                     | "diff" -> "/diff/getDiff"
@@ -212,6 +218,39 @@ type RequestFailurePipelineTests() =
                             raise failure
                         elif scenario = "escaped" then
                             raise failure
+                        elif hashDiff then
+                            let repository = Guid.NewGuid()
+                            context.Items[nameof GraceIds] <- { GraceIds.Default with RepositoryId = repository; RepositoryIdString = string repository }
+
+                            let container =
+                                RecordingCosmosContainer(fun _ ->
+                                    [
+                                        if scenario = "diffBlake3" then
+                                            yield Ok [||]
+                                        // The read policy propagates this error without retrying the scripted page.
+                                        yield Error(System.Collections.Generic.KeyNotFoundException(failure.Message) :> exn)
+                                    ])
+
+                            let provider, previous = Grace.Actors.Context.actorStateStorageProvider, Grace.Actors.Context.cosmosContainer
+                            let actorLogger = Grace.Actors.Context.loggerFactory
+
+                            try
+                                Grace.Actors.Context.setLoggerFactory ApplicationContext.loggerFactory
+                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                Grace.Actors.Context.setCosmosContainer container
+
+                                let handler =
+                                    if scenario = "diffSha256" then
+                                        Grace.Server.Diff.GetDiffBySha256Hash
+                                    else
+                                        Grace.Server.Diff.GetDiffByBlake3Hash
+
+                                let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+                                pagesRead <- container.PagesRead
+                            finally
+                                Grace.Actors.Context.setCosmosContainer previous
+                                Grace.Actors.Context.setActorStateStorageProvider provider
+                                Grace.Actors.Context.setLoggerFactory actorLogger
                         elif scenario = "diff" || scenario = "organizationGet" || scenario = "repositories" then
                             let handler =
                                 match scenario with
@@ -328,7 +367,11 @@ type RequestFailurePipelineTests() =
                     client.DefaultRequestHeaders.Add(Constants.CorrelationIdHeaderKey, id)
                     use request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, route)
 
-                    if scenario = "review" || scenario = "work" then
+                    if hashDiff then
+                        let hash = String('a', 64)
+                        let body = Grace.Shared.Utilities.serialize {| Sha256Hash1 = hash; Sha256Hash2 = hash; Blake3Hash1 = hash; Blake3Hash2 = hash |}
+                        request.Content <- new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json")
+                    elif scenario = "review" || scenario = "work" then
                         let field = if scenario = "review" then "PromotionSetId" else "WorkItemId"
 
                         request.Content <-
@@ -358,7 +401,20 @@ type RequestFailurePipelineTests() =
                         Assert.That(text, Does.Contain id)
                         Assert.That(text, Does.Not.Contain failure.Message)
 
-                    if unavailable then
+                    if hashDiff then
+                        Assert.That(pagesRead, Is.EqualTo(if scenario = "diffSha256" then 1 else 2))
+                        Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.ServiceUnavailable)
+                        Assert.That(text, Does.Contain route)
+                        Assert.That(text, Does.Contain id)
+                        Assert.That(text, Does.Contain "KeyNotFoundException")
+                        Assert.That(text, Does.Not.Contain failure.Message)
+
+                        match body with
+                        | Ok message ->
+                            Assert.That(message, Does.Contain("try again").IgnoreCase)
+                            Assert.That(message, Does.Not.Contain failure.Message)
+                        | Error cause -> raise cause
+                    elif unavailable then
                         Assert.That(reachedQuery, Is.True)
                         Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.ServiceUnavailable)
                     elif scenario = "started" then

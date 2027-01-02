@@ -308,10 +308,14 @@ module Owner =
             member this.ListOrganizations correlationId =
                 task {
                     this.correlationId <- correlationId
-                    let! organizationDtos = Services.getOrganizations ownerDto.OwnerId Int32.MaxValue false
-                    let dict = organizationDtos.ToDictionary((fun org -> org.OrganizationId), (fun org -> org.OrganizationName))
+                    // Only send the plain framework exception across Orleans. The query logged the provider error.
+                    try
+                        let! organizationDtos = Services.getOrganizations ownerDto.OwnerId Int32.MaxValue false
+                        let dict = organizationDtos.ToDictionary((fun org -> org.OrganizationId), (fun org -> org.OrganizationName))
 
-                    return dict :> IReadOnlyDictionary<OrganizationId, OrganizationName>
+                        return dict :> IReadOnlyDictionary<OrganizationId, OrganizationName>
+                    with :? QueryUnavailableException ->
+                        return invalidOp QueryUnavailableMessage
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
@@ -398,7 +402,9 @@ module Owner =
                                 //logToConsole $"In Owner.Actor.Handle(): GraceEvent: {serialize event}; Metadata: {serialize metadata}"
                                 return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error -> return Error error
-                        with ex ->
+                        with
+                        | :? QueryUnavailableException -> return Error(GraceError.Create QueryUnavailableMessage metadata.CorrelationId)
+                        | ex ->
                             let metadataObj = Dictionary<string, obj>(metadata.Properties.Select(fun kvp -> KeyValuePair<string, obj>(kvp.Key, kvp.Value)))
                             return Error(GraceError.CreateWithMetadata ex String.Empty metadata.CorrelationId metadataObj)
                     }

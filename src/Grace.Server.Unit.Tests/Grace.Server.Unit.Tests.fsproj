@@ -96,12 +96,15 @@
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
+    <Compile Include="CompleteBranchPages.Tests.fs" />
     <Compile Include="RefusedField.Server.Tests.fs" />
+    <Compile Include="BranchEnumeration.Server.Tests.fs" />
     <Compile Include="ReminderList.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
     <Compile Include="PhysicalDeletionGuard.Tests.fs" />
+    <Compile Include="IncompleteQuery.Server.Tests.fs" />
     <Compile Include="OrganizationRecordedOwner.Unit.Tests.fs" />
     <Compile Include="ManifestContributionAccounting.Server.Tests.fs" />
     <Compile Include="ManifestContributionDiagnosis.Server.Tests.fs" />

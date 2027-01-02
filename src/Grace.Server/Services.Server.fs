@@ -152,8 +152,8 @@ module Services =
         else
             "[redacted]"
 
-    /// Log a previously unreported 500 using the handler's fixed route and failure description.
-    let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
+    /// Log a previously unreported failure using the handler's fixed route and safe description.
+    let internal logRequestFailureWithStatus (status: int) (context: HttpContext) (route: string) (failure: string) =
         task {
             try
                 let logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Grace.Server")
@@ -171,7 +171,7 @@ module Services =
 
                         try
                             Activity.Current <- activity
-                            logger.LogError("HTTP 500 at {Route}: {Failure}. CorrelationId: {CorrelationId}", route, failure, correlation)
+                            logger.LogError("HTTP {Status} at {Route}: {Failure}. CorrelationId: {CorrelationId}", status, route, failure, correlation)
                         finally
                             Activity.Current <- previous)
 
@@ -179,6 +179,9 @@ module Services =
             with _ ->
                 () // A logging failure must not change the response or trigger an outer handler's error log.
         }
+
+    /// Record a server error after the handler selects its 500 response.
+    let internal logRequestFailure context route failure = logRequestFailureWithStatus StatusCodes.Status500InternalServerError context route failure
 
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
     /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths

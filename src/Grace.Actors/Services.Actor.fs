@@ -1668,6 +1668,17 @@ module Services =
     /// Organization and Repository store the fieldless Undeleted case as the string "undeleted".
     let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
+    /// The actor and HTTP handler use the same retry message when a required query cannot finish.
+    let internal QueryUnavailableMessage = "Grace couldn't finish reading the requested data. Please try again."
+
+    /// Discard every page when a query cannot establish a complete answer.
+    type internal QueryUnavailableException(cause: exn) =
+        inherit Exception(QueryUnavailableMessage, cause)
+
+    /// The HTTP handler logs a failed hash scan once, with the matched route and correlation ID.
+    type internal HashScanUnavailableException(cause: exn) =
+        inherit Exception(QueryUnavailableMessage, cause)
+
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
         task {
@@ -1730,6 +1741,7 @@ module Services =
                     with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -1929,6 +1941,7 @@ module Services =
                     with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4158,7 +4171,7 @@ module Services =
         (hashPrefix: string)
         (visit: DirectoryVersion array -> Task<bool>)
         (work: DirectoryVersionReachabilityWork)
-        (correlationId: CorrelationId)
+        (_correlationId: CorrelationId)
         (cancellationToken: CancellationToken)
         =
         task {
@@ -4181,10 +4194,13 @@ module Services =
                 work.HashQueries <- work.HashQueries + 1
 
                 use iterator =
-                    cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(
-                        queryDefinition,
-                        requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
-                    )
+                    try
+                        cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(
+                            queryDefinition,
+                            requestOptions = routeToRepositoryState repositoryId StateName.DirectoryVersion
+                        )
+                    with ex when not cancellationToken.IsCancellationRequested ->
+                        raise (HashScanUnavailableException ex)
 
                 let visitPage (page: FeedResponse<DirectoryVersionEventValue>) =
                     work.HashPages <- work.HashPages + 1
@@ -4203,8 +4219,11 @@ module Services =
 
                 let readPage token =
                     task {
-                        let! page = readCosmosPageAsync iterator token
-                        return page
+                        try
+                            let! page = readCosmosPageAsync iterator token
+                            return page
+                        with ex when not cancellationToken.IsCancellationRequested ->
+                            return raise (HashScanUnavailableException ex)
                     }
 
                 let! _ = readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage visitPage cancellationToken
@@ -4299,7 +4318,7 @@ module Services =
         }
 
     /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
-    /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
+    /// partition. A failed read raises so a caller that permits something
     /// only when there's no live branch fails closed (#1220).
     let repositoryHasLiveBranch (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) correlationId =
         task {
@@ -4392,8 +4411,8 @@ module Services =
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
                     with ex ->
-                        logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4561,6 +4580,8 @@ module Services =
                             (queryDefinition.QueryText),
                             parameters.ToString()
                         )
+
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4664,6 +4685,8 @@ module Services =
                             getCurrentInstantExtended (),
                             (serialize queryDefinition)
                         )
+
+                        raise (QueryUnavailableException ex)
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)
@@ -4783,7 +4806,12 @@ module Services =
 
     /// Returns root directory version resolution by hash query data from Services storage or actor state. When several
     /// root DirectoryVersions carry the exact full hash pair asked for, the unique live Reference target among them is chosen.
-    let getRootDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
+    let getRootDirectoryVersionResolutionByHashQuery
+        (repositoryId: RepositoryId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
         task {
             let! resolution =
                 if
@@ -4798,7 +4826,11 @@ module Services =
                 else
                     Task.FromResult NoMatches
 
-            return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
+            try
+                return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
+            with ex ->
+                log.LogError(ex, "Could not resolve matching roots through live References. CorrelationId: {CorrelationId}.", correlationId)
+                return raise (QueryUnavailableException ex)
         }
 
     /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.
@@ -5170,7 +5202,7 @@ module Services =
                         workItemNumber
                     )
 
-                    return None
+                    return raise (QueryUnavailableException ex)
             | MongoDB -> return None
         }
 
