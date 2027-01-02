@@ -53,14 +53,33 @@ type ValidationSetGrainFactory() =
 
 /// Exercise the public SDK and registered handlers in the isolated ValidationSet child process.
 module ValidationSetPositive =
-    /// One isolated SDK connection with a selected actor and at most one synthetic permission.
+    let private callerId = "validation-set-test"
+
+    /// One isolated SDK connection with a selected actor and either a single operation or a fabricated role assignment.
     type RouteSession(factory: ValidationSetGrainFactory) =
         member val Grant: Operation option = None with get, set
+        member val Evaluator: IGracePermissionEvaluator option = None with get, set
         member val Checks = ResizeArray<Operation>()
         member val Statuses = ResizeArray<int>()
 
         /// Point subsequent calls at this activation of the same ValidationSet.
         member _.UseActor(actor: IValidationSetActor) = factory.Actor <- box actor
+
+        /// Let the production evaluator derive permissions and visibility from one in-memory assignment.
+        member this.UseRepositoryRole(snapshot: ValidationSetDto, role: string) =
+            let assignment: RoleAssignment =
+                {
+                    Principal = { PrincipalType = PrincipalType.User; PrincipalId = callerId }
+                    Scope = Scope.Repository(snapshot.OwnerId, snapshot.OrganizationId, snapshot.RepositoryId)
+                    RoleId = role
+                    Source = "test"
+                    SourceDetail = None
+                    CreatedAt = snapshot.CreatedAt
+                }
+
+            /// No parent scope contributes grants and no assignment lookup leaves this process.
+            let load (scope, _) = Task.FromResult(if scope = assignment.Scope then [ assignment ] else [])
+            this.Evaluator <- Some(GracePermissionEvaluator(load, fun _ -> failwith "Unexpected path lookup.") :> IGracePermissionEvaluator)
 
     /// Run one scenario through the registered routes without opening a socket or contacting a publisher.
     let withRoutes (snapshot: ValidationSetDto) (exercise: RouteSession -> Task<unit>) =
@@ -75,17 +94,20 @@ module ValidationSetPositive =
 
             let evaluator =
                 { new IGracePermissionEvaluator with
-                    member _.CheckForRouteAsync(_, _, operation, resource) =
+                    member _.CheckForRouteAsync(principals, claims, operation, resource) =
                         Assert.That(resource, Is.EqualTo(Resource.Repository(owner, organization, repository)))
                         session.Checks.Add operation
 
-                        let answer =
-                            if session.Grant = Some operation then
-                                Allowed "synthetic grant"
-                            else
-                                Denied "other permission"
+                        match session.Evaluator with
+                        | Some real -> real.CheckForRouteAsync(principals, claims, operation, resource)
+                        | None ->
+                            let answer =
+                                if session.Grant = Some operation then
+                                    Allowed "synthetic grant"
+                                else
+                                    Denied "other permission"
 
-                        Task.FromResult(Decided answer, EntityVisibility.Visible)
+                            Task.FromResult(Decided answer, EntityVisibility.Visible)
 
                     member _.CheckAsync(_, _, _, _) = failwith "Unexpected permission lookup."
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility lookup."
@@ -140,7 +162,7 @@ module ValidationSetPositive =
                             CorrelationId = correlation
                         }
 
-                    context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "validation-set-test") ], "test"))
+                    context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, callerId) ], "test"))
                     // The web host normally starts the activity tagged by Services.returnResult.
                     use activity = new Diagnostics.Activity("validation-set-request")
                     activity.Start() |> ignore

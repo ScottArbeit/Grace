@@ -90,6 +90,10 @@ module ValidationSetActorChild =
     [<Literal>]
     let SdkReadback = "sdk-readback"
 
+    /// Exercise logical deletion with fabricated assignments and an in-memory event store.
+    [<Literal>]
+    let SdkDelete = "sdk-delete-readback"
+
     /// Update as the first command, then Create.
     [<Literal>]
     let UpdateBeforeCreate = "update-before-create"
@@ -231,6 +235,78 @@ module ValidationSetActorChild =
 
         ValidationSetPositive.withRoutes original exercise
 
+    /// A logical delete must keep the original record readable and replay exactly one deletion event.
+    let private sdkDeleteAsync () =
+        let original = { validationSet createdBranchId with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); CreatedBy = UserId "seed" }
+        let created: ValidationSetEvent = { Event = ValidationSetEventType.Created original; Metadata = EventMetadata.New "created" "seed" }
+
+        /// Each role gets an independent activation and a copy of the same synthetic history.
+        let exercise (session: ValidationSetPositive.RouteSession) =
+            task {
+                for role, permission, force in
+                    [
+                        "RepositoryContributor", RepositoryWrite, false
+                        "RepositoryAdmin", RepositoryAdmin, true
+                    ] do
+                    let state = ValidationSetTestState([ created ])
+                    let! actor = activateAsync state
+                    session.UseActor actor
+                    session.UseRepositoryRole(original, role)
+                    session.Statuses.Clear()
+                    session.Checks.Clear()
+
+                    let reason = $"retired by {role}"
+                    let correlation = $"delete-{role}"
+
+                    let! result =
+                        Grace.SDK.ValidationSet.Delete(
+                            DeleteValidationSetParameters(
+                                RepositoryId = string repositoryId,
+                                ValidationSetId = string validationSetId,
+                                Force = force,
+                                DeleteReason = reason,
+                                CorrelationId = correlation
+                            )
+                        )
+
+                    match result with
+                    | Error error -> failwith error.Error
+                    | Ok response -> Assert.That(response.CorrelationId, Is.EqualTo correlation)
+
+                    Assert.That(Seq.last session.Checks, Is.EqualTo permission)
+                    let stored = state.StoredEvents
+                    Assert.That(stored.Count, Is.EqualTo 2)
+                    Assert.That(stored[0], Is.EqualTo created)
+                    let deleted = stored[1]
+                    Assert.That(deleted.Event, Is.EqualTo(ValidationSetEventType.LogicalDeleted(force, reason)))
+                    Assert.That(deleted.Metadata.CorrelationId, Is.EqualTo correlation)
+                    Assert.That(deleted.Metadata.Properties[nameof RepositoryId], Is.EqualTo(string repositoryId))
+
+                    let! after = readViaSdk $"after-{role}"
+                    Assert.That(after.ValidationSetId, Is.EqualTo validationSetId)
+                    Assert.That(after.RepositoryId, Is.EqualTo repositoryId)
+                    Assert.That(after.TargetBranchId, Is.EqualTo createdBranchId)
+                    Assert.That(after.CreatedBy, Is.EqualTo original.CreatedBy)
+                    Assert.That(after.DeletedAt, Is.EqualTo(Some deleted.Metadata.Timestamp))
+                    Assert.That(after.DeleteReason, Is.EqualTo reason)
+                    Assert.That(state.WriteCount, Is.EqualTo 1)
+                    Assert.That(state.ReadCount, Is.Zero)
+                    Assert.That(state.Deactivations.Requests, Is.Zero)
+
+                    let replay = ValidationSetTestState(stored)
+                    let! reactivated = activateAsync replay
+                    session.UseActor reactivated
+                    let! reloaded = readViaSdk $"replayed-{role}"
+                    Assert.That(reloaded, Is.EqualTo after)
+                    Assert.That(replay.StoredEvents, Is.EqualTo stored)
+                    Assert.That(replay.WriteCount, Is.Zero)
+                    Assert.That(replay.ReadCount, Is.Zero)
+                    Assert.That(replay.Deactivations.Requests, Is.Zero)
+                    Assert.That(session.Statuses.ToArray(), Is.EqualTo [| 200; 200; 200 |])
+            }
+
+        ValidationSetPositive.withRoutes original exercise
+
     /// Only an absent record should release its activation. No read should reload or write storage.
     let private readLifecycleAsync () =
         task {
@@ -338,6 +414,9 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
+                | SdkDelete ->
+                    (sdkDeleteAsync ()).GetAwaiter().GetResult()
+                    [||]
                 | SdkReadback ->
                     (sdkReadbackAsync ()).GetAwaiter().GetResult()
                     [||]
@@ -431,6 +510,10 @@ type ValidationSetActorTests() =
     /// Verify SDK readback and event replay with the real ValidationSet actor and in-memory state.
     [<Test>]
     member _.ValidationSetSdkUpdateReadback() = runChild ValidationSetActorChild.SdkReadback |> ignore
+
+    /// Check Delete and subsequent SDK Get on both the original and a replayed activation.
+    [<Test>]
+    member _.ValidationSetSdkDeleteReadback() = runChild ValidationSetActorChild.SdkDelete |> ignore
 
     /// The actor refuses Update and DeleteLogical before Create, holds and writes nothing, and still accepts Create.
     [<TestCase(ValidationSetActorChild.UpdateBeforeCreate)>]
