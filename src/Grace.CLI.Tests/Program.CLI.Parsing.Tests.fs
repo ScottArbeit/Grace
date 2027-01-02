@@ -813,12 +813,7 @@ module BooleanSettingParsingTests =
         ]
         |> List.map (fun command -> "branch", command, "--enabled")
 
-    let private repositorySettings =
-        [
-            "repository", "set-anonymous-access", "--anonymous-access"
-            "repository", "set-allows-large-files", "--allows-large-files"
-            "repository", "set-record-saves", "--record-saves"
-        ]
+    let private repositorySettings = [ "repository", "set-allows-large-files", "--allows-large-files" ]
 
     /// Shares the same commands and option names with the introspection tests.
     let internal settings = branchSettings @ repositorySettings

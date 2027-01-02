@@ -252,12 +252,6 @@ paths:
     $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setSaveDays'
   /repository/setCheckpointDays:
     $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setCheckpointDays'
-  /repository/setStatus:
-    $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setStatus'
-  /repository/setDefaultServerApiVersion:
-    $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setDefaultServerApiVersion'
-  /repository/setRecordSaves:
-    $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setRecordSaves'
   /repository/setDescription:
     $ref: './Repository.Paths.OpenAPI.yaml#/~1repository~1setDescription'
   /repository/delete:
@@ -516,18 +510,12 @@ components:
       $ref: 'Repository.Components.OpenAPI.yaml#/InitParameters'
     SetRepositoryVisibilityParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetRepositoryVisibilityParameters'
-    SetRepositoryStatusParameters:
-      $ref: 'Repository.Components.OpenAPI.yaml#/SetRepositoryStatusParameters'
-    RecordSavesParameters:
-      $ref: 'Repository.Components.OpenAPI.yaml#/RecordSavesParameters'
     SetSaveDaysParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetSaveDaysParameters'
     SetCheckpointDaysParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetCheckpointDaysParameters'
     SetRepositoryDescriptionParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetRepositoryDescriptionParameters'
-    SetDefaultServerApiVersionParameters:
-      $ref: 'Repository.Components.OpenAPI.yaml#/SetDefaultServerApiVersionParameters'
     SetRepositoryNameParameters:
       $ref: 'Repository.Components.OpenAPI.yaml#/SetRepositoryNameParameters'
     DeleteRepositoryParameters:
@@ -775,8 +763,6 @@ components:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ObjectStorageProvider'
     RepositoryVisibility:
       $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility'
-    RepositoryStatus:
-      $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryStatus'
 
   parameters:
     CorrelationIdHeader:

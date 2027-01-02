@@ -75,10 +75,8 @@ module Text =
         | InvalidReferenceType
         | InvalidRepositoryId
         | InvalidRepositoryName
-        | InvalidRepositoryStatus
         | InvalidSaveDaysValue
         | InvalidSearchVisibility
-        | InvalidServerApiVersion
         | InvalidSha256Hash
         | InvalidSha256VersionHash
         | InvalidVisibilityValue
@@ -311,11 +309,9 @@ module Text =
             elif totalDays < 730.5 then $"1 year ago"
             else $"{Math.Floor(totalDays / 365.25):F0} years ago"
 
-    let listCases<'T> () =
-        FSharpType.GetUnionCases typeof<'T>
-        |> Array.map (fun c -> c.Name)
+    let listCases<'T> () = FSharpType.GetUnionCases typeof<'T> |> Array.map (fun c -> c.Name)
 
     /// Lists the case names of a discriminated union as text, separated by commas.
     ///
     /// Example: "NoConflicts, ConflictsAllowed".
-    let listCasesAsString<'T> () = listCases<'T> () |> String.concat ", "
+    let listCasesAsString<'T> () = listCases<'T>() |> String.concat ", "

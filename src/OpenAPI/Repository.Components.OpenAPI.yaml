@@ -51,23 +51,6 @@
           properties:
             Visibility:
               $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryVisibility'
-    SetRepositoryStatusParameters:
-      description: Parameters for the /repository/setStatus endpoint.
-      allOf:
-        - $ref: '#/RepositoryParameters'
-        - type: object
-          properties:
-            Status:
-              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryStatus'
-    RecordSavesParameters:
-      description: Parameters for the /repository/setRecordSaves endpoint.
-      allOf:
-        - $ref: '#/RepositoryParameters'
-        - type: object
-          properties:
-            RecordSaves:
-              type: boolean
-              example: true
     SetSaveDaysParameters:
       description: Parameters for the /repository/setSaveDays endpoint.
       allOf:
@@ -100,15 +83,6 @@
               type: string
               maxLength: 2048
               example: Repository for release candidates.
-    SetDefaultServerApiVersionParameters:
-      description: Parameters for the /repository/setDefaultServerApiVersion endpoint.
-      allOf:
-        - $ref: '#/RepositoryParameters'
-        - type: object
-          properties:
-            DefaultServerApiVersion:
-              type: string
-              example: '2026-06-04'
     SetRepositoryNameParameters:
       description: Parameters for the /repository/setName endpoint.
       allOf:

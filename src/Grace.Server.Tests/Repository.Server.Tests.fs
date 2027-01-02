@@ -620,7 +620,6 @@ type Repository() =
             /// Exercise each setting with a value different from the initial value.
             let changeSettings client expected =
                 task {
-                    do! post repo client expected "setAnonymousAccess" (Parameters.Repository.SetAnonymousAccessParameters(AnonymousAccess = true))
                     do! post repo client expected "setLogicalDeleteDays" (Parameters.Repository.SetLogicalDeleteDaysParameters(LogicalDeleteDays = 17.0f))
                     do! post repo client expected "setSaveDays" (Parameters.Repository.SetSaveDaysParameters(SaveDays = 12.0f))
                     do! post repo client expected "setCheckpointDays" (Parameters.Repository.SetCheckpointDaysParameters(CheckpointDays = 42.0f))
@@ -633,21 +632,17 @@ type Repository() =
                             expected
                             "setDirectoryVersionCacheDays"
                             (Parameters.Repository.SetDirectoryVersionCacheDaysParameters(DirectoryVersionCacheDays = 4.0f))
-
-                    do! post repo client expected "setStatus" (Parameters.Repository.SetRepositoryStatusParameters(Status = "Suspended"))
                 }
 
             let! before = getRepositoryAsync repo
             do! changeSettings contributor HttpStatusCode.Forbidden
             do! changeSettings admin HttpStatusCode.NotFound
             let! unchanged = getRepositoryAsync repo
-            Assert.That(unchanged.AnonymousAccess, Is.EqualTo(before.AnonymousAccess))
             Assert.That(unchanged.LogicalDeleteDays, Is.EqualTo(before.LogicalDeleteDays))
             Assert.That(unchanged.SaveDays, Is.EqualTo(before.SaveDays))
             Assert.That(unchanged.CheckpointDays, Is.EqualTo(before.CheckpointDays))
             Assert.That(unchanged.DiffCacheDays, Is.EqualTo(before.DiffCacheDays))
             Assert.That(unchanged.DirectoryVersionCacheDays, Is.EqualTo(before.DirectoryVersionCacheDays))
-            Assert.That(unchanged.RepositoryStatus, Is.EqualTo(before.RepositoryStatus))
 
             // The initial Branch disallows Save and Checkpoint. Use a contributor's child Branch with the default permissions.
             let! parent = this.GetDefaultBranchAsync repo
@@ -691,69 +686,48 @@ type Repository() =
             do! changeSettings admin HttpStatusCode.OK
             let! restored = getRepositoryAsync repo
             Assert.That(restored.DeletedAt.IsNone, Is.True)
-            Assert.That(restored.AnonymousAccess, Is.True)
             Assert.That(restored.LogicalDeleteDays, Is.EqualTo(17.0f))
             Assert.That(restored.SaveDays, Is.EqualTo(12.0f))
             Assert.That(restored.CheckpointDays, Is.EqualTo(42.0f))
             Assert.That(restored.DiffCacheDays, Is.EqualTo(3.0f))
             Assert.That(restored.DirectoryVersionCacheDays, Is.EqualTo(4.0f))
-            Assert.That(restored.RepositoryStatus, Is.EqualTo(RepositoryStatus.Suspended))
         }
 
-    /// Verifies the set status with valid values scenario.
+    /// A Repository admin receives the OwnerId after changing Save retention.
     [<Test>]
-    member public this.SetStatusWithValidValues() =
+    member public this.SetSaveDaysReturnsOwnerIdForRepositoryAdmin() =
         task {
             let! repo = createRepositoryAsync ()
             let adminId = string (Guid.NewGuid())
             do! grantRepositoryRoleAsync repo adminId "RepositoryAdmin"
             use admin = clientFor adminId
-            let parameters = Parameters.Repository.SetRepositoryStatusParameters()
+            let parameters = Parameters.Repository.SetSaveDaysParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repo
-            parameters.Status <- "Active"
+            parameters.SaveDays <- 14.0f
 
-            use! response = admin.PostAsync("/repository/setStatus", createJsonContent parameters)
+            use! response = admin.PostAsync("/repository/setSaveDays", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
             let! returnValue = deserializeContent<GraceReturnValue<string>> response
             let ownerGuid = Common.requireGuidProperty (nameof OwnerId) returnValue.Properties[nameof OwnerId]
             Assert.That(ownerGuid, Is.EqualTo(Guid.Parse(ownerId)))
         }
 
-    /// Verifies the set status with invalid values scenario.
+    /// Rejects an invalid OrganizationId when changing Save retention.
     [<Test>]
-    member public this.SetStatusWithInvalidValues() =
+    member public this.SetSaveDaysWithInvalidOrganizationId() =
         task {
-            let parameters = Parameters.Repository.SetRepositoryStatusParameters()
+            let parameters = Parameters.Repository.SetSaveDaysParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- "this is an invalid OrganizationId"
             parameters.RepositoryId <- repositoryIds[(rnd.Next(0, numberOfRepositories))]
-            parameters.Status <- "Active"
+            parameters.SaveDays <- 14.0f
 
-            let! response = Client.PostAsync("/repository/setStatus", createJsonContent parameters)
+            let! response = Client.PostAsync("/repository/setSaveDays", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
             let! error = deserializeContent<GraceError> response
             Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.InvalidOrganizationId))
-        }
-
-    /// Verifies the set status with empty status scenario.
-    [<Test>]
-    member public this.SetStatusWithEmptyStatus() =
-        task {
-            let! repo = createRepositoryAsync ()
-            do! grantRepositoryAdminAsync repo
-            let parameters = Parameters.Repository.SetRepositoryStatusParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repo
-            parameters.Status <- String.Empty
-
-            let! response = Client.PostAsync("/repository/setStatus", createJsonContent parameters)
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
-            let! responseStream = response.Content.ReadAsStreamAsync()
-            let! error = deserializeAsync<GraceError> responseStream
-            Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.InvalidRepositoryStatus))
         }
 
     /// Verifies the set visibility with valid values scenario.
