@@ -443,7 +443,6 @@ type OpenApiEnumWireTests() =
             OpenApiWireValues.union<RepositoryType> "RepositoryVisibility"
             OpenApiWireValues.union<Grace.Types.Visibility.ResourceVisibility> "ResourceVisibility"
             OpenApiWireValues.union<Grace.Types.Visibility.ResourceOwnership> "ResourceOwnership"
-            OpenApiWireValues.union<RepositoryStatus> "RepositoryStatus"
             OpenApiWireValues.union<Grace.Types.UploadSession.UploadSessionLifecycleState> "UploadSessionLifecycleState"
             OpenApiWireValues.union<Grace.Types.Webhooks.OutboundUrlSafety> "OutboundUrlSafety"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalPolicyStatus> "ApprovalPolicyStatus"

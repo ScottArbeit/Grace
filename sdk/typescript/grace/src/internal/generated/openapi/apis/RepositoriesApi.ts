@@ -54,11 +54,6 @@ import {
     IsEmptyParametersToJSON,
 } from '../models/IsEmptyParameters.js';
 import {
-    type RecordSavesParameters,
-    RecordSavesParametersFromJSON,
-    RecordSavesParametersToJSON,
-} from '../models/RecordSavesParameters.js';
-import {
     type RepositoryBooleanReturnValue,
     RepositoryBooleanReturnValueFromJSON,
     RepositoryBooleanReturnValueToJSON,
@@ -94,11 +89,6 @@ import {
     SetCheckpointDaysParametersToJSON,
 } from '../models/SetCheckpointDaysParameters.js';
 import {
-    type SetDefaultServerApiVersionParameters,
-    SetDefaultServerApiVersionParametersFromJSON,
-    SetDefaultServerApiVersionParametersToJSON,
-} from '../models/SetDefaultServerApiVersionParameters.js';
-import {
     type SetRepositoryDescriptionParameters,
     SetRepositoryDescriptionParametersFromJSON,
     SetRepositoryDescriptionParametersToJSON,
@@ -108,11 +98,6 @@ import {
     SetRepositoryNameParametersFromJSON,
     SetRepositoryNameParametersToJSON,
 } from '../models/SetRepositoryNameParameters.js';
-import {
-    type SetRepositoryStatusParameters,
-    SetRepositoryStatusParametersFromJSON,
-    SetRepositoryStatusParametersToJSON,
-} from '../models/SetRepositoryStatusParameters.js';
 import {
     type SetRepositoryVisibilityParameters,
     SetRepositoryVisibilityParametersFromJSON,
@@ -165,10 +150,6 @@ export interface SetRepositoryCheckpointDaysRequest {
     setCheckpointDaysParameters: SetCheckpointDaysParameters;
 }
 
-export interface SetRepositoryDefaultServerApiVersionRequest {
-    setDefaultServerApiVersionParameters: SetDefaultServerApiVersionParameters;
-}
-
 export interface SetRepositoryDescriptionRequest {
     setRepositoryDescriptionParameters: SetRepositoryDescriptionParameters;
 }
@@ -177,16 +158,8 @@ export interface SetRepositoryNameRequest {
     setRepositoryNameParameters: SetRepositoryNameParameters;
 }
 
-export interface SetRepositoryRecordSavesRequest {
-    recordSavesParameters: RecordSavesParameters;
-}
-
 export interface SetRepositorySaveDaysRequest {
     setSaveDaysParameters: SetSaveDaysParameters;
-}
-
-export interface SetRepositoryStatusRequest {
-    setRepositoryStatusParameters: SetRepositoryStatusParameters;
 }
 
 export interface SetRepositoryVisibilityRequest {
@@ -716,63 +689,6 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Creates request options for setRepositoryDefaultServerApiVersion without sending the request
-     */
-    async setRepositoryDefaultServerApiVersionRequestOpts(requestParameters: SetRepositoryDefaultServerApiVersionRequest): Promise<runtime.RequestOpts> {
-        if (requestParameters['setDefaultServerApiVersionParameters'] == null) {
-            throw new runtime.RequiredError(
-                'setDefaultServerApiVersionParameters',
-                'Required parameter "setDefaultServerApiVersionParameters" was null or undefined when calling setRepositoryDefaultServerApiVersion().'
-            );
-        }
-
-        const queryParameters: any = {};
-
-        const headerParameters: runtime.HTTPHeaders = {};
-
-        headerParameters['Content-Type'] = 'application/json';
-
-        if (this.configuration && this.configuration.accessToken) {
-            const token = this.configuration.accessToken;
-            const tokenString = await token("bearerAuth", []);
-
-            if (tokenString) {
-                headerParameters["Authorization"] = `Bearer ${tokenString}`;
-            }
-        }
-
-        let urlPath = `/repository/setDefaultServerApiVersion`;
-
-        return {
-            path: urlPath,
-            method: 'POST',
-            headers: headerParameters,
-            query: queryParameters,
-            body: SetDefaultServerApiVersionParametersToJSON(requestParameters['setDefaultServerApiVersionParameters']),
-        };
-    }
-
-    /**
-     * Sets the default server API version clients should use for the repository.
-     * Set the default server API version.
-     */
-    async setRepositoryDefaultServerApiVersionRaw(requestParameters: SetRepositoryDefaultServerApiVersionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryCommandReturnValue>> {
-        const requestOptions = await this.setRepositoryDefaultServerApiVersionRequestOpts(requestParameters);
-        const response = await this.request(requestOptions, initOverrides);
-
-        return new runtime.JSONApiResponse(response, (jsonValue) => RepositoryCommandReturnValueFromJSON(jsonValue));
-    }
-
-    /**
-     * Sets the default server API version clients should use for the repository.
-     * Set the default server API version.
-     */
-    async setRepositoryDefaultServerApiVersion(requestParameters: SetRepositoryDefaultServerApiVersionRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
-        const response = await this.setRepositoryDefaultServerApiVersionRaw(requestParameters, initOverrides);
-        return await response.value();
-    }
-
-    /**
      * Creates request options for setRepositoryDescription without sending the request
      */
     async setRepositoryDescriptionRequestOpts(requestParameters: SetRepositoryDescriptionRequest): Promise<runtime.RequestOpts> {
@@ -887,63 +803,6 @@ export class RepositoriesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Creates request options for setRepositoryRecordSaves without sending the request
-     */
-    async setRepositoryRecordSavesRequestOpts(requestParameters: SetRepositoryRecordSavesRequest): Promise<runtime.RequestOpts> {
-        if (requestParameters['recordSavesParameters'] == null) {
-            throw new runtime.RequiredError(
-                'recordSavesParameters',
-                'Required parameter "recordSavesParameters" was null or undefined when calling setRepositoryRecordSaves().'
-            );
-        }
-
-        const queryParameters: any = {};
-
-        const headerParameters: runtime.HTTPHeaders = {};
-
-        headerParameters['Content-Type'] = 'application/json';
-
-        if (this.configuration && this.configuration.accessToken) {
-            const token = this.configuration.accessToken;
-            const tokenString = await token("bearerAuth", []);
-
-            if (tokenString) {
-                headerParameters["Authorization"] = `Bearer ${tokenString}`;
-            }
-        }
-
-        let urlPath = `/repository/setRecordSaves`;
-
-        return {
-            path: urlPath,
-            method: 'POST',
-            headers: headerParameters,
-            query: queryParameters,
-            body: RecordSavesParametersToJSON(requestParameters['recordSavesParameters']),
-        };
-    }
-
-    /**
-     * Sets the repository default for whether save references should be kept.
-     * Set whether saves are recorded.
-     */
-    async setRepositoryRecordSavesRaw(requestParameters: SetRepositoryRecordSavesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryCommandReturnValue>> {
-        const requestOptions = await this.setRepositoryRecordSavesRequestOpts(requestParameters);
-        const response = await this.request(requestOptions, initOverrides);
-
-        return new runtime.JSONApiResponse(response, (jsonValue) => RepositoryCommandReturnValueFromJSON(jsonValue));
-    }
-
-    /**
-     * Sets the repository default for whether save references should be kept.
-     * Set whether saves are recorded.
-     */
-    async setRepositoryRecordSaves(requestParameters: SetRepositoryRecordSavesRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
-        const response = await this.setRepositoryRecordSavesRaw(requestParameters, initOverrides);
-        return await response.value();
-    }
-
-    /**
      * Creates request options for setRepositorySaveDays without sending the request
      */
     async setRepositorySaveDaysRequestOpts(requestParameters: SetRepositorySaveDaysRequest): Promise<runtime.RequestOpts> {
@@ -997,63 +856,6 @@ export class RepositoriesApi extends runtime.BaseAPI {
      */
     async setRepositorySaveDays(requestParameters: SetRepositorySaveDaysRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
         const response = await this.setRepositorySaveDaysRaw(requestParameters, initOverrides);
-        return await response.value();
-    }
-
-    /**
-     * Creates request options for setRepositoryStatus without sending the request
-     */
-    async setRepositoryStatusRequestOpts(requestParameters: SetRepositoryStatusRequest): Promise<runtime.RequestOpts> {
-        if (requestParameters['setRepositoryStatusParameters'] == null) {
-            throw new runtime.RequiredError(
-                'setRepositoryStatusParameters',
-                'Required parameter "setRepositoryStatusParameters" was null or undefined when calling setRepositoryStatus().'
-            );
-        }
-
-        const queryParameters: any = {};
-
-        const headerParameters: runtime.HTTPHeaders = {};
-
-        headerParameters['Content-Type'] = 'application/json';
-
-        if (this.configuration && this.configuration.accessToken) {
-            const token = this.configuration.accessToken;
-            const tokenString = await token("bearerAuth", []);
-
-            if (tokenString) {
-                headerParameters["Authorization"] = `Bearer ${tokenString}`;
-            }
-        }
-
-        let urlPath = `/repository/setStatus`;
-
-        return {
-            path: urlPath,
-            method: 'POST',
-            headers: headerParameters,
-            query: queryParameters,
-            body: SetRepositoryStatusParametersToJSON(requestParameters['setRepositoryStatusParameters']),
-        };
-    }
-
-    /**
-     * Sets the repository operational status.
-     * Set repository status.
-     */
-    async setRepositoryStatusRaw(requestParameters: SetRepositoryStatusRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryCommandReturnValue>> {
-        const requestOptions = await this.setRepositoryStatusRequestOpts(requestParameters);
-        const response = await this.request(requestOptions, initOverrides);
-
-        return new runtime.JSONApiResponse(response, (jsonValue) => RepositoryCommandReturnValueFromJSON(jsonValue));
-    }
-
-    /**
-     * Sets the repository operational status.
-     * Set repository status.
-     */
-    async setRepositoryStatus(requestParameters: SetRepositoryStatusRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
-        const response = await this.setRepositoryStatusRaw(requestParameters, initOverrides);
         return await response.value();
     }
 

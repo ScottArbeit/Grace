@@ -40,20 +40,9 @@ type Repository() =
     /// <summary>
     /// Sets the name of the repository.
     /// </summary>
-    /// <param name="parameters">Values to use when setting the status of the repository.</param>
+    /// <param name="parameters">The repository and its new name.</param>
     static member public SetName(parameters: SetRepositoryNameParameters) =
         postServer<SetRepositoryNameParameters, String>(parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.SetName)}")
-
-    /// <summary>
-    /// Sets the status of the repository.
-    /// </summary>
-    /// <param name="parameters">Values to use when setting the status of the repository.</param>
-    static member public SetStatus(parameters: SetRepositoryStatusParameters) =
-        postServer<SetRepositoryStatusParameters, String>(parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.SetStatus)}")
-
-    /// Sets the anonymous access status of the repository.
-    static member public SetAnonymousAccess(parameters: SetAnonymousAccessParameters) =
-        postServer<SetAnonymousAccessParameters, String>(parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.SetAnonymousAccess)}")
 
     /// Sets the large file support status of the repository.
     static member public SetAllowsLargeFiles(parameters: SetAllowsLargeFilesParameters) =
@@ -72,13 +61,6 @@ type Repository() =
     /// <param name="parameters">Values to use when setting the repository description.</param>
     static member public SetDescription(parameters: SetRepositoryDescriptionParameters) =
         postServer<SetRepositoryDescriptionParameters, String>(parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.SetDescription)}")
-
-    /// <summary>
-    /// Sets the repository default for whether saves should be kept.
-    /// </summary>
-    /// <param name="parameters">Values to use when setting the repository default for whether saves should be kept.</param>
-    static member public SetRecordSaves(parameters: RecordSavesParameters) =
-        postServer<RecordSavesParameters, String>(parameters |> ensureCorrelationIdIsSet, $"repository/{nameof (Repository.SetRecordSaves)}")
 
     /// Sets the number of days to keep logical deletes in this repository.
     static member public SetLogicalDeleteDays(parameters: SetLogicalDeleteDaysParameters) =
@@ -107,16 +89,6 @@ type Repository() =
         postServer<SetDirectoryVersionCacheDaysParameters, String>(
             parameters |> ensureCorrelationIdIsSet,
             $"repository/{nameof (Repository.SetDirectoryVersionCacheDays)}"
-        )
-
-    /// <summary>
-    /// Sets the default version of the Server API that clients should use when accessing this repository.
-    /// </summary>
-    /// <param name="parameters">Values to use when setting the default checkpoint retention time.</param>
-    static member public SetDefaultServerApiVersion(parameters: SetDefaultServerApiVersionParameters) =
-        postServer<SetDefaultServerApiVersionParameters, String>(
-            parameters |> ensureCorrelationIdIsSet,
-            $"repository/{nameof (Repository.SetDefaultServerApiVersion)}"
         )
 
     /// <summary>

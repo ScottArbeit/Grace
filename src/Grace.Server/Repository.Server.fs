@@ -477,27 +477,6 @@ module Repository =
                 return! processCommand context validations command
             }
 
-    /// Sets the status of the repository (Public, Private).
-    let SetStatus: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
-            task {
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: SetRepositoryStatusParameters) =
-                    [|
-                        String.isNotEmpty parameters.Status InvalidRepositoryStatus
-                        DiscriminatedUnion.isMemberOf<RepositoryStatus, RepositoryError> parameters.Status InvalidRepositoryStatus
-                        Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                    |]
-
-                /// Implements command for the server request pipeline.
-                let command (parameters: SetRepositoryStatusParameters) =
-                    SetRepositoryStatus(discriminatedUnionFromString<RepositoryStatus>(parameters.Status).Value)
-                    |> returnValueTask
-
-                context.Items.Add("Command", nameof SetRepositoryStatus)
-                return! processCommand context validations command
-            }
-
     /// Sets whether the repository allows large files.
     let SetAllowsLargeFiles: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -512,43 +491,6 @@ module Repository =
                 let command (parameters: SetAllowsLargeFilesParameters) = SetAllowsLargeFiles(parameters.AllowsLargeFiles) |> returnValueTask
 
                 context.Items.Add("Command", nameof SetAllowsLargeFiles)
-                return! processCommand context validations command
-            }
-
-    /// Sets whether the repository allows anonymous access.
-    let SetAnonymousAccess: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
-            task {
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: SetAnonymousAccessParameters) =
-                    [|
-                        Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                    |]
-
-                /// Implements command for the server request pipeline.
-                let command (parameters: SetAnonymousAccessParameters) = SetAnonymousAccess(parameters.AnonymousAccess) |> returnValueTask
-
-                context.Items.Add("Command", nameof SetAnonymousAccess)
-                return! processCommand context validations command
-            }
-
-    /// Sets the default server API version for the repository.
-    let SetDefaultServerApiVersion: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
-            task {
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: SetDefaultServerApiVersionParameters) =
-                    [|
-                        String.isNotEmpty parameters.DefaultServerApiVersion InvalidServerApiVersion
-                        Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                    |]
-
-                /// Implements command for the server request pipeline.
-                let command (parameters: SetDefaultServerApiVersionParameters) =
-                    SetDefaultServerApiVersion(parameters.DefaultServerApiVersion)
-                    |> returnValueTask
-
-                context.Items.Add("Command", nameof SetDefaultServerApiVersion)
                 return! processCommand context validations command
             }
 
@@ -574,23 +516,6 @@ module Repository =
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetConflictResolutionPolicy)
-                return! processCommand context validations command
-            }
-
-    /// Sets whether or not to keep saves in the repository.
-    let SetRecordSaves: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
-            task {
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: RecordSavesParameters) =
-                    [|
-                        Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                    |]
-
-                /// Implements command for the server request pipeline.
-                let command (parameters: RecordSavesParameters) = SetRecordSaves(parameters.RecordSaves) |> returnValueTask
-
-                context.Items.Add("Command", nameof SetRecordSaves)
                 return! processCommand context validations command
             }
 

@@ -23,9 +23,7 @@ module CommandOutputContractRegistryTests =
         match optionName with
         | "--after" -> "+15m"
         | "--allows-large-files"
-        | "--anonymous-access"
-        | "--enabled"
-        | "--record-saves" -> "true"
+        | "--enabled" -> "true"
         | "--branch-name"
         | "--display-name"
         | "--name"
@@ -47,7 +45,6 @@ module CommandOutputContractRegistryTests =
         | "--sha256-hash-2" -> "abcd1234"
         | "--claim" -> "user:user-1"
         | "--conflict-resolution-policy" -> "NoConflicts"
-        | "--default-server-api-version" -> "Latest"
         | "--delete-reason"
         | "--description"
         | "--message"
@@ -249,8 +246,8 @@ module CommandOutputContractRegistryTests =
     [<TestCase("diff", "tag", "--schema", "--tag", "--tag")>]
     [<TestCase("diff", "tag", "--examples", "--unknown", "--unknown")>]
     [<TestCase("branch", "enable-save", "--schema", "--enabled=invalid", "invalid")>]
-    [<TestCase("repository", "set-record-saves", "--examples", "--record-saves=invalid", "invalid")>]
-    [<TestCase("repository", "set-anonymous-access", "--schema", "--anonymous-access", "--anonymous-access")>]
+    [<TestCase("repository", "set-allows-large-files", "--examples", "--allows-large-files=invalid", "invalid")>]
+    [<TestCase("repository", "set-allows-large-files", "--schema", "--allows-large-files", "--allows-large-files")>]
     [<TestCase("branch", "enable-save", "--examples", "--unknown", "--unknown")>]
     [<TestCase("repository", "set-visibility", "--schema", "", "--visibility")>]
     let ``introspection reports other parse errors`` (group: string, command: string, mode: string, extra: string, expected: string) =
