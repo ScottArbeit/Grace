@@ -93,6 +93,10 @@ module DirectoryVersion =
     /// Coordinates directory version validations behavior for this CLI command path.
     let private DirectoryVersionValidations parseResult = Ok parseResult
 
+    /// Asks the server for the .zip file's download URL. Tests replace this to supply an answer without a server.
+    let mutable internal sendGetZipFile: GetZipFileParameters -> Task<GraceResult<UriWithSharedAccessSignature>> =
+        fun parameters -> DirectoryVersion.GetZipFile(parameters)
+
     /// Executes the get zip file command by binding ParseResult values to the SDK request and CLI output contract.
     type GetZipFile() =
         inherit AsynchronousCommandLineAction()
@@ -131,19 +135,31 @@ module DirectoryVersion =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! result = DirectoryVersion.GetZipFile(sdkParameters)
+                                            let! result = sendGetZipFile sdkParameters
                                             t0.Increment(100.0)
 
+                                            // renderOutput prints the error, so only the URL is printed here.
                                             match result with
                                             | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]{returnValue.ReturnValue}[/]"
-                                            | Error error -> logToAnsiConsole Colors.Error $"{error}"
+                                            | Error _ -> ()
 
                                             return result
                                         })
 
                             return result |> renderOutput parseResult
                         else
-                            let! result = DirectoryVersion.GetZipFile(sdkParameters)
+                            let! result = sendGetZipFile sdkParameters
+
+                            // renderOutput prints nothing for a Minimal success. Write the URL as plain text in its escaped form,
+                            // because Spectre wraps long lines and Uri.ToString() unescapes characters, and either would break it.
+                            match result with
+                            | Ok returnValue when
+                                (parseResult |> minimal)
+                                && not (parseResult |> json)
+                                ->
+                                Console.Out.WriteLine(returnValue.ReturnValue.AbsoluteUri)
+                            | _ -> ()
+
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
                 with ex ->

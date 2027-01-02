@@ -61,6 +61,7 @@
     <Compile Include="Doctor.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Tests.fs" />
+    <Compile Include="DirectoryVersion.CLI.Tests.fs" />
     <Compile Include="Organization.CLI.Tests.fs" />
     <Compile Include="Repository.CLI.Tests.fs" />
     <Compile Include="LibraryLocalState.Tests.fs" />
