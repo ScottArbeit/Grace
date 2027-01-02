@@ -4073,7 +4073,8 @@ module LocalStateDb =
             beforeCommit
 
     /// A normal update always writes its verified status and advances the revision.
-    let internal commitWorkingDirectoryUpdateCompletionWithBeforeCommit = commitWorkingDirectoryUpdateWithStatusRevision None
+    let internal commitWorkingDirectoryUpdateCompletionWithBeforeCommit dbPath status directories details target operation beforeCommit =
+        commitWorkingDirectoryUpdateWithStatusRevision None dbPath status directories details target operation beforeCommit
 
     /// Reads and validates the one pending Branch or Watch finalizer that survives process restart.
     let internal readPendingWorkingDirectoryUpdateFinalization (dbPath: string) =
