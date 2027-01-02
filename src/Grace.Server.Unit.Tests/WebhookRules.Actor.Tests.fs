@@ -7,6 +7,8 @@ open Giraffe
 open Grace.Server
 open Grace.Server.WebhookDispatch
 open Grace.Shared.Utilities
+open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Hosting
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Configuration
 open System.Text
@@ -637,6 +639,109 @@ type WebhookRulesActorTests() =
 
                     Assert.That(matches issued.SigningSecret, Is.True)
                     Assert.That(matches version || matches other.SigningSecret, Is.False)
+            finally
+                WebhookDispatchTestHelpers.clear ()
+        }
+
+    /// Verify the bytes and headers received over HTTP, independently of Grace's signing helpers.
+    [<Test>]
+    member _.LoopbackReceiverVerifiesOnlyWithIssuedSecret() =
+        task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
+            let builder = WebApplication.CreateEmptyBuilder(WebApplicationOptions())
+            builder.Services.AddRouting() |> ignore
+
+            builder.WebHost.UseKestrelCore().ConfigureKestrel(fun options -> options.Listen(Net.IPAddress.Loopback, 0))
+            |> ignore
+
+            use app = builder.Build()
+            let expected = TaskCompletionSource<WebhookRuleSecret>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            app.MapPost(
+                "/receive",
+                RequestDelegate(fun context ->
+                    task {
+                        let! issued = expected.Task.WaitAsync(timeout.Token)
+                        let header name = string context.Request.Headers["x-grace-webhook-" + name]
+                        let version = header "signature-key-id"
+                        let! hash = SHA256.HashDataAsync(context.Request.Body, timeout.Token)
+                        let digest = Convert.ToHexStringLower hash
+                        let material = Encoding.UTF8.GetBytes(String.concat "." [ header "delivery-id"; header "timestamp"; version; digest ])
+
+                        let verifies (key: string) =
+                            let mac = HMACSHA256.HashData(Encoding.UTF8.GetBytes key, material)
+                            header "signature" = "sha256=" + Convert.ToHexStringLower mac
+
+                        context.Response.StatusCode <-
+                            if
+                                version = issued.Rule.SigningSecretVersion
+                                && verifies issued.SigningSecret
+                                && not (verifies version)
+                            then
+                                204
+                            else
+                                401
+                    })
+            )
+            |> ignore
+
+            do! app.StartAsync(timeout.Token)
+            let url = Seq.exactlyOne app.Urls + "/receive"
+            let proxy = Net.Http.HttpClient.DefaultProxy
+            let destination = Uri url
+            // Windows can return no proxy even when IsBypassed is false.
+            Assert.That(proxy.IsBypassed destination || isNull (proxy.GetProxy destination), Is.True, "Loopback delivery requires a direct connection.")
+            let store = WebhookRulesTestStore()
+            let initial = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) repositoryId (Some(Guid.NewGuid()))
+            let! issued = issue store WebhookRule.createWith { initial with Url = { Url = url; Safety = OutboundUrlSafety.LocalUnsafeDevOnly } }
+            expected.SetResult issued
+
+            let config = configuration ()
+            config[getConfigKey Grace.Server.Security.OutboundUrlSafety.UnsafeLocalDevelopmentConfigKey] <- "true"
+            let host = WebhookDispatchTestHelpers.TestHostEnvironment() :> Microsoft.Extensions.Hosting.IHostEnvironment
+            host.EnvironmentName <- Microsoft.Extensions.Hosting.Environments.Development
+            use sender = new HttpOutboundWebhookTransport(config, host)
+            // Only the actor lookup uses the test store. Send the actual request through Grace's HTTP transport.
+            let transport =
+                { new IOutboundWebhookTransport with
+                    member _.SignAsync(current, material) = WebhookSecrets.signWith (encryptedFor store) config current material
+                    member _.SendAsync(request, token) = (sender :> IOutboundWebhookTransport).SendAsync(request, token)
+                }
+
+            let scope = issued.Rule.Scope
+
+            let event =
+                WebhookDispatchTestHelpers.appliedEvent
+                    scope.OwnerId
+                    scope.OrganizationId
+                    repositoryId
+                    scope.TargetBranchId.Value
+                    (Guid.NewGuid())
+                    (Guid.NewGuid())
+
+            WebhookDispatchTestHelpers.clear ()
+
+            try
+                let! result =
+                    WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                        None
+                        WebhookDispatchTestHelpers.logger
+                        config
+                        host
+                        transport
+                        WebhookDispatchTestHelpers.sourceVisible
+                        (Some true)
+                        [| issued.Rule |]
+                        event
+                        timeout.Token
+
+                Assert.That(result.DeliveredCount, Is.EqualTo(1))
+
+                let delivery =
+                    WebhookStore.listDeliveries scope issued.Rule.WebhookRuleId true
+                    |> Seq.exactlyOne
+
+                Assert.That(delivery.LastStatusCode, Is.EqualTo(Some 204))
             finally
                 WebhookDispatchTestHelpers.clear ()
         }
