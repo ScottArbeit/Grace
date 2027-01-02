@@ -1975,9 +1975,7 @@ module WorkItem =
                 with ex ->
                     return!
                         context
-                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.CreateWithException ex String.Empty correlationId |> withContext)
+                        |> QueryFailure.answer "/work" ex (GraceError.CreateWithException ex String.Empty correlationId |> withContext)
             }
 
     /// Shows a reviewer attachment for a work item using deterministic type-filtered selection.

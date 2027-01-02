@@ -78,6 +78,7 @@
 		<Compile Include="Middleware\ValidateIds.Middleware.fs" />
 		<Compile Include="Middleware\LogRequestHeaders.Middleware.fs" />
 		<Compile Include="Middleware\LogAuthorizationFailure.Middleware.fs" />
+		<Compile Include="QueryFailure.Server.fs" />
 		<Compile Include="Owner.Server.fs" />
 		<Compile Include="Organization.Server.fs" />
 		<Compile Include="Repository.Server.fs" />
