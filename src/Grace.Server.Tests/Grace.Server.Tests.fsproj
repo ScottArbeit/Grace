@@ -55,6 +55,7 @@
     <Compile Include="RequiredInputs.Integration.Server.Tests.fs" />
     <Compile Include="ContributorOwnedWorkGate.Server.Tests.fs" />
     <Compile Include="MissingDirectoryVersionRecovery.Server.Tests.fs" />
+    <Compile Include="UnreadableDirectoryVersion.Server.Tests.fs" />
     <Compile Include="Cache.Server.Tests.fs" />
     <Compile Include="CacheConnect.Diagnostics.Tests.fs" />
     <Compile Include="StorageUsageAccess.Diagnostics.Tests.fs" />

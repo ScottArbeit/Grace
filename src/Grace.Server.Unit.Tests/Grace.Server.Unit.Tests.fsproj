@@ -153,6 +153,7 @@
     <Compile Include="Branch.Relationship.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
+    <Compile Include="DirectoryVersion.FailedRead.Silo.Tests.fs" />
     <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
