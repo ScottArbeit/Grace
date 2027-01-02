@@ -470,9 +470,9 @@ module ApprovalPolicy =
             let! parameters = context.BindJsonAsync<'T>()
             context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
-            match tryParseGuid parameters.RepositoryId with
-            | None -> return Error(error context "RepositoryId is required and must be a non-empty GUID.")
-            | Some _ -> return Ok parameters
+            match Grace.Server.Middleware.ValidateIdsDecisions.approvalPolicyRepositoryError parameters.RepositoryId with
+            | Some message -> return Error(error context message)
+            | None -> return Ok parameters
         }
 
     /// Create, List and Evaluate use the requested scope.

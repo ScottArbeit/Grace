@@ -662,8 +662,10 @@ type ApprovalRequestSiloTests() =
                 ] do
                 let handler = AuthorizationMiddleware.requiresPermissionResolved resolve
 
-                for repository in [ null; ""; "bad"; string Guid.Empty ] do
-                    let body = Approval.ShowApprovalPolicyParameters(RepositoryId = repository, ApprovalPolicyId = string (Guid.NewGuid()))
+                for repository, name in [ null, ""; "", ""; "bad", ""; string Guid.Empty, ""; "", "known-repo" ] do
+                    let body =
+                        Approval.ShowApprovalPolicyParameters(RepositoryId = repository, RepositoryName = name, ApprovalPolicyId = string (Guid.NewGuid()))
+
                     let! status, text = post services (Guid.NewGuid()) (Guid.NewGuid()) "admin" Option.None handler body
                     Assert.That(status, Is.EqualTo 400, text)
                     Assert.That((deserialize<GraceError> text).Error, Does.Contain "RepositoryId")

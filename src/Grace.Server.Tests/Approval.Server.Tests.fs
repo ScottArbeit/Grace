@@ -266,6 +266,9 @@ type ApprovalApiIntegrationTests() =
             Assert.That(repository.RepositoryName, Is.Not.Empty)
             let id = Guid.NewGuid()
             let scope = {| OwnerId = ownerId; OrganizationId = organizationId; ApprovalPolicyId = id |}
+            use noRole = ApprovalTestHelpers.createAuthenticatedClient (string (Guid.NewGuid()))
+            let unknown = "missing-" + Guid.NewGuid().ToString("N")
+            let expected = "RepositoryId is required and must be a non-empty GUID."
 
             for route in
                 [
@@ -278,18 +281,35 @@ type ApprovalApiIntegrationTests() =
                     "disable"
                     "delete"
                 ] do
-                for body, expected in
+                let path = "/approval/policy/" + route
+
+                for body in
                     [
-                        box scope, "RepositoryId"
-                        box {| scope with RepositoryId = Guid.Empty |}, "RepositoryId"
-                        box {| scope with RepositoryId = "bad" |}, "RepositoryId"
-                        // A known name passes ordinary entity resolution. Verify the policy resolver itself refuses it.
-                        box {| scope with RepositoryName = repository.RepositoryName |}, "RepositoryId is required and must be a non-empty GUID."
+                        box scope
+                        box {| scope with RepositoryId = Guid.Empty |}
+                        box {| scope with RepositoryId = "bad" |}
+                        box {| scope with RepositoryName = repository.RepositoryName |}
                     ] do
-                    use! response = Client.PostAsync("/approval/policy/" + route, createJsonContent body)
+                    use! response = Client.PostAsync(path, createJsonContent body)
                     let! text = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, route)
-                    Assert.That((deserialize<GraceError> text).Error, Does.Contain expected, route)
+                    Assert.That((deserialize<GraceError> text).Error, Is.EqualTo expected, route)
+
+                // A caller with no role gets the same error for the fixture Repository and a synthetic unknown name.
+                for name in [ repository.RepositoryName; unknown ] do
+                    let named = {| scope with RepositoryName = name |}
+
+                    for body in
+                        [
+                            box named
+                            box {| named with RepositoryId = "" |}
+                            box {| named with RepositoryId = Guid.Empty |}
+                            box {| named with RepositoryId = "bad" |}
+                        ] do
+                        use! response = noRole.PostAsync(path, createJsonContent body)
+                        let! text = response.Content.ReadAsStringAsync()
+                        Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, route)
+                        Assert.That((deserialize<GraceError> text).Error, Is.EqualTo expected, route)
         }
 
     /// Verifies the policy lifecycle happy path scenario.

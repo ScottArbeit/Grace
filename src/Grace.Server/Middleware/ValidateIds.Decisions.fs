@@ -103,9 +103,7 @@ module ValidateIdsDecisions =
 
     /// Gets the parameter type for the endpoint from the endpoint metadata created in Startup.Server.fs.
     let tryGetBodyType (path: string) (endpoint: Endpoint) =
-        if isIgnoredPath path
-           || isNull endpoint
-           || endpoint.Metadata.Count = 0 then
+        if isIgnoredPath path || isNull endpoint || endpoint.Metadata.Count = 0 then
             None
         else
             endpoint.Metadata
@@ -132,9 +130,7 @@ module ValidateIdsDecisions =
         let properties = requestBodyType.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
 
         /// Checks if a property with the given name exists on the request body type.
-        let findProperty name =
-            properties
-            |> Seq.tryFind (fun property -> property.Name = name)
+        let findProperty name = properties |> Seq.tryFind (fun property -> property.Name = name)
 
         {
             OwnerId = findProperty (nameof OwnerId)
@@ -294,6 +290,12 @@ module ValidateIdsDecisions =
         | EntityKind.Branch -> ValidateIdsRefusal.NotFound
         | _ -> invalidArg (nameof entityKind) $"Unknown entity kind: {entityKind}."
 
+    /// Policy routes use the supplied RepositoryId as the actor key. Reject name-only requests before resolving any names.
+    let approvalPolicyRepositoryError (repositoryId: string) =
+        match Guid.TryParse repositoryId with
+        | true, id when id <> Guid.Empty -> None
+        | _ -> Some "RepositoryId is required and must be a non-empty GUID."
+
     /// Checks the format of every Owner, Organization, Repository and Branch Id and Name the request body carries, in that
     /// order, before any of them is resolved. A malformed Branch name must fail the same way whether the Repository before
     /// it exists, is hidden, or is missing, so no format check may wait until after a lookup (#1117).
@@ -307,7 +309,10 @@ module ValidateIdsDecisions =
                     EntityKind.Branch, entityProperties.BranchId, entityProperties.BranchName
                 ]
 
-            let mutable firstError = None
+            let mutable firstError =
+                match requestBody with
+                | :? Grace.Shared.Parameters.Approval.ApprovalPolicyParameters as policy -> approvalPolicyRepositoryError policy.RepositoryId
+                | _ -> None
 
             for entityKind, idProperty, nameProperty in entities do
                 if shouldValidateEntity firstError idProperty nameProperty then
