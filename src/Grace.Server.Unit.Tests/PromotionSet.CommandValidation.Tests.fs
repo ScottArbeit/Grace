@@ -356,6 +356,12 @@ type PromotionSetCommandValidationTests() =
         let started: PromotionSet.StoredPromotionSetEvent list =
             [
                 {
+                    Event = PromotionSetEventType.InputPromotionsUpdated []
+                    Metadata = createMetadata "corr-earlier-command"
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
+                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                }
+                {
                     Event = PromotionSetEventType.ApplyStarted
                     Metadata = createMetadata "corr-stopped-apply"
                     RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
@@ -376,6 +382,11 @@ type PromotionSetCommandValidationTests() =
             validate PromotionSetStatus.Running StepsComputationStatus.Computed (PromotionSetCommand.RecomputeStepsIfStale Option.None) "corr-stopped-apply"
         with
         | Ok _ -> Assert.Fail("Only the stopped Apply may repeat its correlation.")
+        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
+
+        // Even an Apply may not reuse an earlier command's correlation.
+        match validate PromotionSetStatus.Running StepsComputationStatus.Computed apply "corr-earlier-command" with
+        | Ok _ -> Assert.Fail("An Apply must not reuse an earlier command's correlation.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
 
         // An interrupted Recompute ends with RecomputeStarted and leaves its steps Computing.

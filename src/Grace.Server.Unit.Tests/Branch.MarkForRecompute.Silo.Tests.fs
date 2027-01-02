@@ -3241,20 +3241,26 @@ type BranchMarkForRecomputeSiloTests() =
                             fixture.Storage.AfterWrite <-
                                 fun id ->
                                     if id = fixture.AppliedGrainId && attempts.Value = 1 then
-                                        invalidOp "The stored write's reply was lost."
+                                        invalidOp "The stored write lost its reply."
 
-                        let! uncertain =
-                            task {
-                                try
-                                    let! result = set.Handle (PromotionSetCommand.Apply([], Option.None)) (laterRequest "uncertain")
-                                    return Result.isOk result
-                                with _ ->
-                                    return false
-                            }
-
+                        let! result = set.Handle (PromotionSetCommand.Apply([], Option.None)) (laterRequest "uncertain")
                         fixture.Storage.BeforeWrite <- ignore
                         fixture.Storage.AfterWrite <- ignore
-                        Assert.That(uncertain, Is.False)
+
+                        // The caller gets the storage failure itself, not a later write's failure.
+                        match result with
+                        | Ok _ -> Assert.Fail("A write with an unknown outcome must fail the Apply.")
+                        | Error error ->
+                            Assert.That(
+                                serialize error,
+                                Does.Contain(
+                                    if first = "lost write" then
+                                        "The write never reached storage."
+                                    else
+                                        "The stored write lost its reply."
+                                )
+                            )
+
                         Assert.That(attempts.Value, Is.EqualTo(1), "Nothing is written after a write with an unknown outcome.")
                         let! still = set.Get "still"
                         Assert.That(still.Status, Is.EqualTo(PromotionSetStatus.Running))
