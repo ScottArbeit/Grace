@@ -128,6 +128,11 @@ module Interfaces =
             setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
                 Task<bool>
 
+        /// Reveals a Promotion on this Branch in one Branch turn. Revealing a private PromotionSet's applied terminal
+        /// publishes it, so that Reveal first reserves the terminal in the Branch's publication record (Decision 34R2A).
+        abstract member RevealPromotion:
+            referenceId: ReferenceId * operationId: string * reason: string * metadata: EventMetadata -> Task<GraceResult<ReferenceDto>>
+
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 
@@ -384,8 +389,10 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
-    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
-    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union. `EverApplied` reports
+    /// whether any Apply of the set finished, even one a stale Reveal later reopened (Decision 25A). Such a set builds only
+    /// on the Branch's current public Promotion.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool; EverApplied: bool }
 
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]

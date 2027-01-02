@@ -179,6 +179,9 @@ type PhysicalDeletionTestDeactivations() =
 type PhysicalDeletionTestGrainProxy() =
     inherit DispatchProxy()
 
+    /// The services every directly constructed grain shares, so a test can read and seed their keyed records.
+    static member Services: IServiceProvider = Grace.Server.Tests.ActorTestHarness.recordServices
+
     member val GrainId = GrainId.Create(GrainType.Create("grace-test"), GrainIdKeyExtensions.CreateGuidKey(Guid.Empty)) with get, set
 
     member val Deactivations = PhysicalDeletionTestDeactivations() with get, set
@@ -186,6 +189,8 @@ type PhysicalDeletionTestGrainProxy() =
     override this.Invoke(methodInfo, _arguments) =
         match methodInfo.Name with
         | "get_GrainId" -> box this.GrainId
+        | "get_ActivationServices"
+        | "get_ServiceProvider" -> box PhysicalDeletionTestGrainProxy.Services
         | "DeactivateOnIdle"
         | "Deactivate" ->
             this.Deactivations.Requests <- this.Deactivations.Requests + 1
@@ -1533,6 +1538,19 @@ module PhysicalDeletionActorChild =
             let branch = Grace.Actors.Branch.BranchActor(state) :> Grain
             let deactivations = attach branch id
             do! branch.OnActivateAsync Threading.CancellationToken.None
+
+            // The Branch's publication record, which the erase must remove too (Decision 34R2A).
+            let recordKey = Grace.Actors.Branch.publicationKey repo id
+
+            let! _ =
+                LibraryRecords.write
+                    PhysicalDeletionTestGrainProxy.Services
+                    GraceActorStorage
+                    Grace.Actors.Constants.StateName.BranchPublication
+                    recordKey
+                    null
+                    ({ Current = Guid.NewGuid(); Base = Guid.Empty }: Grace.Actors.Branch.PromotionPublication)
+
             let factory = DispatchProxy.Create<IGrainFactory, PhysicalDeletionTestGrainFactoryProxy>()
             let names = Dictionary<string, IBranchNameActor>()
 
@@ -1629,7 +1647,15 @@ module PhysicalDeletionActorChild =
                 memoryCache.GetBranchIdEntry(id).IsNone
                 && memoryCache.GetDeletedBranchIdEntry(id).IsNone
 
-            return $"warmed={warmed} isolated={isolated} released={released} idsGone={idsGone} missing={resolved.IsNone} rows={state.DurableEvents.Count}"
+            let! record =
+                LibraryRecords.read<Grace.Actors.Branch.PromotionPublication>
+                    PhysicalDeletionTestGrainProxy.Services
+                    GraceActorStorage
+                    Grace.Actors.Constants.StateName.BranchPublication
+                    recordKey
+
+            return
+                $"warmed={warmed} isolated={isolated} released={released} idsGone={idsGone} missing={resolved.IsNone} publicationGone={record.IsNone} rows={state.DurableEvents.Count}"
         }
 
     /// Runs one scenario for one actor kind and prints its outcome on one line. Returns the process exit code.
@@ -1749,7 +1775,7 @@ type PhysicalDeletionFailedWriteTests() =
         Assert.That(Boolean.Parse outcome["goneAfterUndelete"], Is.True, $"{kind}: an undelete drops the cached deleted answer.")
         Assert.That(Boolean.Parse outcome["goneAfterErase"], Is.True, $"{kind}: an erase drops the cached answer.")
 
-    /// A physical erase must remove both spellings, both ID answers and the durable record.
+    /// A physical erase must remove both spellings, both ID answers, the publication record and the durable record.
     [<TestCase("reminder")>]
     [<TestCase("command")>]
     [<TestCase("command-lost")>]
@@ -1758,7 +1784,7 @@ type PhysicalDeletionFailedWriteTests() =
         let result = runChild "branch" scenario
 
         Assert.Multiple(fun () ->
-            for key in [ "warmed"; "isolated"; "released"; "idsGone"; "missing" ] do
+            for key in [ "warmed"; "isolated"; "released"; "idsGone"; "missing"; "publicationGone" ] do
                 Assert.That(Boolean.Parse result[key], Is.True, key)
 
             Assert.That(Int32.Parse result["rows"], Is.Zero))

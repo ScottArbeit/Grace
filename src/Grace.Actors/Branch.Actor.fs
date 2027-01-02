@@ -492,62 +492,6 @@ module Branch =
             return projectable.IsSome
         }
 
-    /// Finds the newest Promotion that passes the Branch projection rule in a newest-first page source, reading pages only
-    /// until it is found. A PromotionSet is read only for a terminal-linked Promotion that would be the answer.
-    let internal findLatestProjectablePromotionIn readPromotionSetOutcome (source: ReferencePageSource) =
-        findNewestQualifyingReferenceWithAsync (isProjectablePromotion readPromotionSetOutcome) source
-
-    /// Finds the branch's newest Promotion that passes the Branch projection rule, paging newest first through its
-    /// Promotions; see findLatestProjectablePromotionIn.
-    let findLatestProjectablePromotion repositoryId branchId correlationId =
-        findLatestPromotion (findLatestProjectablePromotionIn (readPromotionSetOutcome repositoryId correlationId)) repositoryId branchId
-
-    /// Finds the newest projectable Promotion when a Branch actor rebuilds its projection. searchPromotions pages newest
-    /// first through the branch's Promotions with the given rule, as findLatestProjectablePromotion does. The Promotion the
-    /// durable slot names bridges query visibility lag: its own state replaces a query copy of the same Reference, and it
-    /// wins when it is newer than what the search found. Each Promotion's rule is evaluated at most once.
-    let internal findProjectablePromotionFromBranchReads
-        (searchPromotions: (ReferenceDto -> Task<bool>) -> Task<ReferenceDto option>)
-        (readCurrentDurablePromotion: unit -> Task<ReferenceDto option>)
-        readPromotionSetOutcome
-        =
-        task {
-            let! currentDurablePromotion = readCurrentDurablePromotion ()
-            let mutable durableVerdict: bool option = None
-
-            let durableIsProjectable (durable: ReferenceDto) =
-                task {
-                    match durableVerdict with
-                    | Some verdict -> return verdict
-                    | None ->
-                        let! verdict = isProjectablePromotion readPromotionSetOutcome durable
-                        durableVerdict <- Some verdict
-                        return verdict
-                }
-
-            let qualifies (referenceDto: ReferenceDto) =
-                match currentDurablePromotion with
-                | Some durable when durable.ReferenceId = referenceDto.ReferenceId -> durableIsProjectable durable
-                | _ -> isProjectablePromotion readPromotionSetOutcome referenceDto
-
-            let! queried = searchPromotions qualifies
-
-            let queried =
-                match queried, currentDurablePromotion with
-                | Some found, Some durable when found.ReferenceId = durable.ReferenceId -> Some durable
-                | _ -> queried
-
-            match currentDurablePromotion with
-            | Some durable when
-                (match queried with
-                 | Some found -> isNewerReference durable found
-                 | None -> true)
-                ->
-                let! projectable = durableIsProjectable durable
-                return if projectable then Some durable else queried
-            | _ -> return queried
-        }
-
     /// Reports whether a Promotion may advance the public Branch projection's branch/base authority. A PromotionSet's
     /// terminal Promotion must be able to publish branch authority; a direct Promotion is not restricted here.
     let internal publishesBranchAuthority (referenceDto: ReferenceDto) =
@@ -555,29 +499,57 @@ module Branch =
         | Some _ -> terminalPromotionCanPublishBranchAuthority referenceDto
         | None -> true
 
-    /// Finds the newest projectable Promotion for the Branch actor's own projection, as
-    /// findProjectablePromotionFromBranchReads does, among only the Promotions that publish branch authority. Connect
-    /// selection keeps the shared projection rule unchanged.
-    let internal findAuthoritativeProjectablePromotionFromBranchReads
-        (searchPromotions: (ReferenceDto -> Task<bool>) -> Task<ReferenceDto option>)
-        (readCurrentDurablePromotion: unit -> Task<ReferenceDto option>)
-        readPromotionSetOutcome
-        =
-        let searchAuthoritative (qualifies: ReferenceDto -> Task<bool>) =
-            searchPromotions (fun referenceDto ->
-                if publishesBranchAuthority referenceDto then
-                    qualifies referenceDto
-                else
-                    Task.FromResult false)
+    /// Decision 34R2A: one replaceable record per receiving Branch. `Current` is the public Promotion the last
+    /// publication reserved, and `Base` is the Promotion that was current when it did. A publication writes this record
+    /// once, conditionally on its ETag, before its own write. The Branch shows `Current` only once that write is
+    /// confirmed, and `Base` until then.
+    [<GenerateSerializer>]
+    type PromotionPublication = { Current: ReferenceId; Base: ReferenceId }
 
-        let readAuthoritativeDurablePromotion () =
-            task {
-                let! currentDurablePromotion = readCurrentDurablePromotion ()
+    /// The record's storage key. The Repository comes first, so the record shares its Branch's partition.
+    let internal publicationKey (repositoryId: RepositoryId) (branchId: BranchId) = $"{repositoryId}|{branchId}"
 
-                return currentDurablePromotion |> Option.filter publishesBranchAuthority
-            }
+    /// Reports whether the operation that reserved `reference` finished its own write: a direct Promotion exists, the
+    /// PromotionSet's latest Applied event names its terminal, and a terminal from a private set has been revealed.
+    /// `appliedTerminal` reads the terminal a set's latest Applied event names, or None when there is none or the set's
+    /// last write has an unknown outcome. A later deletion doesn't undo the write, so a deleted Promotion still counts.
+    let internal publicationFinished (branchDto: BranchDto) (appliedTerminal: PromotionSetId -> Task<ReferenceId option>) (reference: ReferenceDto) =
+        task {
+            if
+                reference.ReferenceId = ReferenceId.Empty
+                || reference.RepositoryId <> branchDto.RepositoryId
+                || reference.BranchId <> branchDto.BranchId
+                || reference.ReferenceType <> ReferenceType.Promotion
+                || not (publishesBranchAuthority reference)
+            then
+                return false
+            else
+                match tryGetPromotionSetId reference with
+                | None -> return true
+                | Some setId when isPromotionSetTerminalReference setId reference ->
+                    let! applied = appliedTerminal setId
+                    return applied = Some reference.ReferenceId
+                | Some _ -> return false
+        }
 
-        findProjectablePromotionFromBranchReads searchAuthoritative readAuthoritativeDurablePromotion readPromotionSetOutcome
+    /// The refusal for a publication while another one's reservation still waits for its own write. Decision 34R2A
+    /// doesn't let a later publication take that reservation over.
+    [<Literal>]
+    let PublicationPending = "Another publication to this Branch hasn't finished. Retry that publication, or try again later."
+
+    /// The refusal for revealing a private PromotionSet's terminal that wasn't computed against the Branch's current
+    /// Promotion. Publishing it would replace that Promotion with work that never saw it. The Reveal route then recomputes
+    /// the same set against the current Promotion (Decision 25A).
+    [<Literal>]
+    let StaleTerminalReveal =
+        "This PromotionSet's terminal wasn't computed against the receiving Branch's current Promotion, so it can't be revealed. The Reveal asks the PromotionSet to recompute against the current Promotion, and the Recompute property reports the answer. Once it's recomputed, apply it again, then reveal its new terminal."
+
+    /// The refusal for revealing a private PromotionSet's terminal that the set's latest Applied event doesn't name: its
+    /// Apply hasn't finished, or a stale Reveal's recompute replaced it (Decision 25A). Revealed, it would be Public
+    /// without ever becoming the Branch's current Promotion.
+    [<Literal>]
+    let UnappliedTerminalReveal =
+        "This PromotionSet hasn't applied this terminal, or a later recompute replaced it, so it can't be revealed. Apply the PromotionSet, then reveal the terminal its Apply returns."
 
     /// Reports whether a Commit, Checkpoint, Save, or Rebase slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
@@ -980,27 +952,186 @@ module Branch =
         /// (#1189). A new activation starts with none and learns it from its first recomputation.
         let mutable currentRebase = ReferenceDto.Default
 
-        /// Finds the newest promotion that can truthfully advance the public Branch projection.
-        let getLatestProjectablePromotion (branchDto: BranchDto) correlationId =
-            let readCurrentDurablePromotion () =
-                if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
-                    Task.FromResult<Option<ReferenceDto>> None
-                else
-                    task {
-                        let referenceActor = Reference.CreateActorProxy branchDto.LatestPromotion.ReferenceId branchDto.RepositoryId correlationId
+        /// The activation's services, for the publication record's storage.
+        let mutable services: IServiceProvider = null
 
-                        let! referenceDto = referenceActor.Get correlationId
+        /// Decision 34R2A: this Branch's publication record, read once per activation. None until the first read, then
+        /// the record (None when it doesn't exist) and its ETag.
+        let mutable publication: (PromotionPublication option * string) option = None
 
-                        if referenceDto.ReferenceId = ReferenceId.Empty then
-                            return None
+        /// Set once this activation has confirmed that Current's own write finished, so later rebuilds don't check again.
+        let mutable publicationConfirmed = false
+
+        /// Reads one Reference's stored state.
+        let readReference referenceId correlationId = (Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId).Get correlationId
+
+        /// Reads the terminal a PromotionSet's latest Applied event names. None when it has none, or when the set's last
+        /// write has an unknown outcome. The call interleaves with a running Apply, so it never waits for the set.
+        let appliedTerminal correlationId (setId: PromotionSetId) =
+            task {
+                match! (PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId).GetOutcome correlationId with
+                | Some outcome -> return outcome.AppliedReferenceId
+                | None -> return None
+            }
+
+        /// Reads the publication record on first use in this activation.
+        let readPublication () =
+            task {
+                match publication with
+                | Some(record, _) -> return record
+                | None ->
+                    let! stored =
+                        LibraryRecords.read<PromotionPublication>
+                            services
+                            GraceActorStorage
+                            StateName.BranchPublication
+                            (publicationKey branchDto.RepositoryId branchDto.BranchId)
+
+                    // An interleaved read can finish after this activation wrote the record, so the written value wins.
+                    match publication, stored with
+                    | Some(record, _), _ -> return record
+                    | None, Some(record, etag) ->
+                        publication <- Some(Some record, etag)
+                        return Some record
+                    | None, None ->
+                        publication <- Some(None, null)
+                        return None
+            }
+
+        /// Returns the Branch's current public Promotion from the record, and the reservation still waiting for its own
+        /// write. The current Promotion is Current once its write is confirmed, and Base until then. A deleted Promotion
+        /// isn't current, so a deleted Current leaves Base, and a deleted Base leaves none.
+        let resolvePublication correlationId =
+            task {
+                match! readPublication () with
+                | None -> return None, None
+                | Some record when record.Current = ReferenceId.Empty -> return None, None
+                | Some record ->
+                    let! current = readReference record.Current correlationId
+
+                    let! finished =
+                        if publicationConfirmed then
+                            Task.FromResult true
                         else
-                            return Some referenceDto
-                    }
+                            publicationFinished branchDto (appliedTerminal correlationId) current
 
-            findAuthoritativeProjectablePromotionFromBranchReads
-                (fun qualifies -> findLatestPromotion (findNewestQualifyingReferenceWithAsync qualifies) branchDto.RepositoryId branchDto.BranchId)
-                readCurrentDurablePromotion
-                (readPromotionSetOutcome branchDto.RepositoryId correlationId)
+                    let live (reference: ReferenceDto) =
+                        if reference.ReferenceId <> ReferenceId.Empty && isNotDeletedReference reference then
+                            Some reference
+                        else
+                            None
+
+                    // Confirm only the record this check read; an interleaved write may have replaced it meanwhile.
+                    match publication with
+                    | Some(Some saved, _) when finished && saved = record -> publicationConfirmed <- true
+                    | _ -> ()
+
+                    if finished && (live current).IsSome then
+                        return Some current, None
+                    else
+                        let! based =
+                            if record.Base = ReferenceId.Empty || record.Base = record.Current then
+                                Task.FromResult ReferenceDto.Default
+                            else
+                                readReference record.Base correlationId
+
+                        return live based, (if finished then None else Some current)
+            }
+
+        /// Writes the publication record conditionally on the ETag this activation read. A write whose outcome is unknown
+        /// forgets the record, so the next use reads it again.
+        let writePublication (value: PromotionPublication) =
+            task {
+                let etag =
+                    match publication with
+                    | Some(_, etag) -> etag
+                    | None -> null
+
+                try
+                    let! written =
+                        LibraryRecords.write
+                            services
+                            GraceActorStorage
+                            StateName.BranchPublication
+                            (publicationKey branchDto.RepositoryId branchDto.BranchId)
+                            etag
+                            value
+
+                    publication <- Some(Some value, written)
+                    publicationConfirmed <- false
+                with ex ->
+                    publication <- None
+                    publicationConfirmed <- false
+                    branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+                    Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+            }
+
+        /// Reports whether an unfinished reservation of a PromotionSet terminal definitely failed: the set is no longer
+        /// Running (it stored ApplyFailed, or was reset or blocked since), its committed outcome names no Applied event
+        /// for the terminal, and no commit is pending. The set's Applied event is written only in the Branch turn that
+        /// reserved the terminal, and that turn has ended, so the terminal can't become current under this reservation.
+        /// A Running set's stopped Apply may resume (Decision 34R1A), so its reservation stays. An unknown outcome, or
+        /// any other reservation, hasn't failed.
+        let reservationFailed (reservation: ReferenceDto) correlationId =
+            task {
+                match tryGetPromotionSetId reservation with
+                | Some setId when isPromotionSetTerminalReference setId reservation ->
+                    match! (PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId).GetOutcome correlationId with
+                    | Some outcome ->
+                        return
+                            outcome.CommittedStatus <> Grace.Types.PromotionSet.PromotionSetStatus.Running
+                            && not outcome.CommitPending
+                            && outcome.AppliedReferenceId <> Some reservation.ReferenceId
+                    | None -> return false
+                | _ -> return false
+            }
+
+        /// Decision 34R2A: reserves `winner` with one conditional write before the operation's own write. The caller has
+        /// already compared its base with the Branch's current Promotion. A repeat of the reserving operation writes
+        /// nothing. `mayReplace` names an unfinished reservation the caller owns and may replace, as a PromotionSet replaces
+        /// its own. A PromotionSet reservation that definitely failed is replaced the same way, in the same write. Any other
+        /// unfinished reservation refuses the publication.
+        let reservePublication (winner: ReferenceId) (mayReplace: ReferenceDto -> bool) correlationId =
+            task {
+                match! readPublication () with
+                | Some record when record.Current = winner -> return Ok()
+                | _ ->
+                    let! current, pending = resolvePublication correlationId
+
+                    let! replaceable =
+                        match pending with
+                        | Some reservation when not (mayReplace reservation) -> reservationFailed reservation correlationId
+                        | _ -> Task.FromResult true
+
+                    match pending with
+                    | Some _ when not replaceable -> return Error PublicationPending
+                    | _ ->
+                        let currentId =
+                            current
+                            |> Option.map (fun reference -> reference.ReferenceId)
+                            |> Option.defaultValue ReferenceId.Empty
+
+                        do! writePublication { Current = winner; Base = currentId }
+                        return Ok()
+            }
+
+        /// Returns the record to its Base after the reserving operation definitely failed, so the reservation doesn't
+        /// refuse every later publication. Only that operation's own turn knows this.
+        let releasePublication (winner: ReferenceId) =
+            task {
+                match! readPublication () with
+                | Some record when record.Current = winner && not publicationConfirmed ->
+                    do! writePublication { Current = record.Base; Base = record.Base }
+                    publicationConfirmed <- true
+                | _ -> ()
+            }
+
+        /// Reads the Branch's current public Promotion from the publication record.
+        let getLatestProjectablePromotion (_branchDto: BranchDto) correlationId =
+            task {
+                let! current, _ = resolvePublication correlationId
+                return current
+            }
 
         /// Updates the branchDto with the latest reference of each type from the branch, and records the Rebase it selected
         /// as this activation's latest known Rebase.
@@ -1061,60 +1192,21 @@ module Branch =
                         return { projected with BasedOn = selectBasedOnProjection durableBranchDto.BasedOn (Some(copy, basedOn)) latestProjectablePromotion }
             }
 
-        // Only this activation can retain a failed call's identity. A restart rebuilds from storage.
-        let mutable uncertainPublication: (PromotionSetId * Guid * ReferenceDto) option = None
-        let mutable uncertainDirect: ReferenceId option = None
+        /// Installs a Promotion whose own write this turn confirmed, and records that the record's Current finished.
+        let installPromotion (promotion: ReferenceDto) =
+            publicationConfirmed <- true
+            branchDto <- { branchDto with LatestPromotion = promotion; ShouldRecomputeLatestReferences = true }
 
-        /// Retain a confirmed terminal even when the query client has not caught up.
-        let installPromotion (terminal: ReferenceDto) = branchDto <- { branchDto with LatestPromotion = terminal; ShouldRecomputeLatestReferences = true }
-
-        /// Resolve lost replies before comparing bases. Consume marks before awaiting the rebuild
-        /// so a new mark during that rebuild remains pending.
-        let refreshLatestReferences correlationId publishing =
+        /// Rebuilds the projection when it's marked. The record decides the current Promotion, so a publication whose
+        /// reply was lost leaves its Base current until its own write is confirmed. Consume marks before awaiting the
+        /// rebuild so a new mark during that rebuild remains pending.
+        let refreshLatestReferences correlationId =
             task {
-                match uncertainPublication with
-                | Some(id, previousAttempt, terminal) ->
-                    let actor = PromotionSet.CreateActorProxy id branchDto.RepositoryId correlationId
-                    let! outcome = actor.GetOutcome correlationId
-
-                    match outcome with
-                    | None -> invalidOp "The previous publication outcome is unknown."
-                    | Some value when value.AppliedReferenceId = Some terminal.ReferenceId -> installPromotion terminal
-                    // Apply commands on one set are serialized. A different attempt from that same set
-                    // owns the new pending callback. Always reconcile the earlier outcome first.
-                    | Some value when
-                        value.CommitPending
-                        && not (
-                            publishing
-                            |> Option.exists (fun (caller, attempt) -> caller = id && attempt <> previousAttempt)
-                        )
-                        ->
-                        invalidOp "The previous publication is in progress."
-                    | _ -> ()
-
-                    uncertainPublication <- None
-                | None -> ()
-
-                match uncertainDirect with
-                | Some id ->
-                    let! actual = (Reference.CreateActorProxy id branchDto.RepositoryId correlationId).Get correlationId
-
-                    if
-                        actual.ReferenceId = id
-                        && actual.RepositoryId = branchDto.RepositoryId
-                        && actual.BranchId = branchDto.BranchId
-                        && isDirectBranchPromotionReference actual
-                        && isNotDeletedReference actual
-                        && isNewerReference actual branchDto.LatestPromotion
-                    then
-                        installPromotion actual
-
-                    recomputeRequested <- true
-                    uncertainDirect <- None
-                | None -> ()
-
                 if recomputeRequested then
                     recomputeRequested <- false
+                    // A requested rebuild rereads every input, the publication record included.
+                    publication <- None
+                    publicationConfirmed <- false
                     branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
 
                 if branchDto.ShouldRecomputeLatestReferences then
@@ -1169,6 +1261,15 @@ module Branch =
                         // A lost clear reply must not leave a cached ID after storage is gone.
                         memoryCache.RemoveBranchIdEntry branchId
                         memoryCache.RemoveDeletedBranchIdEntry branchId
+
+                        // The publication record goes first, so a failed clear leaves the Branch to erase it again.
+                        let key = publicationKey repositoryId branchId
+                        publication <- None
+
+                        match! LibraryRecords.read<PromotionPublication> services GraceActorStorage StateName.BranchPublication key with
+                        | Some(record, etag) -> do! LibraryRecords.clear services GraceActorStorage StateName.BranchPublication key etag record
+                        | None -> ()
+
                         // Storage may have committed even if the reply failed. Reload before answering another lookup.
                         try
                             uncertainWrite <- true
@@ -1180,6 +1281,7 @@ module Branch =
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
+            services <- this.ServiceProvider
 
             branchDto <-
                 state.State
@@ -1568,7 +1670,7 @@ module Branch =
                             | _ ->
                                 // The base must still be this Branch's latest Promotion when the new one is written.
                                 // The check runs in this Branch's turn, so no other Promote publishes in between.
-                                do! refreshLatestReferences metadata.CorrelationId None
+                                do! refreshLatestReferences metadata.CorrelationId
 
                                 if branchDto.LatestPromotion.ReferenceId = basedOn then
                                     return Ok command
@@ -1580,8 +1682,11 @@ module Branch =
                             | None -> return Error(GraceError.Create (getErrorMessage BranchError.BranchDoesNotExist) metadata.CorrelationId)
                 }
 
-            /// Creates a reference DTO for branch promotion, commit, or save-boundary updates.
+            /// Creates a reference DTO for branch promotion, commit, or save-boundary updates. When `reserve` is set, the new
+            /// Promotion is reserved in the publication record (Decision 34R2A) just before it is created, after any
+            /// permission check, so a refused or failed check leaves the record unchanged.
             let addReferenceWithId
+                (reserve: bool)
                 referenceId
                 requiresBrokerAcceptance
                 ownerId
@@ -1628,18 +1733,17 @@ module Branch =
 
                     metadata.Properties[Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty] <- string requiresBrokerAcceptance
 
-                    /// Keep the attempted identity if storage or broker acceptance fails after creation.
+                    /// Creates the Reference. A Promotion's publication record reservation decides when it becomes current.
                     let create () =
                         task {
-                            if referenceType = ReferenceType.Promotion then
-                                uncertainDirect <- Some referenceId
-
-                            let! result = referenceActor.Handle referenceCommand metadata
-
-                            if referenceType = ReferenceType.Promotion && Result.isOk result then
-                                uncertainDirect <- None
-
-                            return result
+                            if reserve then
+                                match! reservePublication referenceId (fun _ -> false) metadata.CorrelationId with
+                                | Error message -> return Error(GraceError.Create message metadata.CorrelationId)
+                                | Ok() ->
+                                    branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+                                    return! referenceActor.Handle referenceCommand metadata
+                            else
+                                return! referenceActor.Handle referenceCommand metadata
                         }
 
                     match permissions with
@@ -1657,6 +1761,12 @@ module Branch =
                         elif Array.isEmpty denials && Array.contains RootDirectoryPath grants then
                             return! create ()
                         else
+                            // A pending mark means another publisher may have changed the publication record, so this
+                            // rebuild rereads it. The mark stays set for the next Get.
+                            if recomputeRequested then
+                                publication <- None
+                                publicationConfirmed <- false
+
                             // A previous Reference can be durable even when its publication failed.
                             let! destination = updateLatestReferences branchDto metadata.CorrelationId
 
@@ -1695,8 +1805,9 @@ module Branch =
                 }
 
             /// Creates a strict Reference with the identity owned by its producer contract.
-            let addReferenceToCurrentBranch referenceId directoryId sha256Hash blake3Hash referenceText referenceType links libraryAnchor =
+            let addReferenceToCurrentBranchWith reserve referenceId directoryId sha256Hash blake3Hash referenceText referenceType links libraryAnchor =
                 addReferenceWithId
+                    reserve
                     referenceId
                     true
                     branchDto.OwnerId
@@ -1710,6 +1821,31 @@ module Branch =
                     referenceType
                     links
                     libraryAnchor
+
+            /// Creates a strict Reference that doesn't publish through the publication record.
+            let addReferenceToCurrentBranch = addReferenceToCurrentBranchWith false
+
+            /// Decision 34R2A: an Assign or Promote reserves its Promotion in the publication record just before it creates
+            /// it. An exact retry of a Promotion that already exists changes nothing, because its Reference proves it
+            /// finished. When creation returns an error and the Promotion doesn't exist, it never will from this request, so
+            /// a reservation it made returns to its Base. An exception leaves the reservation for that operation to retry.
+            let publishDirectPromotion (referenceId: ReferenceId) referenceDisposition (create: bool -> Task<GraceResult<ReferenceDto>>) =
+                task {
+                    if referenceDisposition = Some MatchingRetry then
+                        return! create false
+                    else
+                        let! result = create true
+
+                        match result with
+                        | Ok returnValue -> installPromotion returnValue.ReturnValue
+                        | Error _ ->
+                            let! stored = readReference referenceId metadata.CorrelationId
+
+                            if stored.ReferenceId = ReferenceId.Empty then
+                                do! releasePublication referenceId
+
+                        return result
+                }
 
             /// Maps every Branch Reference producer to the uniform durable Reference Create contract.
             let callerOwnedReferenceCommand command (basedOnReference: ReferenceDto) =
@@ -1933,6 +2069,7 @@ module Branch =
 
                                         match!
                                             addReferenceWithId
+                                                false
                                                 referenceId
                                                 true
                                                 ownerId
@@ -2018,8 +2155,28 @@ module Branch =
                                                 return Ok(BranchEventType.Revealed(operationId, true, None))
                                             else
                                                 // The event names the Reference to copy, so a retry never picks a later one.
-                                                do! refreshLatestReferences metadata.CorrelationId None
-                                                let latest = branchDto.LatestReference
+                                                do! refreshLatestReferences metadata.CorrelationId
+
+                                                // A retry whose earlier attempt reserved the copy of the current Promotion
+                                                // copies that Promotion again, even when a later Reference has arrived since.
+                                                let! record = readPublication ()
+
+                                                let reservedPromotion =
+                                                    branchDto.LatestPromotion.ReferenceId <> ReferenceId.Empty
+                                                    && record
+                                                       |> Option.exists (fun saved ->
+                                                           saved.Current =
+                                                               revealCopyReferenceId
+                                                                   branchDto.RepositoryId
+                                                                   branchDto.BranchId
+                                                                   branchDto.LatestPromotion.ReferenceId
+                                                                   operationId)
+
+                                                let latest =
+                                                    if reservedPromotion then
+                                                        branchDto.LatestPromotion
+                                                    else
+                                                        branchDto.LatestReference
 
                                                 if
                                                     latest.ReferenceId = ReferenceId.Empty
@@ -2027,6 +2184,14 @@ module Branch =
                                                     || latest.BranchId <> branchDto.BranchId
                                                 then
                                                     return refuse "The branch has no Reference of its own to publish a copy of."
+                                                elif latest.ReferenceType = ReferenceType.Promotion then
+                                                    // The Public copy of a Promotion publishes it, so this turn reserves the copy before the
+                                                    // Reveal is stored (Decision 34R2A). A retry reserves the same copy and writes nothing.
+                                                    let copyId = revealCopyReferenceId branchDto.RepositoryId branchDto.BranchId latest.ReferenceId operationId
+
+                                                    match! reservePublication copyId (fun _ -> false) metadata.CorrelationId with
+                                                    | Error message -> return refuse message
+                                                    | Ok() -> return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
                                                 else
                                                     return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
                                 | SetName branchName -> return Ok(NameSet branchName)
@@ -2042,29 +2207,33 @@ module Branch =
                                 | UpdateParentBranch newParentBranchId -> return Ok(ParentBranchUpdated newParentBranchId)
                                 | BranchCommand.Assign(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
                                     match!
-                                        addReferenceToCurrentBranch
-                                            referenceId
-                                            directoryVersionId
-                                            sha256Hash
-                                            blake3Hash
-                                            referenceText
-                                            ReferenceType.Promotion
-                                            List.empty
-                                            None
+                                        publishDirectPromotion referenceId referenceDisposition (fun reserve ->
+                                            addReferenceToCurrentBranchWith
+                                                reserve
+                                                referenceId
+                                                directoryVersionId
+                                                sha256Hash
+                                                blake3Hash
+                                                referenceText
+                                                ReferenceType.Promotion
+                                                List.empty
+                                                None)
                                     with
                                     | Ok returnValue -> return Ok(Assigned(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                     | Error error -> return Error error
                                 | BranchCommand.Promote(referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
                                     match!
-                                        addReferenceToCurrentBranch
-                                            referenceId
-                                            directoryVersionId
-                                            sha256Hash
-                                            blake3Hash
-                                            referenceText
-                                            ReferenceType.Promotion
-                                            (promotionLinks basedOn)
-                                            libraryAnchor
+                                        publishDirectPromotion referenceId referenceDisposition (fun reserve ->
+                                            addReferenceToCurrentBranchWith
+                                                reserve
+                                                referenceId
+                                                directoryVersionId
+                                                sha256Hash
+                                                blake3Hash
+                                                referenceText
+                                                ReferenceType.Promotion
+                                                (promotionLinks basedOn)
+                                                libraryAnchor)
                                     with
                                     | Ok returnValue -> return Ok(Promoted(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
                                     | Error error -> return Error error
@@ -2256,11 +2425,6 @@ module Branch =
             task {
                 this.correlationId <- metadata.CorrelationId
 
-                match command with
-                | BranchCommand.Assign _
-                | BranchCommand.Promote _ when uncertainPublication.IsSome || uncertainDirect.IsSome -> do! refreshLatestReferences metadata.CorrelationId None
-                | _ -> ()
-
                 // Use one snapshot for retry matching, the initial Rebase and the stored Branch history.
                 let! creationBase =
                     match command with
@@ -2366,7 +2530,7 @@ module Branch =
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
-                    do! refreshLatestReferences correlationId None
+                    do! refreshLatestReferences correlationId
 
                     if not (BranchDto.IsValidPublicProjection branchDto) then
                         raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
@@ -2393,13 +2557,25 @@ module Branch =
                 branchDto.LatestCommit |> returnTask
 
             /// Assign, Promote and committed public sets install their References. A suspended rebuild keeps the previous
-            /// projection until it finishes. Read it without changing the suspended request's correlation.
-            member _.GetLatestPromotion _correlationId = branchDto.LatestPromotion |> returnTask
+            /// projection until it finishes. Read it without changing the suspended request's correlation. While a rebuild
+            /// is pending, as on a new activation, the projection may predate an Apply, which adds no Branch event, so the
+            /// publication record decides (Decision 34R2A). The read interleaves and never waits for a PromotionSet.
+            member _.GetLatestPromotion correlationId =
+                task {
+                    if recomputeRequested || branchDto.ShouldRecomputeLatestReferences then
+                        let! current = getLatestProjectablePromotion branchDto correlationId
+                        return current |> Option.defaultValue ReferenceDto.Default
+                    else
+                        return branchDto.LatestPromotion
+                }
 
-            /// The Branch owns this turn until the set confirms the Applied append.
+            /// The Branch owns this turn until the set confirms the Applied append. Decision 34R2A: the terminal is reserved
+            /// in the publication record first, and becomes current once the set's Applied event is confirmed. The set may
+            /// replace its own unfinished reservation, as a resumed or recomputed Apply does. Any other unfinished one
+            /// refuses this publication.
             member _.PublishPromotionSet(setId, attempt, expected, root, terminal, correlationId) =
                 task {
-                    do! refreshLatestReferences correlationId (Some(setId, attempt))
+                    do! refreshLatestReferences correlationId
                     let current = branchDto.LatestPromotion
 
                     let inherited =
@@ -2421,17 +2597,95 @@ module Branch =
                     then
                         return false
                     else
-                        let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
-                        uncertainPublication <- Some(setId, attempt, terminal)
-                        recomputeRequested <- true
-                        let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
+                        let ownReservation (reservation: ReferenceDto) = tryGetPromotionSetId reservation = Some setId
 
-                        if not committed then
-                            return invalidOp "The PromotionSet commit could not be confirmed."
+                        match! reservePublication terminal.ReferenceId ownReservation correlationId with
+                        | Error _ -> return false
+                        | Ok() ->
+                            let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
+                            recomputeRequested <- true
+                            let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
+
+                            if not committed then
+                                // The set may be retiring its activation after an unknown write, so this turn doesn't ask
+                                // it again. The next publisher checks the set's outcome before it refuses.
+                                return invalidOp "The PromotionSet commit could not be confirmed."
+                            else
+                                installPromotion terminal
+                                return true
+                }
+
+            /// Decision 34R2A: revealing a private PromotionSet's applied terminal publishes it, so this Branch turn reserves
+            /// it in the publication record, reveals it, and installs it once it's Public. The set must have been computed
+            /// against the Branch's current Promotion. A stale terminal is refused, and nothing is stored or revealed,
+            /// because a Reveal can't be undone. A terminal the set's Applied event doesn't name is refused too. Any other
+            /// Reveal is passed to the Reference unchanged.
+            member _.RevealPromotion(referenceId, operationId, reason, metadata) =
+                task {
+                    let correlationId = metadata.CorrelationId
+                    let reference = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
+                    let reveal () = reference.Handle (ReferenceCommand.Reveal(operationId, reason)) metadata
+                    let! target = reference.Get correlationId
+
+                    match tryGetPromotionSetId target with
+                    | Some setId when
+                        target.BranchId = branchDto.BranchId
+                        && target.RepositoryId = branchDto.RepositoryId
+                        && isPromotionSetTerminalReference setId target
+                        && isNotDeletedReference target
+                        && not (terminalPromotionCanPublishBranchAuthority target)
+                        ->
+                        let! applied = appliedTerminal correlationId setId
+
+                        if applied <> Some target.ReferenceId then
+                            return Error(GraceError.Create UnappliedTerminalReveal correlationId)
                         else
-                            installPromotion terminal
-                            uncertainPublication <- None
-                            return true
+                            do! refreshLatestReferences correlationId
+                            let! record = readPublication ()
+                            let reserved = record |> Option.exists (fun saved -> saved.Current = target.ReferenceId)
+                            // The committed projection interleaves, so this Branch turn never waits for the set.
+                            let! set = (PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId).GetForOperation()
+                            // A stale Reveal's recompute can reopen the set while this turn waits (Decision 25A). It clears
+                            // the applied terminal in the same write that moves the computed base, so a terminal still
+                            // applied after the set read means that read belongs to this terminal's Apply.
+                            let! stillApplied = appliedTerminal correlationId setId
+                            let current = branchDto.LatestPromotion.ReferenceId
+
+                            let inherited =
+                                if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+                                    branchDto.BasedOn.DirectoryId
+                                else
+                                    branchDto.LatestReference.DirectoryId
+
+                            let computedAgainstCurrent =
+                                set.ComputedAgainstParentTerminalPromotionReferenceId = Some current
+                                && (current <> ReferenceId.Empty
+                                    || (set.Steps
+                                        |> List.sortBy (fun step -> step.Order)
+                                        |> List.tryHead
+                                        |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = inherited)))
+
+                            if stillApplied <> Some target.ReferenceId then
+                                return Error(GraceError.Create StaleTerminalReveal correlationId)
+                            elif not reserved && not computedAgainstCurrent then
+                                return Error(GraceError.Create StaleTerminalReveal correlationId)
+                            else
+                                match! reservePublication target.ReferenceId (fun _ -> false) correlationId with
+                                | Error message -> return Error(GraceError.Create message correlationId)
+                                | Ok() ->
+                                    branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
+                                    let! result = reveal ()
+                                    let! revealed = reference.Get correlationId
+
+                                    if revealed.Visibility = ResourceVisibility.Public then
+                                        installPromotion revealed
+                                    else
+                                        match result with
+                                        | Error _ -> do! releasePublication target.ReferenceId
+                                        | Ok _ -> ()
+
+                                    return result
+                    | _ -> return! reveal ()
                 }
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request

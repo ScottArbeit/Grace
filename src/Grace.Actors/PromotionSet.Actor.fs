@@ -223,8 +223,11 @@ module PromotionSet =
             branchDto.LatestReference.DirectoryId
 
     /// Reads the Promotion this PromotionSet must be computed against, with its root and creation time. None means the
-    /// installed Promotion can't be used by this set.
-    let private readCurrentTerminalPromotion (promotionSetDto: PromotionSetDto) correlationId =
+    /// installed Promotion can't be used by this set. A public set builds only on the Branch's current Promotion, which
+    /// its publication record decides (Decision 34R2A). A private contributor-owned set can also build on its creator's
+    /// newer private Promotions, which only the query finds. With `publicOnly`, as for a set that was applied before and
+    /// now recomputes for a stale Reveal (Decision 25A), a private set builds only on the Branch's current Promotion too.
+    let private readCurrentTerminalPromotion (publicOnly: bool) (promotionSetDto: PromotionSetDto) correlationId =
         task {
             let repositoryId = promotionSetDto.RepositoryId
             let branchId = promotionSetDto.TargetBranchId
@@ -239,7 +242,12 @@ module PromotionSet =
                 else
                     Task.FromResult false
 
-            let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+            let! queried =
+                if publicOnly || promotionSetDto.Visibility = ResourceVisibility.Public then
+                    Task.FromResult Option.None
+                else
+                    findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
+
             let branch = Branch.CreateActorProxy branchId repositoryId correlationId
             let! slot = branch.GetLatestPromotion correlationId
 
@@ -291,11 +299,12 @@ module PromotionSet =
                     Task.FromResult Option.None
 
             match outcome with
-            | Some { AppliedReferenceId = Option.None } when
+            | Some({ AppliedReferenceId = Option.None } as unapplied) when
                 promotionSetDto.Visibility = ResourceVisibility.Private
                 && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
                 ->
-                let! current = readCurrentTerminalPromotion promotionSetDto correlationId
+                // A set reopened after a stale Reveal builds only on the current public Promotion, as Apply does.
+                let! current = readCurrentTerminalPromotion unapplied.EverApplied promotionSetDto correlationId
 
                 return
                     current
@@ -888,14 +897,52 @@ module PromotionSet =
             Analysis = Option.None
         }
 
-    /// An old notification may have changed the status after Applied.
+    /// Names, in a Recompute's metadata, the terminal whose Reveal the receiving Branch refused as stale. Only that
+    /// Recompute reopens the set that applied the terminal (Decision 25A); any other Recompute of an applied set still
+    /// answers that it was already applied.
+    [<Literal>]
+    let StaleRevealReferenceId = "StaleRevealReferenceId"
+
+    /// Names, in a reopening RecomputeStarted event's metadata, the applied terminal that the recompute supersedes.
+    let private ReopensAppliedReferenceId = "ReopensAppliedReferenceId"
+
+    /// Reads one property from event metadata, which older events may store without properties.
+    let private metadataProperty (metadata: EventMetadata) key =
+        if isNull metadata.Properties then
+            Option.None
+        else
+            match metadata.Properties.TryGetValue key with
+            | true, value -> Some value
+            | _ -> Option.None
+
+    /// Reports whether this event is the RecomputeStarted that reopened a privately applied set (Decision 25A).
+    let private reopensAppliedSet (item: StoredPromotionSetEvent) =
+        match item.Event with
+        | PromotionSetEventType.RecomputeStarted _ -> (metadataProperty item.Metadata ReopensAppliedReferenceId).IsSome
+        | _ -> false
+
+    /// The terminal the set's latest Apply created, read from events because an old notification may have changed the
+    /// status after Applied. An old recompute after Applied still leaves the set applied. Only the marked
+    /// RecomputeStarted that reopens a privately applied set after a stale Reveal (Decision 25A) ends it; the Applied
+    /// event stays in the history.
     let private appliedReference (events: seq<StoredPromotionSetEvent>) =
         events
         |> Seq.rev
         |> Seq.tryPick (fun item ->
             match item.Event with
-            | PromotionSetEventType.Applied id -> Some id
+            | PromotionSetEventType.Applied id -> Some(Some id)
+            | _ when reopensAppliedSet item -> Some Option.None
             | _ -> Option.None)
+        |> Option.flatten
+
+    /// Reports whether any Apply of this set ever finished. Such a set was accepted privately and now recomputes only
+    /// against the Branch's current public Promotion (Decision 25A), never its own or its creator's private terminals.
+    let private everApplied (events: seq<StoredPromotionSetEvent>) =
+        events
+        |> Seq.exists (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Applied _ -> true
+            | _ -> false)
 
     /// Only queue notifications can remove an applied set from the queue.
     let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<StoredPromotionSetEvent>) =
@@ -997,6 +1044,22 @@ module PromotionSet =
                         return Ok(outcome, file)
         }
 
+    /// Decision 34R1A: a stored ApplyStarted at the tail of a Running set with computed steps is an Apply that stopped
+    /// before it recorded Applied or ApplyFailed. Returns that Apply's correlation. An interrupted Recompute leaves its
+    /// steps Computing, so it never matches. A live Apply holds the grain's turn, so command validation never sees it, and
+    /// a write with an unknown outcome retires the activation before the next request, which reloads the stored events.
+    /// Later in that same turn the events may be stale, so a caller there must also check outcomeUnknown.
+    let internal interruptedApply (events: seq<StoredPromotionSetEvent>) (dto: PromotionSetDto) =
+        if
+            dto.Status = PromotionSetStatus.Running
+            && dto.StepsComputationStatus = StepsComputationStatus.Computed
+        then
+            match Seq.tryLast events with
+            | Some { Event = PromotionSetEventType.ApplyStarted; Metadata = started } -> Some started.CorrelationId
+            | _ -> Option.None
+        else
+            Option.None
+
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
@@ -1004,11 +1067,18 @@ module PromotionSet =
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
         =
+        let resumable =
+            match promotionSetCommand with
+            | PromotionSetCommand.Apply _ -> interruptedApply existingEvents currentPromotionSetDto
+            | _ -> Option.None
+
         if alreadyApplied currentPromotionSetDto existingEvents promotionSetCommand then
             Ok promotionSetCommand
         elif
-            existingEvents
-            |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId)
+            // Only the unfinished Apply itself may repeat its correlation.
+            resumable <> Some eventMetadata.CorrelationId
+            && existingEvents
+               |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId)
         then
             Error(GraceError.Create "Duplicate correlation ID for PromotionSet command." eventMetadata.CorrelationId)
         else
@@ -1018,7 +1088,7 @@ module PromotionSet =
             | PromotionSetCommand.CreatePromotionSet _ -> Ok promotionSetCommand
             | _ when currentPromotionSetDto.PromotionSetId = PromotionSetId.Empty ->
                 Error(GraceError.Create "PromotionSet does not exist." eventMetadata.CorrelationId)
-            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running ->
+            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running && resumable.IsNone ->
                 Error(GraceError.Create "PromotionSet is already running." eventMetadata.CorrelationId)
             | PromotionSetCommand.RecomputeStepsIfStale _ when
                 currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
@@ -1293,6 +1363,8 @@ module PromotionSet =
             | _ -> Option.None
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
+        // Whether any Apply of this set finished, kept beside committedTerminal for the same reason.
+        let mutable committedEverApplied = false
         let mutable outcomeUnknown = false
         // A timeout can outlive the Branch call while the callback is still awaiting storage.
         let mutable committing = false
@@ -1382,7 +1454,7 @@ module PromotionSet =
             )
 
         /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
-        member private this.GetCurrentTerminalPromotion() = readCurrentTerminalPromotion promotionSetDto this.correlationId
+        member private this.GetCurrentTerminalPromotion() = readCurrentTerminalPromotion (everApplied state.State) promotionSetDto this.correlationId
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
@@ -2750,6 +2822,7 @@ module PromotionSet =
             interrupted <- state.State |> Seq.tryLast |> Option.bind captureStart
 
             committedTerminal <- appliedReference state.State
+            committedEverApplied <- everApplied state.State
             Task.CompletedTask
 
         interface IGraceReminderWithGuidKey with
@@ -2822,7 +2895,12 @@ module PromotionSet =
                     interrupted <- captureStart events[index]
 
                     match normalizedEvent.Event with
-                    | PromotionSetEventType.Applied id -> committedTerminal <- Some id
+                    | PromotionSetEventType.Applied id ->
+                        committedTerminal <- Some id
+                        committedEverApplied <- true
+                    // Only the marked recompute reopens a privately applied set (Decision 25A), matching appliedReference
+                    // on activation. Its earlier terminal stays in history.
+                    | _ when reopensAppliedSet events[index] -> committedTerminal <- Option.None
                     | _ -> ()
 
                     let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
@@ -2945,6 +3023,13 @@ module PromotionSet =
                 else
                     match! this.GetCurrentTerminalPromotion() with
                     | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    // The reopen check saw a private terminal, but the set's own terminal was revealed and became current
+                    // before this read. It isn't stale, so the set stays applied.
+                    | Some(currentTerminalReferenceId, _, _) when
+                        (metadataProperty metadata ReopensAppliedReferenceId).IsSome
+                        && committedTerminal = Some currentTerminalReferenceId
+                        ->
+                        return this.BuildSuccess("PromotionSet was already applied.", metadata.CorrelationId, PromotionSetStatus.Succeeded)
                     | Some(currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
                         // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
@@ -3568,6 +3653,19 @@ module PromotionSet =
                         return this.BuildError("The PromotionSet publication outcome is unknown.", metadata.CorrelationId)
             }
 
+        /// Returns an Apply refusal. When it refuses a resumed Apply (Decision 34R1A), it first stores ApplyFailed, as an
+        /// uninterrupted Apply does when it fails after ApplyStarted, so the set leaves Running. Other refusals store nothing,
+        /// and so does a refusal after a write in this turn has an unknown outcome: the next activation reloads the events.
+        member private this.RefuseApply(refusal: GraceResult<string>, metadata: EventMetadata) =
+            task {
+                match refusal with
+                | Error error when not outcomeUnknown && (interruptedApply state.State promotionSetDto).IsSome ->
+                    match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed error.Error; Metadata = metadata } with
+                    | Error failure -> return Error failure
+                    | Ok _ -> return refusal
+                | _ -> return refusal
+            }
+
         /// Applies promotion set changes to the PromotionSet actor state.
         member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, callerUserId: UserId option, metadata: EventMetadata) =
             task {
@@ -3575,12 +3673,18 @@ module PromotionSet =
                     return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
                 else
                     match! this.GetCurrentTerminalPromotion() with
-                    | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    | Option.None ->
+                        return!
+                            this.RefuseApply(this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId), metadata)
                     | Some(_, _, createdAt) when
                         promotionSetDto.Visibility = ResourceVisibility.Public
                         && metadata.Timestamp < createdAt
                         ->
-                        return this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId)
+                        return!
+                            this.RefuseApply(
+                                this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId),
+                                metadata
+                            )
                     | Some(currentTerminalReferenceId, currentRoot, _) ->
 
                         let needsRecompute =
@@ -3626,11 +3730,22 @@ module PromotionSet =
                             | Error graceError -> preconditionError <- Option.Some graceError
 
                         if preconditionError.IsSome then
-                            return Error preconditionError.Value
+                            return! this.RefuseApply(Error preconditionError.Value, metadata)
                         else
-                            match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                            // Decision 34R1A: a resumed Apply keeps its stored start. A Recompute above replaced it.
+                            let! started =
+                                if (interruptedApply state.State promotionSetDto).IsSome then
+                                    Task.FromResult(Ok())
+                                else
+                                    task {
+                                        match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                                        | Ok _ -> return Ok()
+                                        | Error graceError -> return Error graceError
+                                    }
+
+                            match started with
                             | Error graceError -> return Error graceError
-                            | Ok _ ->
+                            | Ok() ->
                                 let createdReferences = List<ReferenceDto>()
 
                                 let orderedSteps = promotionSetDto.Steps |> List.sortBy (fun step -> step.Order)
@@ -3797,6 +3912,7 @@ module PromotionSet =
                                 CommittedStatus = promotionSetDto.Status
                                 AppliedReferenceId = committedTerminal
                                 CommitPending = pendingCommit.IsSome || committing
+                                EverApplied = committedEverApplied
                             }
                     )
 
@@ -3953,6 +4069,27 @@ module PromotionSet =
                 /// Runs PromotionSet command decisions, applies emitted events, and persists the result.
                 let processCommand (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =
                     task {
+                        // Decision 25A: only the Recompute that follows a stale Reveal of this set's applied terminal
+                        // reopens it, while the terminal is still private, so the Reveal recomputes in the same set.
+                        // RunRecompute writes nothing when the steps still match the current public Promotion.
+                        let! reopens =
+                            match promotionSetCommand, committedTerminal with
+                            | PromotionSetCommand.RecomputeStepsIfStale _, Some terminalId when
+                                metadataProperty eventMetadata StaleRevealReferenceId = Some $"{terminalId}"
+                                && promotionSetDto.Visibility <> ResourceVisibility.Public
+                                && promotionSetDto.DeletedAt.IsNone
+                                && not outcomeUnknown
+                                ->
+                                task {
+                                    let reference = Reference.CreateActorProxy terminalId promotionSetDto.RepositoryId eventMetadata.CorrelationId
+                                    let! terminal = reference.Get eventMetadata.CorrelationId
+
+                                    return
+                                        terminal.ReferenceId = terminalId
+                                        && not (terminalPromotionCanPublishBranchAuthority terminal)
+                                }
+                            | _ -> Task.FromResult false
+
                         match promotionSetCommand with
                         | PromotionSetCommand.CreatePromotionSet(promotionSetId,
                                                                  ownerId,
@@ -4004,7 +4141,7 @@ module PromotionSet =
                                 return! queue.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) (this.WithActorMetadata eventMetadata)
                             else
                                 return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
-                        | command when alreadyApplied promotionSetDto state.State command ->
+                        | command when alreadyApplied promotionSetDto state.State command && not reopens ->
                             let result = this.BuildSuccess("PromotionSet was already applied.", eventMetadata.CorrelationId, PromotionSetStatus.Succeeded)
 
                             // A caller who lost the first response learns which Promotion the first Apply created.
@@ -4040,6 +4177,11 @@ module PromotionSet =
                                         | Error e -> return Error e
                                         | Ok _ -> return! this.RunRecompute(eventMetadata, Option.None, Option.None, admission.Identity)
                             | _ -> return this.BuildError("The interrupted Recompute attempt is no longer current.", eventMetadata.CorrelationId)
+                        | PromotionSetCommand.RecomputeStepsIfStale reason when reopens ->
+                            // Mark the RecomputeStarted event so the history shows which applied terminal it supersedes.
+                            let reopening = { eventMetadata with Properties = Dictionary<string, string>(eventMetadata.Properties) }
+                            reopening.Properties[ReopensAppliedReferenceId] <- $"{committedTerminal.Value}"
+                            return! this.RecomputeSteps(reopening, reason, Option.None)
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts(stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))

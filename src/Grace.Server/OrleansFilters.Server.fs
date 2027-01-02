@@ -54,6 +54,8 @@ module Orleans =
                             match grainType with
                             | StateName.AccessControl -> Grace.Actors.AccessControl.getPartitionScope (grainId.Key.ToString())
                             | StateName.Branch -> repositoryId ()
+                            // Keyed "{repositoryId}|{branchId}", so the record shares its Branch's Repository partition.
+                            | StateName.BranchPublication -> firstGrainKeySegment ()
                             | StateName.Diff -> repositoryId ()
                             | StateName.DirectoryAppearance -> repositoryId ()
                             | StateName.DirectoryVersion -> repositoryId ()

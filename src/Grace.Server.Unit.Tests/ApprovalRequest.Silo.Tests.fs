@@ -256,6 +256,12 @@ type ApprovalRequestSiloTests() =
 
             storage.Seed(grains.GetGrain<IBranchActor>(branchId).GetGrainId(), List<BranchEvent>([ branchCreated ]))
 
+            // The Branch's publication record names the earlier Promotion as current (Decision 34R2A).
+            storage.Seed(
+                GrainId.Create(Grace.Actors.Constants.StateName.BranchPublication, Grace.Actors.Branch.publicationKey repositoryId branchId),
+                ({ Current = earlier.ReferenceId; Base = ReferenceId.Empty }: Grace.Actors.Branch.PromotionPublication)
+            )
+
             let step =
                 {
                     StepId = Guid.NewGuid()

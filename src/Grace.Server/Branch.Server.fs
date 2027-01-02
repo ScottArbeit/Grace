@@ -3796,9 +3796,15 @@ module Branch =
         }
 
     /// Reads the References a materialization-boundary selector may materialize: one Reference read by ID, one
-    /// single-partition branch query by root, or the branch's newest Reference of a type. The Promotion type pages newest
-    /// first until it finds a Promotion the Branch projection rule accepts. The default reads nothing here.
-    let private readMaterializableSelection repositoryId branchId (parameters: GetReferenceMaterializationBoundaryParameters) correlationId =
+    /// single-partition branch query by root, or the branch's newest Reference of a type. The Promotion type takes the
+    /// current Promotion from `branchDto`, the Branch read that authorized the caller. The default reads nothing here.
+    let private readMaterializableSelection
+        repositoryId
+        branchId
+        (branchDto: BranchDto)
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        correlationId
+        =
         task {
             let readPromotionSetOutcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId correlationId
 
@@ -3815,8 +3821,11 @@ module Branch =
             elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
                 match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
                 | Some ReferenceType.Promotion ->
-                    let! latest = Grace.Actors.Branch.findLatestProjectablePromotion repositoryId branchId correlationId
-                    return latest |> Option.toArray
+                    // The Branch's publication record decides its current Promotion (Decision 34R2A).
+                    if branchDto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                        return Array.empty
+                    else
+                        return [| branchDto.LatestPromotion |]
                 | Some referenceType ->
                     let! latest = getLatestReferenceByType referenceType repositoryId branchId
                     return latest |> Option.toArray
@@ -3996,7 +4005,7 @@ module Branch =
                         if not isObservable then
                             return! EntityNotFound.respond context
                         else
-                            let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
+                            let! selected = readMaterializableSelection repositoryId branchId branchDto parameters correlationId
 
                             // A Promotion takes its PromotionSet's audience rather than the Branch's, so a Reference on this
                             // Branch that the caller can't observe is treated as absent. Deciding it reads no actor. A base on
@@ -4710,13 +4719,69 @@ module Branch =
                                     metadata.Properties["TerminalPromotionReferenceId"] <- $"{parameters.ReferenceId}")
 
                                 /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
+                                /// A PromotionSet terminal's Reveal can publish it, so the Branch runs it in its own turn (Decision 34R2A).
+                                /// The Branch refuses a stale terminal without storing anything. The same PromotionSet then recomputes
+                                /// against the current Promotion (Decision 25A), outside the Branch turn that its recompute reads, and
+                                /// the refusal carries the recompute's answer.
                                 let executeReveal () =
                                     task {
-                                        match!
-                                            referenceActorProxy.Handle
-                                                (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
-                                                metadata
-                                        with
+                                        let promotionSetId = tryGetTerminalPromotionSetForReveal referenceDto
+
+                                        let! revealed =
+                                            match promotionSetId with
+                                            | Some setId ->
+                                                task {
+                                                    match!
+                                                        branchActorProxy.RevealPromotion(
+                                                            parameters.ReferenceId,
+                                                            parameters.OperationId,
+                                                            parameters.Reason,
+                                                            metadata
+                                                        )
+                                                    with
+                                                    | Error error when error.Error = Grace.Actors.Branch.StaleTerminalReveal ->
+                                                        let promotionSetActorProxy =
+                                                            Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy setId repositoryId correlationId
+
+                                                        // Only a Recompute naming the refused terminal reopens its applied set.
+                                                        let recomputeMetadata = EventMetadata.New correlationId revealPrincipal
+
+                                                        recomputeMetadata.Properties[Grace.Actors.PromotionSet.StaleRevealReferenceId] <-
+                                                            $"{referenceDto.ReferenceId}"
+
+                                                        // The refusal stands whatever the Recompute does, so a Recompute failure is reported with it.
+                                                        let! answer =
+                                                            task {
+                                                                try
+                                                                    match!
+                                                                        promotionSetActorProxy.Recompute
+                                                                            (Some "The revealed terminal is stale.")
+                                                                            recomputeMetadata
+                                                                    with
+                                                                    | Ok returnValue -> return returnValue.ReturnValue
+                                                                    | Error recomputeError -> return recomputeError.Error
+                                                                with ex ->
+                                                                    log.LogError(
+                                                                        ex,
+                                                                        "{CurrentInstant}: CorrelationId: {CorrelationId}; The stale Reveal's Recompute of PromotionSet {PromotionSetId} didn't finish.",
+                                                                        getCurrentInstantExtended (),
+                                                                        correlationId,
+                                                                        setId
+                                                                    )
+
+                                                                    return
+                                                                        "The Recompute didn't finish. Check the PromotionSet's status, then retry the Reveal or apply the PromotionSet."
+                                                            }
+
+                                                        return Error(error.enhance ("Recompute", answer))
+                                                    | result -> return result
+                                                }
+                                            | None ->
+                                                referenceActorProxy.Handle
+                                                    (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
+                                                    metadata
+
+                                        match revealed with
                                         | Ok revealReturnValue ->
                                             let graceReturnValue =
                                                 (GraceReturnValue.Create revealReturnValue.ReturnValue correlationId)

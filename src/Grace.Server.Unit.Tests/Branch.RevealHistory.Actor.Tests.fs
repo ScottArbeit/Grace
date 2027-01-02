@@ -41,8 +41,7 @@ type RecordingServiceBusSender(refusals: int) =
     override this.SendMessageAsync(message: ServiceBusMessage, _: CancellationToken) =
         let graceEvent = message.Body.ToObjectFromJson<GraceEvent>(Grace.Shared.Constants.JsonSerializerOptions)
 
-        if Interlocked.Decrement(&remaining.contents) >= 0
-           || this.Refuse graceEvent then
+        if Interlocked.Decrement(&remaining.contents) >= 0 || this.Refuse graceEvent then
             Task.FromException(ServiceBusException("The test refused the send.", ServiceBusFailureReason.ServiceCommunicationProblem))
         else
             accepted.Enqueue graceEvent
@@ -60,8 +59,8 @@ module ServiceBusPublishers =
             ||| System.Reflection.BindingFlags.Static
             ||| System.Reflection.BindingFlags.Instance
 
-        let state = typeof<Lazy<ServiceBusSender>>.GetField ("_state", flags)
-        let value = typeof<Lazy<ServiceBusSender>>.GetField ("_value", flags)
+        let state = typeof<Lazy<ServiceBusSender>>.GetField("_state", flags)
+        let value = typeof<Lazy<ServiceBusSender>>.GetField("_value", flags)
 
         let publishers =
             [
@@ -69,11 +68,7 @@ module ServiceBusPublishers =
                 typeof<Grace.Actors.Reference.ReferenceActor>, "referencePublicationSender"
             ]
             |> List.map (fun (memberOfModule, name) ->
-                let publisher =
-                    memberOfModule
-                        .DeclaringType
-                        .GetProperty(name, flags)
-                        .GetValue null
+                let publisher = memberOfModule.DeclaringType.GetProperty(name, flags).GetValue null
 
                 publisher, state.GetValue publisher, value.GetValue publisher)
 
@@ -134,18 +129,15 @@ type BranchRevealHistoryTests() =
     let mutable lastResponse = Unchecked.defaultof<HttpResponse>
 
     /// When the Branch Reveal event was saved. The fraction is finer than a millisecond, which a truncated comparison loses.
-    let revealedAt =
-        Instant
-            .FromUtc(2026, 12, 1, 12, 0, 0)
-            .PlusNanoseconds(123_456_789L)
+    let revealedAt = Instant.FromUtc(2026, 12, 1, 12, 0, 0).PlusNanoseconds(123_456_789L)
 
     let revealedBy = "user:branch-owner"
 
     /// Builds a Branch event saved at the given time, naming its Repository and Branch as the Branch grain records them.
     let branchEventAt timestamp (eventType: BranchEventType) : BranchEvent =
         let metadata = { EventMetadata.New "branch-reveal" revealedBy with Timestamp = timestamp }
-        metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
-        metadata.Properties[ nameof BranchId ] <- $"{branchId}"
+        metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
+        metadata.Properties[nameof BranchId] <- $"{branchId}"
         { Event = eventType; Metadata = metadata }
 
     /// The saved event of a Branch Reveal that asked for the Branch's existing References.
@@ -183,8 +175,8 @@ type BranchRevealHistoryTests() =
                     System.Text.Json.Serialization.Skippable.Skip
                 ))
 
-        createdEvent.Metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
-        createdEvent.Metadata.Properties[ "InheritedOwnership" ] <- $"{ResourceOwnership.ContributorOwned}"
+        createdEvent.Metadata.Properties["InheritedVisibility"] <- $"{visibility}"
+        createdEvent.Metadata.Properties["InheritedOwnership"] <- $"{ResourceOwnership.ContributorOwned}"
         createdEvent
 
     /// Builds the Created event of a Reference on the Branch with the given ReferenceId.
@@ -211,9 +203,9 @@ type BranchRevealHistoryTests() =
                 Blake3Hash = Blake3Hash "based-on-blake3"
             }
 
-        metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize basedOn
+        metadata.Properties["basedOnReferenceDto"] <- Grace.Shared.Utilities.serialize basedOn
 
-        BranchDeleteCascadeStorage.storedDocument<BranchEvent> (
+        BranchDeleteCascadeStorage.storedDocument<BranchEvent>(
             [
                 {
                     Event =
@@ -225,10 +217,7 @@ type BranchRevealHistoryTests() =
                             ownerId,
                             organizationId,
                             repositoryId,
-                            [
-                                ReferenceType.Save
-                                ReferenceType.Commit
-                            ],
+                            [ ReferenceType.Save; ReferenceType.Commit ],
                             visibility,
                             ResourceOwnership.ContributorOwned,
                             UserId "branch-owner"
@@ -256,9 +245,7 @@ type BranchRevealHistoryTests() =
             | _ -> false)
 
     /// The visibility a new activation, or a Branch listing, reads from a stored Branch document.
-    let branchVisibilityOf document =
-        (Grace.Actors.Services.foldPersistedBranchEvents (branchEventsOf document))
-            .Visibility
+    let branchVisibilityOf document = (Grace.Actors.Services.foldPersistedBranchEvents (branchEventsOf document)).Visibility
 
     let stored (events: ReferenceEvent list) = BranchDeleteCascadeStorage.storedDocument<ReferenceEvent> events
     let eventsOf (document: StoredGrainDocument<List<ReferenceEvent>>) = BranchDeleteCascadeStorage.storedEvents document
@@ -296,8 +283,8 @@ type BranchRevealHistoryTests() =
             try
                 do! Grace.Server.Notification.Subscriber.handleEvent delivered
                 return "Ok"
-            with
-            | ex -> return ex.Message
+            with ex ->
+                return ex.Message
         }
 
     /// Runs `body` with Grace's publishers sending to `sender`.
@@ -324,12 +311,12 @@ type BranchRevealHistoryTests() =
         task {
 
             let exactRelationships =
-                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                     failwith $"Unexpected exact relationship call {methodInfo.Name}.")
 
             /// The Repository, with the visibility the test gives it.
             let repository =
-                ActorTestHarness.dispatchProxy<IGatedRepositoryActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IGatedRepositoryActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; RepositoryType = readRepositoryType () })
                     | name -> failwith $"Unexpected Repository call {name}.")
@@ -352,7 +339,7 @@ type BranchRevealHistoryTests() =
                                 0L
                     }
 
-                ActorTestHarness.dispatchProxy<IGatedDirectoryVersionActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<IGatedDirectoryVersionActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult root)
                     | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| root |]))
@@ -365,13 +352,11 @@ type BranchRevealHistoryTests() =
             /// Activates the real grain a key names, over its stored document.
             let activate (grainInterface: Type) (key: Guid) =
                 if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
-                    let supplied =
-                        references
-                        |> List.tryFind (fun (referenceId, _) -> referenceId = key)
+                    let supplied = references |> List.tryFind (fun (referenceId, _) -> referenceId = key)
 
                     let document =
                         match supplied with
-                        | Some (_, document) -> document
+                        | Some(_, document) -> document
                         | None ->
                             newReferences.GetOrAdd(
                                 key,
@@ -385,9 +370,7 @@ type BranchRevealHistoryTests() =
                     let grain = Grace.Actors.Reference.ReferenceActor(document.Activate(), exactRelationships)
                     ActorTestHarness.attachGrain grain (grainId "reference" key) factory.Value ignore
 
-                    (grain.OnActivateAsync CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                     let turns = SimulatedGrainTurns($"reference-{key}", TimeSpan.FromSeconds 30.0)
                     box (ActorTestHarness.turnGated<IGatedReferenceActor> turns (grainId "reference" key) grain)
@@ -395,17 +378,15 @@ type BranchRevealHistoryTests() =
                     let grain = Grace.Actors.Branch.BranchActor(branch.Activate())
                     ActorTestHarness.attachGrain grain (grainId "branch" key) factory.Value ignore
 
-                    (grain.OnActivateAsync CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult()
+                    (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
                     let turns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
                     let gated = ActorTestHarness.turnGated<IGatedBranchActor> turns (grainId "branch" key) grain
 
                     box (
-                        ActorTestHarness.dispatchProxy<IGatedBranchActor> (fun methodInfo arguments ->
+                        ActorTestHarness.dispatchProxy<IGatedBranchActor>(fun methodInfo arguments ->
                             match methodInfo.Name, grainCallFails with
-                            | "Handle", Some (moment, failure) ->
+                            | "Handle", Some(moment, failure) ->
                                 grainCallFails <- None
 
                                 box (
@@ -415,7 +396,8 @@ type BranchRevealHistoryTests() =
                                             ()
 
                                         return raise (failure ())
-                                    }: Task<GraceResult<string>>
+                                    }
+                                    : Task<GraceResult<string>>
                                 )
                             | _ -> methodInfo.Invoke(gated, arguments))
                     )
@@ -428,12 +410,7 @@ type BranchRevealHistoryTests() =
 
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
-                    grains
-                        .GetOrAdd(
-                            (grainInterface, unbox<Guid> key),
-                            (fun (requested, id) -> lazy (activate requested id))
-                        )
-                        .Value)
+                    grains.GetOrAdd((grainInterface, unbox<Guid> key), (fun (requested, id) -> lazy (activate requested id))).Value)
 
             /// Lists the Branch's References of the queried types, newest first, as Cosmos orders them.
             let answer (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition) (_: Microsoft.Azure.Cosmos.QueryRequestOptions) =
@@ -441,8 +418,9 @@ type BranchRevealHistoryTests() =
 
                 let saved =
                     [
-                        for KeyValue (referenceId, document) in newReferences do
-                            if document.Document.IsSome then yield referenceId, document
+                        for KeyValue(referenceId, document) in newReferences do
+                            if document.Document.IsSome then
+                                yield referenceId, document
                     ]
 
                 [
@@ -547,7 +525,7 @@ type BranchRevealHistoryTests() =
     let createdReferencesIn (events: GraceEvent array) =
         events
         |> Array.choose (function
-            | GraceEvent.ReferenceEvent { Event = ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, _, _, _, _) } -> Some referenceId
+            | GraceEvent.ReferenceEvent { Event = ReferenceEventType.Created(referenceId, _, _, _, _, _, _, _, _, _, _, _) } -> Some referenceId
             | GraceEvent.BranchEvent _ -> None
             | other -> failwith $"Unexpected event {other}.")
 
@@ -629,7 +607,7 @@ type BranchRevealHistoryTests() =
                         roles
                         |> List.choose (fun (scope, _) ->
                             match scope with
-                            | Scope.Branch (_, _, _, assignedBranchId) -> Some assignedBranchId
+                            | Scope.Branch(_, _, _, assignedBranchId) -> Some assignedBranchId
                             | _ -> None)
                         |> Set.ofList
                         |> Task.FromResult
@@ -654,9 +632,9 @@ type BranchRevealHistoryTests() =
             lastResponse <- context.Response
             context.Request.ContentType <- "application/json"
             context.Request.Body <- new MemoryStream(System.Text.Encoding.UTF8.GetBytes "{}")
-            context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+            context.Items[Grace.Shared.Constants.CorrelationId] <- correlationId
 
-            context.Items[ nameof GraceIds ] <-
+            context.Items[nameof GraceIds] <-
                 { GraceIds.Default with
                     OwnerId = ownerId
                     OwnerIdString = $"{ownerId}"
@@ -670,15 +648,7 @@ type BranchRevealHistoryTests() =
                 }
 
             if signedIn then
-                context.User <-
-                    ClaimsPrincipal(
-                        ClaimsIdentity(
-                            [
-                                Claim(PrincipalMapper.GraceUserIdClaim, caller.PrincipalId)
-                            ],
-                            "test"
-                        )
-                    )
+                context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, caller.PrincipalId) ], "test"))
 
             let answer = ref Unchecked.defaultof<WrittenAnswer>
             let previousLoggerFactory = Grace.Server.ApplicationContext.loggerFactory
@@ -741,8 +711,11 @@ type BranchRevealHistoryTests() =
                     "Save 1 ns earlier", stored [ privateSave beforeReveal ]
                     "direct Promotion", stored [ promotion [] ]
                     "earlier Save updated after the Branch Reveal",
-                    stored [ privateSave beforeReveal
-                             eventAt later "add-link" (ReferenceEventType.LinkAdded(ReferenceLinkType.BasedOn(Guid.NewGuid()))) ]
+                    stored
+                        [
+                            privateSave beforeReveal
+                            eventAt later "add-link" (ReferenceEventType.LinkAdded(ReferenceLinkType.BasedOn(Guid.NewGuid())))
+                        ]
                 ]
 
             let expectedUntouched =
@@ -750,31 +723,33 @@ type BranchRevealHistoryTests() =
                     "Save at the same instant", ResourceVisibility.Private, stored [ privateSave revealedAt ]
                     "Save 1 ns later", ResourceVisibility.Private, stored [ privateSave afterReveal ]
                     "PromotionSet step", ResourceVisibility.Private, stored [ promotion [ includedInSet ] ]
-                    "PromotionSet terminal",
-                    ResourceVisibility.Private,
-                    stored [ promotion [ includedInSet
-                                         terminalOfSet ] ]
+                    "PromotionSet terminal", ResourceVisibility.Private, stored [ promotion [ includedInSet; terminalOfSet ] ]
                     "PromotionSet step whose link was removed",
                     ResourceVisibility.Private,
-                    stored [ promotion [ includedInSet ]
-                             eventAt beforeReveal "remove-link" (ReferenceEventType.LinkRemoved includedInSet) ]
+                    stored
+                        [
+                            promotion [ includedInSet ]
+                            eventAt beforeReveal "remove-link" (ReferenceEventType.LinkRemoved includedInSet)
+                        ]
                     "deleted Save",
                     ResourceVisibility.Private,
-                    stored [ privateSave beforeReveal
-                             eventAt beforeReveal "delete" (ReferenceEventType.LogicalDeleted(true, "test")) ]
+                    stored
+                        [
+                            privateSave beforeReveal
+                            eventAt beforeReveal "delete" (ReferenceEventType.LogicalDeleted(true, "test"))
+                        ]
                     "Public Save", ResourceVisibility.Public, stored [ created ResourceVisibility.Public ReferenceType.Save [] beforeReveal ]
                 ]
 
             let documents =
                 (expectedPublic |> List.map snd)
-                @ (expectedUntouched
-                   |> List.map (fun (_, _, document) -> document))
+                @ (expectedUntouched |> List.map (fun (_, _, document) -> document))
 
             let before = documents |> List.map eventsOf
             let! answer, published = deliverTo (keyed documents) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer, Is.EqualTo "Ok")
                     Assert.That(published, Is.Empty, "The Branch Reveal's own event is the only notification.")
 
@@ -842,43 +817,19 @@ type BranchRevealHistoryTests() =
             let! failed, _ = deliverTo (keyed [ failing; publishedFirst ]) caughtUp
             let visibilityAfterFailure = visibilityOf failing, visibilityOf publishedFirst
 
-            let! redelivered, _ =
-                deliverTo
-                    (keyed [ failing
-                             publishedFirst
-                             laterSave ])
-                    caughtUp
+            let! redelivered, _ = deliverTo (keyed [ failing; publishedFirst; laterSave ]) caughtUp
 
-            let! duplicate, _ =
-                deliverTo
-                    (keyed [ failing
-                             publishedFirst
-                             laterSave ])
-                    caughtUp
+            let! duplicate, _ = deliverTo (keyed [ failing; publishedFirst; laterSave ]) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(failed, Does.Contain $"{(project (eventsOf failing)).ReferenceId}", "The failed delivery names the Reference it left Private.")
                     Assert.That(visibilityAfterFailure, Is.EqualTo((ResourceVisibility.Private, ResourceVisibility.Public)))
                     Assert.That([ redelivered; duplicate ], Is.EqualTo [ "Ok"; "Ok" ])
 
-                    Assert.That(
-                        [
-                            reveals failing
-                            reveals publishedFirst
-                            reveals laterSave
-                        ],
-                        Is.EqualTo [ 1; 1; 0 ]
-                    )
+                    Assert.That([ reveals failing; reveals publishedFirst; reveals laterSave ], Is.EqualTo [ 1; 1; 0 ])
 
-                    Assert.That(
-                        [
-                            failing.Writes
-                            publishedFirst.Writes
-                            laterSave.Writes
-                        ],
-                        Is.EqualTo [ 1; 1; 0 ]
-                    )
+                    Assert.That([ failing.Writes; publishedFirst.Writes; laterSave.Writes ], Is.EqualTo [ 1; 1; 0 ])
 
                     Assert.That(visibilityOf laterSave, Is.EqualTo ResourceVisibility.Private))
             )
@@ -898,23 +849,9 @@ type BranchRevealHistoryTests() =
             let saveAtCutoff = sharing (privateSave revealedAt)
 
             let promotionSetStep =
-                sharing (
-                    created
-                        ResourceVisibility.Private
-                        ReferenceType.Promotion
-                        [
-                            ReferenceLinkType.IncludedInPromotionSet promotionSetId
-                        ]
-                        beforeReveal
-                )
+                sharing (created ResourceVisibility.Private ReferenceType.Promotion [ ReferenceLinkType.IncludedInPromotionSet promotionSetId ] beforeReveal)
 
-            let documents =
-                [
-                    sharingSave
-                    ordinarySave
-                    saveAtCutoff
-                    promotionSetStep
-                ]
+            let documents = [ sharingSave; ordinarySave; saveAtCutoff; promotionSetStep ]
 
             let createdBefore = documents |> List.map (eventsOf >> List.head)
             let sender = RecordingServiceBusSender 0
@@ -927,7 +864,8 @@ type BranchRevealHistoryTests() =
                 | other -> failwith $"Unexpected event {other}."
 
             // The command's write fails, and so does the rewrite when the subscriber reads the Reference back.
-            if firstWriteFails then failWrites 2 sharingSave
+            if firstWriteFails then
+                failWrites 2 sharingSave
 
             let! first, publishedFirst = deliverEventTo sent (keyed documents) caughtUp
             let afterFirst = documents |> List.map reveals
@@ -935,7 +873,7 @@ type BranchRevealHistoryTests() =
             let! third, publishedThird = deliverEventTo sent (keyed documents) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     if firstWriteFails then
                         Assert.That(first, Does.Contain $"{(project (eventsOf sharingSave)).ReferenceId}")
                         Assert.That(afterFirst, Is.EqualTo [ 0; 1; 0; 0 ], "The failed delivery still revealed the other Save.")
@@ -946,17 +884,9 @@ type BranchRevealHistoryTests() =
                     Assert.That([ second; third ], Is.EqualTo [ "Ok"; "Ok" ])
                     Assert.That(documents |> List.map reveals, Is.EqualTo [ 1; 1; 0; 0 ])
 
-                    Assert.That(
-                        documents
-                        |> List.map (fun document -> document.Writes),
-                        Is.EqualTo [ 1; 1; 0; 0 ]
-                    )
+                    Assert.That(documents |> List.map (fun document -> document.Writes), Is.EqualTo [ 1; 1; 0; 0 ])
 
-                    Assert.That(
-                        (project (eventsOf sharingSave))
-                            .LastRevealOperationId,
-                        Is.EqualTo(Some "branch-reveal-operation")
-                    )
+                    Assert.That((project (eventsOf sharingSave)).LastRevealOperationId, Is.EqualTo(Some "branch-reveal-operation"))
 
                     Assert.That(
                         documents
@@ -966,12 +896,7 @@ type BranchRevealHistoryTests() =
                         "The Created events are unchanged."
                     )
 
-                    Assert.That(
-                        Array.concat [ publishedFirst
-                                       publishedSecond
-                                       publishedThird ],
-                        Is.Empty
-                    ))
+                    Assert.That(Array.concat [ publishedFirst; publishedSecond; publishedThird ], Is.Empty))
             )
         }
 
@@ -1028,7 +953,7 @@ type BranchRevealHistoryTests() =
             let! answer, published = deliverTo (keyed [ document ]) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer, Is.EqualTo "Ok")
                     Assert.That(reveals document, Is.EqualTo 1)
                     Assert.That(published, Is.Empty))
@@ -1057,9 +982,7 @@ type BranchRevealHistoryTests() =
                 document.Document <-
                     (stored (
                         eventsOf document
-                        @ [
-                            eventAt (revealedAt.Plus(Duration.FromHours 1)) "since-listed" eventType
-                        ]
+                        @ [ eventAt (revealedAt.Plus(Duration.FromHours 1)) "since-listed" eventType ]
                     ))
                         .Document
 
@@ -1070,22 +993,14 @@ type BranchRevealHistoryTests() =
             let! answer, published = deliverTo references (fun referenceId _ -> staleRows[referenceId])
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That([ first; answer ], Is.EqualTo [ "Ok"; "Ok" ])
 
-                    Assert.That(
-                        documents
-                        |> List.map (fun document -> document.Writes),
-                        Is.EqualTo [ 1; 0; 0; 0 ]
-                    )
+                    Assert.That(documents |> List.map (fun document -> document.Writes), Is.EqualTo [ 1; 0; 0; 0 ])
 
                     Assert.That(reveals revealedWithBranch, Is.EqualTo 1)
 
-                    Assert.That(
-                        (project (eventsOf revealedAlone))
-                            .LastRevealOperationId,
-                        Is.EqualTo(Some "own-reveal")
-                    )
+                    Assert.That((project (eventsOf revealedAlone)).LastRevealOperationId, Is.EqualTo(Some "own-reveal"))
 
                     Assert.That(visibilityOf deleted, Is.EqualTo ResourceVisibility.Private)
                     Assert.That(erased.Document.IsNone, Is.True)
@@ -1115,7 +1030,7 @@ type BranchRevealHistoryTests() =
                     :> Task)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
                         (before.Value.LatestCommit.ReferenceId, before.Value.LatestCommit.Visibility),
                         Is.EqualTo((commitId, ResourceVisibility.Private))
@@ -1141,8 +1056,19 @@ type BranchRevealHistoryTests() =
         task {
             let commitId = Guid.Parse commitIdentity
             let saveId = Guid.Parse "80000000-1521-4000-8000-000000000001"
-            let commit = stored [ createdAs commitId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal ]
-            let save = stored [ createdAs saveId ResourceVisibility.Private ReferenceType.Save [] (beforeReveal.PlusNanoseconds saveNanosecondsLater) ]
+
+            let commit =
+                stored
+                    [
+                        createdAs commitId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal
+                    ]
+
+            let save =
+                stored
+                    [
+                        createdAs saveId ResourceVisibility.Private ReferenceType.Save [] (beforeReveal.PlusNanoseconds saveNanosecondsLater)
+                    ]
+
             let documents = [ commit; save ]
             let createdBefore = documents |> List.map (eventsOf >> List.head)
             let branch = branchDocument ()
@@ -1198,7 +1124,7 @@ type BranchRevealHistoryTests() =
                     :> Task)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answers, Has.Count.EqualTo 5)
 
                     for step, answer in answers do
@@ -1207,9 +1133,7 @@ type BranchRevealHistoryTests() =
                         Assert.That(answer.BasedOn.ReferenceId, Is.EqualTo((snd answers[0]).BasedOn.ReferenceId), step)
 
                         // An ordinary Reveal of a Commit doesn't tell the active Branch, which learns it at its next rebuild.
-                        let knowsTheReveal =
-                            step <> "before the Reveal"
-                            && (withBranch || step <> "after the Reveal")
+                        let knowsTheReveal = step <> "before the Reveal" && (withBranch || step <> "after the Reveal")
 
                         if knowsTheReveal then
                             Assert.That(answer.LatestCommit.Visibility, Is.EqualTo ResourceVisibility.Public, step)
@@ -1237,8 +1161,19 @@ type BranchRevealHistoryTests() =
             let otherId = Guid.Parse "10000000-1521-4000-8000-000000000001"
             let latestId = Guid.Parse "80000000-1521-4000-8000-000000000001"
             let createdSecond = if retryOlder then afterReveal else beforeReveal
-            let other = stored [ createdAs otherId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal ]
-            let latest = stored [ createdAs latestId ResourceVisibility.Private ReferenceType.Commit [] createdSecond ]
+
+            let other =
+                stored
+                    [
+                        createdAs otherId ResourceVisibility.Private ReferenceType.Commit [] beforeReveal
+                    ]
+
+            let latest =
+                stored
+                    [
+                        createdAs latestId ResourceVisibility.Private ReferenceType.Commit [] createdSecond
+                    ]
+
             let lagging = ref false
 
             let listed referenceId document =
@@ -1288,10 +1223,13 @@ type BranchRevealHistoryTests() =
 
             Assert.That(
                 answers,
-                Is.EqualTo [ (latestId, latestId)
-                             (latestId, otherId)
-                             (latestId, otherId)
-                             (latestId, latestId) ]
+                Is.EqualTo
+                    [
+                        (latestId, latestId)
+                        (latestId, otherId)
+                        (latestId, otherId)
+                        (latestId, latestId)
+                    ]
             )
 
             Assert.That(latest.Writes, Is.Zero)
@@ -1318,11 +1256,7 @@ type BranchRevealHistoryTests() =
             Assert.That([ answer; control ], Is.EqualTo [ "Ok"; "Ok" ])
             Assert.That(reveals document, Is.EqualTo 1, "Only the Reveal that asked for existing References revealed this one.")
 
-            Assert.That(
-                (project (eventsOf document))
-                    .LastRevealOperationId,
-                Is.EqualTo(Some "branch-reveal-reveal-operation")
-            )
+            Assert.That((project (eventsOf document)).LastRevealOperationId, Is.EqualTo(Some "branch-reveal-reveal-operation"))
         }
 
     /// A Branch Reveal saves one event with everything the background job needs, and sends that same event. A new
@@ -1350,7 +1284,7 @@ type BranchRevealHistoryTests() =
             let! job, publishedByJob = deliverEventTo delivered (keyed [ earlierSave ]) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(saved.Event, Is.EqualTo(BranchEventType.Revealed("operation", revealAllReferences, source)))
                     Assert.That(saved.Metadata.Timestamp, Is.EqualTo revealedAt)
                     Assert.That(saved.Metadata.Principal, Is.EqualTo revealedBy)
@@ -1415,7 +1349,7 @@ type BranchRevealHistoryTests() =
                 jobs.Add job
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(isRetryable refused, Is.True, $"{refused}")
                     Assert.That(errorText refused, Is.EqualTo $"The Reveal has not finished. {retryGuidance true}")
                     Assert.That(acceptedAtFirst, Is.Empty)
@@ -1430,21 +1364,11 @@ type BranchRevealHistoryTests() =
 
                     Assert.That(savedReveals branch |> List.map asSent, Is.EqualTo [ asSent saved ], "The repeat stores nothing.")
 
-                    Assert.That(
-                        sent |> Array.map asSent,
-                        Is.EqualTo [| asSent saved
-                                      asSent saved |]
-                    )
+                    Assert.That(sent |> Array.map asSent, Is.EqualTo [| asSent saved; asSent saved |])
 
                     Assert.That(jobs, Is.EqualTo [ "Ok"; "Ok" ])
 
-                    Assert.That(
-                        [
-                            reveals earlierSave
-                            reveals laterSave
-                        ],
-                        Is.EqualTo [ 1; 0 ]
-                    ))
+                    Assert.That([ reveals earlierSave; reveals laterSave ], Is.EqualTo [ 1; 0 ]))
             )
         }
 
@@ -1476,7 +1400,7 @@ type BranchRevealHistoryTests() =
                     ResourceVisibility.Private, hourLater
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(isRetryable failed, Is.True, $"{failed}")
                     Assert.That(errorText failed, Is.EqualTo $"The Reveal has not finished. {retryGuidance true}")
                     Assert.That(sentAfterFailure, Is.Empty)
@@ -1484,11 +1408,7 @@ type BranchRevealHistoryTests() =
                     Assert.That(Result.isOk repeated, Is.True, $"{repeated}")
                     Assert.That(sender.Accepted, Has.Length.EqualTo 1)
 
-                    Assert.That(
-                        savedReveals branch
-                        |> List.map (fun saved -> saved.Metadata.Timestamp),
-                        Is.EqualTo [ timestampExpected ]
-                    ))
+                    Assert.That(savedReveals branch |> List.map (fun saved -> saved.Metadata.Timestamp), Is.EqualTo [ timestampExpected ]))
             )
         }
 
@@ -1544,20 +1464,13 @@ type BranchRevealHistoryTests() =
             let roles =
                 match caller with
                 | "branch writer" -> [ branchScope, "BranchWriter" ]
-                | "branch and repository writer" ->
-                    [
-                        branchScope, "BranchWriter"
-                        repositoryScope, "RepositoryContributor"
-                    ]
+                | "branch and repository writer" -> [ branchScope, "BranchWriter"; repositoryScope, "RepositoryContributor" ]
                 | "administrator of another branch" ->
                     [
                         branchScope, "BranchWriter"
                         Scope.Branch(ownerId, organizationId, repositoryId, Guid.NewGuid()), "BranchAdmin"
                     ]
-                | "repository writer who can't see the branch" ->
-                    [
-                        repositoryScope, "RepositoryContributor"
-                    ]
+                | "repository writer who can't see the branch" -> [ repositoryScope, "RepositoryContributor" ]
                 | "not signed in" -> []
                 | "roles can't be read" -> [ branchScope, "BranchAdmin" ]
                 | other -> invalidArg (nameof caller) other
@@ -1572,7 +1485,7 @@ type BranchRevealHistoryTests() =
                 revealAs sender branch (keyed [ save ]) (caller <> "not signed in") roles (caller <> "roles can't be read") revealAllReferences "reveal"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer.Status, Is.EqualTo expectedStatus, answer.Body)
                     Assert.That(branch.Writes, Is.Zero, "The Branch's stored history isn't written.")
                     Assert.That(branchEventsOf branch |> List.map asSent, Is.EqualTo before)
@@ -1607,20 +1520,20 @@ type BranchRevealHistoryTests() =
             let! repeatedByWriter = revealAs sender branch references true [ branchScope, "BranchWriter" ] true revealAllReferences "repeat"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(revealed.Status, Is.EqualTo 200, revealed.Body)
                     Assert.That(branchVisibilityOf branch, Is.EqualTo ResourceVisibility.Public)
 
                     Assert.That(
-                        savedReveals branch
-                        |> List.map (fun saved -> saved.Event),
-                        Is.EqualTo [ BranchEventType.Revealed("operation", revealAllReferences, (if revealAllReferences then None else Some sourceId)) ]
+                        savedReveals branch |> List.map (fun saved -> saved.Event),
+                        Is.EqualTo
+                            [
+                                BranchEventType.Revealed("operation", revealAllReferences, (if revealAllReferences then None else Some sourceId))
+                            ]
                     )
 
                     Assert.That(
-                        branchEventsIn sentByAdmin
-                        |> Array.map asSent
-                        |> Array.toList,
+                        branchEventsIn sentByAdmin |> Array.map asSent |> Array.toList,
                         Is.EqualTo(savedReveals branch |> List.map asSent),
                         "The saved event is the one notification."
                     )
@@ -1663,8 +1576,8 @@ type BranchRevealHistoryTests() =
                         try
                             let! answer = request ()
                             return $"{answer.Status}"
-                        with
-                        | ex -> return ex.Message
+                        with ex ->
+                            return ex.Message
                     }
 
                 Assert.That(failure, Does.Contain "The Repository could not be read.")
@@ -1674,7 +1587,7 @@ type BranchRevealHistoryTests() =
                 Assert.That(answer.Body.Contains "Public Repository", Is.EqualTo((role = "BranchAdmin")), answer.Body)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(branch.Writes, Is.Zero)
                     Assert.That(branchVisibilityOf branch, Is.EqualTo ResourceVisibility.Private)
                     Assert.That(savedNewReferences (), Is.Empty)
@@ -1694,13 +1607,10 @@ type BranchRevealHistoryTests() =
             let source = stored [ privateSave beforeReveal ]
             // The Reveal is saved at the current time, so later work is dated after that.
             let laterSave =
-                stored [ privateSave (
-                             Grace
-                                 .Shared
-                                 .Utilities
-                                 .getCurrentInstant()
-                                 .Plus(Duration.FromHours 1)
-                         ) ]
+                stored
+                    [
+                        privateSave (Grace.Shared.Utilities.getCurrentInstant().Plus(Duration.FromHours 1))
+                    ]
 
             let request references correlationId = revealAs sender branch (keyed references) true [ branchScope, "BranchAdmin" ] true false correlationId
 
@@ -1718,7 +1628,7 @@ type BranchRevealHistoryTests() =
             let copyDto = project (eventsOf (savedNewReferences () |> List.exactlyOne))
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(interrupted.Status, Is.EqualTo 400, interrupted.Body)
                     Assert.That(interrupted.Body, Does.Contain $"The Reveal has not finished. {retryGuidance false}", "A client shows this body as is.")
                     Assert.That(saved, Has.Length.EqualTo 1)
@@ -1758,12 +1668,7 @@ type BranchRevealHistoryTests() =
             let sender = RecordingServiceBusSender 0
             let source = stored [ privateSave beforeReveal ]
             // The Reveal is saved at the current time, so later work is dated after that.
-            let later =
-                Grace
-                    .Shared
-                    .Utilities
-                    .getCurrentInstant()
-                    .Plus(Duration.FromHours 1)
+            let later = Grace.Shared.Utilities.getCurrentInstant().Plus(Duration.FromHours 1)
 
             let laterSave = stored [ privateSave later ]
 
@@ -1791,7 +1696,7 @@ type BranchRevealHistoryTests() =
             let! delivered, _ = deliverEventTo saved (keyed [ source; laterSave ]) caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(lost.Status, Is.EqualTo 500, lost.Body)
                     Assert.That(error.Error, Is.EqualTo $"Grace cannot tell whether the Reveal finished. {retryGuidance revealAllReferences}")
                     Assert.That(isRetryable (Error error), Is.True, lost.Body)
@@ -1810,10 +1715,7 @@ type BranchRevealHistoryTests() =
                         if revealAllReferences then
                             None
                         else
-                            Some(
-                                (project (eventsOf (if moment = "after" then source else laterSave)))
-                                    .ReferenceId
-                            )
+                            Some((project (eventsOf (if moment = "after" then source else laterSave))).ReferenceId)
 
                     Assert.That(saved.Event, Is.EqualTo(BranchEventType.Revealed("operation", revealAllReferences, expectedSource)))
                     Assert.That(savedNewReferences (), Has.Length.EqualTo(if revealAllReferences then 0 else 1))
@@ -1849,8 +1751,8 @@ type BranchRevealHistoryTests() =
                     try
                         let! answer = revealAs sender branch references true [ branchScope, "BranchAdmin" ] true false "reveal"
                         return Ok answer
-                    with
-                    | ex -> return Error ex
+                    with ex ->
+                        return Error ex
                 }
 
             match outcome with
@@ -1883,25 +1785,32 @@ type BranchRevealHistoryTests() =
                     ResourceVisibility.Public
 
             let parentPromotion =
-                stored [ createdOn (Guid.NewGuid()) baseId baseVisibility ReferenceType.Promotion [] (beforeReveal.Minus(Duration.FromHours 2)) ]
+                stored
+                    [
+                        createdOn (Guid.NewGuid()) baseId baseVisibility ReferenceType.Promotion [] (beforeReveal.Minus(Duration.FromHours 2))
+                    ]
 
             let basedOn = [ ReferenceLinkType.BasedOn baseId ]
 
             let source =
                 match latest with
                 | "save" ->
-                    stored [ privateSave beforeReveal
-                             eventAt beforeReveal "add-link" (ReferenceEventType.LinkAdded(ReferenceLinkType.IncludedInPromotionSet promotionSetId)) ]
+                    stored
+                        [
+                            privateSave beforeReveal
+                            eventAt beforeReveal "add-link" (ReferenceEventType.LinkAdded(ReferenceLinkType.IncludedInPromotionSet promotionSetId))
+                        ]
                 | "commit" -> stored [ created ResourceVisibility.Private ReferenceType.Commit [] beforeReveal ]
-                | "promotion" -> stored [ created ResourceVisibility.Private ReferenceType.Promotion basedOn beforeReveal ]
+                | "promotion" ->
+                    stored
+                        [
+                            created ResourceVisibility.Private ReferenceType.Promotion basedOn beforeReveal
+                        ]
                 | _ -> stored [ created ResourceVisibility.Private ReferenceType.Rebase basedOn beforeReveal ]
 
             let earlier = stored [ privateSave (beforeReveal.Minus(Duration.FromHours 1)) ]
 
-            let references =
-                keyed [ source
-                        earlier
-                        parentPromotion ]
+            let references = keyed [ source; earlier; parentPromotion ]
 
             let sourceDto = project (eventsOf source)
 
@@ -1918,6 +1827,22 @@ type BranchRevealHistoryTests() =
                     let! dto = branchActor.Get "read"
                     reads.Add dto
                 }
+
+            let recordKey = Grace.Actors.Branch.publicationKey repositoryId branchId
+            let recordName = Grace.Actors.Constants.StateName.BranchPublication
+
+            // A Private Promotion is current because its own Promote recorded it (Decision 34R2A).
+            if latest = "promotion" then
+                let! _ =
+                    Grace.Actors.LibraryRecords.write
+                        ActorTestHarness.recordServices
+                        Grace.Shared.Constants.GraceActorStorage
+                        recordName
+                        recordKey
+                        null
+                        ({ Current = sourceDto.ReferenceId; Base = ReferenceId.Empty }: Grace.Actors.Branch.PromotionPublication)
+
+                ()
 
             do!
                 withGrains sender branch references listed (fun branchActor _ ->
@@ -1938,7 +1863,7 @@ type BranchRevealHistoryTests() =
             let publicLinks = if latest = "promotion" || latest.Contains "public" then basedOn else []
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     match answer.Value with
                     | Ok returnValue -> Assert.That($"{returnValue.Properties[nameof ReferenceId]}", Is.EqualTo $"{copy.ReferenceId}")
                     | Error error -> Assert.Fail $"{error}"
@@ -1953,9 +1878,7 @@ type BranchRevealHistoryTests() =
                     Assert.That(copy.Links |> Seq.toList, Is.EqualTo publicLinks)
 
                     // The copy's Created event goes to every subscriber, so nothing in it names the Private Reference.
-                    let storedCopy =
-                        eventsOf copyDocument
-                        |> Grace.Shared.Utilities.serialize
+                    let storedCopy = eventsOf copyDocument |> Grace.Shared.Utilities.serialize
 
                     Assert.That(storedCopy, Does.Not.Contain $"{sourceDto.ReferenceId}")
 
@@ -1971,11 +1894,30 @@ type BranchRevealHistoryTests() =
 
                     let expectedBase = if latest = "promotion" then copy.ReferenceId else reads[0].BasedOn.ReferenceId
 
-                    if latest.StartsWith "rebase" then Assert.That(expectedBase, Is.EqualTo baseId)
+                    if latest.StartsWith "rebase" then
+                        Assert.That(expectedBase, Is.EqualTo baseId)
 
                     for after in reads |> Seq.skip 1 do
                         Assert.That(after.LatestReference.ReferenceId, Is.EqualTo copy.ReferenceId)
-                        Assert.That(after.BasedOn.ReferenceId, Is.EqualTo expectedBase))
+                        Assert.That(after.BasedOn.ReferenceId, Is.EqualTo expectedBase)
+
+                    // The Reveal reserved the Promotion's copy with one write, based on the source.
+                    let recorded =
+                        (Grace.Actors.LibraryRecords.read<Grace.Actors.Branch.PromotionPublication>
+                            ActorTestHarness.recordServices
+                            Grace.Shared.Constants.GraceActorStorage
+                            recordName
+                            recordKey)
+                            .Result
+                        |> Option.map fst
+
+                    if latest = "promotion" then
+                        Assert.That(
+                            recorded,
+                            Is.EqualTo(Some({ Current = copy.ReferenceId; Base = sourceDto.ReferenceId }: Grace.Actors.Branch.PromotionPublication))
+                        )
+                    else
+                        Assert.That(recorded, Is.EqualTo(Option<Grace.Actors.Branch.PromotionPublication>.None)))
             )
         }
 
@@ -1999,17 +1941,20 @@ type BranchRevealHistoryTests() =
             let branch = branchDocument ()
             let sourceId = Guid.Parse("15210000-0000-4000-8000-000000000006")
             let expectedCopyId = Guid.Parse("dd8fc51b-22c8-583f-9b00-c63f8dcd8fe5")
-            let source = stored [ createdAs sourceId ResourceVisibility.Private ReferenceType.Save [] beforeReveal ]
+
+            let source =
+                stored
+                    [
+                        createdAs sourceId ResourceVisibility.Private ReferenceType.Save [] beforeReveal
+                    ]
+
             let sourceDto = project (eventsOf source)
             let laterSave = stored [ privateSave (revealedAt.Plus(Duration.FromHours 1)) ]
             let laterId = (project (eventsOf laterSave)).ReferenceId
             let interruptions = ref 1
 
             let interrupt _ =
-                if
-                    Interlocked.Decrement(&interruptions.contents)
-                    >= 0
-                then
+                if Interlocked.Decrement(&interruptions.contents) >= 0 then
                     raise (TimeoutException "The storage request timed out.")
 
             let sender = RecordingServiceBusSender(if interruption = "branch event refused" then 1 else 0)
@@ -2073,7 +2018,7 @@ type BranchRevealHistoryTests() =
                     :> Task)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(isRetryable interrupted, Is.True, $"{interrupted}")
 
                     // Only a Reveal that Service Bus accepted also finishes without the caller.
@@ -2141,7 +2086,7 @@ type BranchRevealHistoryTests() =
             let! delivered, _ = deliverEventTo saved references caughtUp
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(Result.isOk first, Is.EqualTo copiedBefore, $"{first}")
                     Assert.That(Result.isOk retried, Is.EqualTo copiedBefore, $"{retried}")
                     Assert.That(isRetryable retried, Is.False)
@@ -2183,7 +2128,7 @@ type BranchRevealHistoryTests() =
             let! answer = requestAs Grace.Server.Branch.GetEvents sender branch references true [] true "read"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(Result.isOk revealed, Is.True, $"{revealed}")
                     Assert.That(asSent (savedReveals branch |> List.exactlyOne), Does.Contain $"{fst references.Head}", "The stored event names it.")
                     Assert.That(answer.Status, Is.EqualTo 200, answer.Body)
@@ -2205,7 +2150,7 @@ type BranchRevealHistoryTests() =
             let! answer = revealReferenceAs sender branch references (repositoryScope, "RepositoryAdmin") (fst references.Head) "reveal"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(answer.Status, Is.EqualTo(if publicRepository then 200 else 400), answer.Body)
                     Assert.That(answer.Body.Contains "Reference reveal requires a Public Repository.", Is.EqualTo(not publicRepository), answer.Body)
                     Assert.That((visibilityOf reference = ResourceVisibility.Public), Is.EqualTo publicRepository)
@@ -2224,7 +2169,13 @@ type BranchRevealHistoryTests() =
             let sender = RecordingServiceBusSender 0
             let basedOn = stored [ created ResourceVisibility.Private ReferenceType.Promotion [] beforeReveal ]
             let basedOnId = (project (eventsOf basedOn)).ReferenceId
-            let reference = stored [ created ResourceVisibility.Private ReferenceType.Promotion [ ReferenceLinkType.BasedOn basedOnId ] beforeReveal ]
+
+            let reference =
+                stored
+                    [
+                        created ResourceVisibility.Private ReferenceType.Promotion [ ReferenceLinkType.BasedOn basedOnId ] beforeReveal
+                    ]
+
             let references = keyed [ reference; basedOn ]
             let referenceId = fst references.Head
             let missingId = Guid.NewGuid()
@@ -2240,11 +2191,11 @@ type BranchRevealHistoryTests() =
                 answer.Status,
                 error.Error,
                 [
-                    for KeyValue (key, value) in error.Properties -> key, (string value).Replace(string id, "id")
+                    for KeyValue(key, value) in error.Properties -> key, (string value).Replace(string id, "id")
                 ]
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(hidden.Status, Is.EqualTo 400, hidden.Body)
                     Assert.That((comparable hidden referenceId = comparable missing missingId), Is.True, $"{hidden.Body} {missing.Body}")
                     Assert.That(privateBase.Status, Is.EqualTo 400, privateBase.Body)
@@ -2273,7 +2224,7 @@ type BranchRevealHistoryTests() =
             let! repeated = request "repeat-public"
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(revealed.Status, Is.EqualTo 200, revealed.Body)
                     Assert.That(refused.Status, Is.EqualTo 400, refused.Body)
                     Assert.That(refused.Body, Does.Contain "Reference reveal requires a Public Repository.")

@@ -133,6 +133,10 @@ module Constants =
         [<Literal>]
         let Branch = "Branch"
 
+        /// The record of a receiving Branch's current public Promotion and the one it replaced (Decision 34R2A).
+        [<Literal>]
+        let BranchPublication = "BranchPublication"
+
         [<Literal>]
         let Diff = "Diff"
 
