@@ -929,6 +929,85 @@ type ReferenceCliServer() =
                 ReferenceCliTestHelpers.deleteWorkingCopy copy
         }
 
+    /// Reads each CLI-created Reference from the Server to verify the default text when no message is supplied.
+    [<Test>]
+    member _.CliSaveAndCheckpointWithoutMessageStoreEmptyReferenceText() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parent
+            let! seed = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync created.Token copy repositoryId branch seed
+                let run = ReferenceCliTestHelpers.requireGraceAsync created.Token copy
+
+                for command, kind in [ "save", ReferenceType.Save; "checkpoint", ReferenceType.Checkpoint ] do
+                    let referenceId = Guid.NewGuid()
+                    File.WriteAllText(Path.Combine(copy, $"{command}.txt"), $"Issue 1737 {command}")
+                    let! _ = run command [| "branch"; command; "--reference-id"; $"{referenceId}" |]
+                    let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+                    Assert.That(stored.ReferenceId, Is.EqualTo(referenceId), command)
+                    Assert.That(stored.BranchId, Is.EqualTo(branch.BranchId), command)
+                    Assert.That(stored.ReferenceType, Is.EqualTo(kind), command)
+                    Assert.That(stored.ReferenceText, Is.EqualTo(String.Empty), command)
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }
+
+    /// Verifies that Assign selects each SHA-256 root and stores the CLI message on its Promotion.
+    [<Test>]
+    member _.CliAssignBySha256StoresDefaultAndSuppliedPromotionText() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parent
+            let! seed = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
+            let! created = ReferenceCliTestHelpers.createTokenRecordAsync ()
+            use _cleanup = ReferenceCliTestHelpers.revokeOnDispose created
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                do! ReferenceCliTestHelpers.connectAsync created.Token copy repositoryId branch seed
+                let run = ReferenceCliTestHelpers.requireGraceAsync created.Token copy
+
+                for expected in [ String.Empty; "Release 5" ] do
+                    let referenceId = Guid.NewGuid()
+                    let child, root = BranchServerTestHelpers.createDotRootWithChildDirectoryVersions repositoryId $"assign-{referenceId:N}"
+                    do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; root ]
+
+                    let! _ =
+                        run
+                            "assign"
+                            [|
+                                "branch"
+                                "assign"
+                                "--sha256-hash"
+                                $"{root.Sha256Hash}"
+                                "--reference-id"
+                                $"{referenceId}"
+                                if expected <> String.Empty then
+                                    "-m"
+                                    expected
+                            |]
+
+                    let! stored = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId referenceId
+                    Assert.That(stored.ReferenceId, Is.EqualTo(referenceId))
+                    Assert.That(stored.BranchId, Is.EqualTo(branch.BranchId))
+                    Assert.That(stored.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
+                    Assert.That(stored.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+                    Assert.That(stored.Sha256Hash, Is.EqualTo(root.Sha256Hash))
+                    Assert.That(stored.ReferenceText, Is.EqualTo(expected))
+                    let! updated = ReferenceServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+                    Assert.That(updated.LatestPromotion.ReferenceId, Is.EqualTo(referenceId))
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }
+
     /// Verifies `grace branch get-references` and `grace branch get-saves` with --max-count return the newest References,
     /// oldest first, for References created in sequence by real `grace branch save` and `grace branch checkpoint` commands.
     [<Test>]
