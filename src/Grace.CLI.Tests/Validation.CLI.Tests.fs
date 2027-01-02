@@ -4,6 +4,7 @@ open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Types.Automation
 open Grace.Types.Branch
 open Grace.Types.Common
@@ -12,9 +13,10 @@ open NUnit.Framework
 open Spectre.Console
 open System
 open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 
-/// Covers validation-set create and validation-result record with fake services. Nothing here contacts a server.
+/// Covers validation-set and validation-result with fake services. Nothing here contacts a server.
 [<NonParallelizable>]
 module ValidationCommandTests =
     let private ownerId = Guid.NewGuid()
@@ -89,6 +91,279 @@ module ValidationCommandTests =
         let result = (ValidationCommand.createValidationSetWith getBranch create (parse ([ "validation-set"; "create" ] @ args))).GetAwaiter().GetResult()
 
         result, List.ofSeq lookups, List.ofSeq requests
+
+    /// Captures both the command's text and the standard output renderer.
+    let private render parsed run =
+        let mutable code = Int32.MinValue
+
+        let output = captureOutput (fun () -> code <- Common.renderOutput parsed (run ()))
+
+        code, output
+
+    /// A named Branch selects one Repository and the JSON preserves every validation in the set.
+    [<TestCase("Json", false)>]
+    [<TestCase("Verbose", true)>]
+    let ``validation-set list returns the selected Branch definitions`` (mode: string, select: bool) =
+        let args =
+            [
+                "validation-set"
+                "list"
+                "--branch"
+                "main"
+            ]
+
+        let parsed = parseWithOutput mode (if select then args @ [ "--select"; "ValidationSets" ] else args)
+        let id = Guid.NewGuid()
+        let required = { Name = "tests"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+        let optional = { required with Name = "lint"; RequiredForApply = false }
+        let item = { ValidationSetDto.Default with ValidationSetId = id; TargetBranchId = mainBranchId; Validations = [ required; optional ] }
+        let requests = ResizeArray<Parameters.Validation.ListValidationSetsParameters>()
+
+        /// Resolves only the requested Branch name.
+        let lookup (p: Parameters.Branch.GetBranchParameters) =
+            p.BranchName |> should equal "main"
+            Task.FromResult(Ok(GraceReturnValue.Create { BranchDto.Default with BranchId = mainBranchId } "corr"))
+
+        /// Records which Branch the CLI requested.
+        let list p =
+            requests.Add p
+            Task.FromResult(Ok(GraceReturnValue.Create [ item ] "corr"))
+
+        let code, output =
+            render parsed (fun () ->
+                (ValidationCommand.listValidationSetsWith lookup list parsed)
+                    .GetAwaiter()
+                    .GetResult())
+
+        code |> should equal 0
+        requests.Count |> should equal 1
+
+        requests[0].TargetBranchId
+        |> should equal (string mainBranchId)
+
+        requests[0].RepositoryId
+        |> should equal (string repositoryId)
+
+        use document = System.Text.Json.JsonDocument.Parse(output)
+        let root = document.RootElement
+
+        let sets =
+            if select then
+                root
+            else
+                root
+                    .GetProperty("ReturnValue")
+                    .GetProperty("ValidationSets")
+
+        sets[ 0 ].GetProperty("ValidationSetId").GetGuid()
+        |> should equal id
+
+        let definitions = sets[ 0 ].GetProperty("Validations")
+
+        definitions[ 0 ].GetProperty("Name").GetString()
+        |> should equal "tests"
+
+        definitions[0]
+            .GetProperty("Version")
+            .GetString()
+        |> should equal "2"
+
+        definitions[0]
+            .GetProperty("RequiredForApply")
+            .GetBoolean()
+        |> should equal true
+
+        definitions[1]
+            .GetProperty("RequiredForApply")
+            .GetBoolean()
+        |> should equal false
+
+    /// An explicit Branch ID goes directly to list. A refusal must not look like an empty result.
+    [<Test>]
+    let ``validation-set list reports a refusal without success text`` () =
+        let parsed =
+            parseWithOutput
+                "Normal"
+                [
+                    "validation-set"
+                    "list"
+                    "--branch"
+                    string mainBranchId
+                ]
+
+        /// Refuses access to the selected Branch's sets.
+        let refuse (parameters: Parameters.Validation.ListValidationSetsParameters) =
+            parameters.TargetBranchId
+            |> should equal (string mainBranchId)
+
+            Task.FromResult(Error(GraceError.Create "access denied" "corr"))
+
+        let code, output =
+            render parsed (fun () ->
+                (ValidationCommand.listValidationSetsWith (fun _ -> failwith "Unexpected lookup.") refuse parsed)
+                    .GetAwaiter()
+                    .GetResult())
+
+        code |> should not' (equal 0)
+        output |> should contain "access denied"
+
+        output
+        |> should not' (contain "No validation sets.")
+
+    /// Neither a blank Branch nor the empty Guid may trigger a name lookup.
+    [<TestCase("")>]
+    [<TestCase("00000000-0000-0000-0000-000000000000")>]
+    let ``validation-set list refuses an empty Branch before any call`` (branch: string) =
+        let parsed =
+            parse [ "validation-set"
+                    "list"
+                    "--branch"
+                    branch ]
+
+        let mutable calls = 0
+
+        /// Counts calls even if the handler catches the exception.
+        let unexpected _ =
+            calls <- calls + 1
+            failwith "Unexpected request."
+
+        let result =
+            (ValidationCommand.listValidationSetsWith unexpected unexpected parsed)
+                .GetAwaiter()
+                .GetResult()
+
+        Result.isError result |> should equal true
+        calls |> should equal 0
+
+    /// Normal output identifies the set and tells people which validations are required.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``validation-set list describes populated and empty results in Normal output`` (hasSets: bool) =
+        let parsed =
+            parseWithOutput
+                "Normal"
+                [
+                    "validation-set"
+                    "list"
+                    "--branch"
+                    string mainBranchId
+                ]
+
+        let id = Guid.NewGuid()
+        let required = { Name = "tests"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = true }
+        let optional = { required with Name = "lint"; Version = "3"; RequiredForApply = false }
+        let item = { ValidationSetDto.Default with ValidationSetId = id; TargetBranchId = mainBranchId; Validations = [ required; optional ] }
+
+        /// Returns the selected Branch's sets without contacting Grace Server.
+        let list _ = Task.FromResult(Ok(GraceReturnValue.Create (if hasSets then [ item ] else []) "corr"))
+
+        let code, output =
+            render parsed (fun () ->
+                (ValidationCommand.listValidationSetsWith (fun _ -> failwith "Unexpected lookup.") list parsed)
+                    .GetAwaiter()
+                    .GetResult())
+
+        code |> should equal 0
+
+        if hasSets then
+            output |> should contain (string id)
+            output |> should contain "tests 2 (required)"
+            output |> should contain "lint 3 (optional)"
+
+            output
+            |> should not' (contain "No validation sets.")
+        else
+            output |> should contain "No validation sets."
+
+    /// Omitting --branch uses the configured Branch in the selected Repository without a name lookup.
+    [<Test>]
+    let ``validation-set list defaults to the current Branch`` () =
+        let directory = Directory.CreateTempSubdirectory("grace-validation-list-")
+        let originalDirectory = Environment.CurrentDirectory
+        let branchId = Guid.NewGuid()
+        let requests = ResizeArray<Parameters.Validation.ListValidationSetsParameters>()
+
+        /// Records the request that would have gone to Grace Server.
+        let list parameters =
+            requests.Add parameters
+            Task.FromResult(Ok(GraceReturnValue.Create [] "corr"))
+
+        try
+            let config = directory.CreateSubdirectory(Constants.GraceConfigDirectory)
+
+            GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId, BranchId = branchId, BranchName = "current")
+            |> saveConfigFile (Path.Combine(config.FullName, Constants.GraceConfigFileName))
+
+            Environment.CurrentDirectory <- directory.FullName
+            resetConfiguration ()
+            let parsed = parse [ "validation-set"; "list" ]
+
+            let result =
+                (ValidationCommand.listValidationSetsWith (fun _ -> failwith "Unexpected lookup.") list parsed)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+            requests.Count |> should equal 1
+
+            requests[0].RepositoryId
+            |> should equal (string repositoryId)
+
+            requests[0].TargetBranchId
+            |> should equal (string branchId)
+        finally
+            Environment.CurrentDirectory <- originalDirectory
+            resetConfiguration ()
+            directory.Delete(true)
+
+    /// Scripts can select the same array in the success schema and example.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``validation-set list publishes a selectable ValidationSets array`` (schema: bool) =
+        let entry =
+            CommandOutputContract.commandIdentity [ "validation-set" ] "list"
+            |> CommandOutputContract.tryFind
+            |> Option.get
+
+        entry.SupportsSelect |> should equal true
+
+        let kind =
+            if schema then
+                CommandOutputContract.IntrospectionKind.Schema
+            else
+                CommandOutputContract.IntrospectionKind.Examples
+
+        let json =
+            CommandOutputContract.introspectionDocument kind entry
+            |> Utilities.serialize
+
+        use document = JsonDocument.Parse(json)
+        let root = document.RootElement
+
+        if schema then
+            root
+                .GetProperty("Schema")
+                .GetProperty("SuccessSchema")
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+                .GetProperty("properties")
+                .GetProperty("ValidationSets")
+                .GetProperty("type")
+                .GetString()
+            |> should equal "array"
+        else
+            let success =
+                root.GetProperty("Examples").EnumerateArray()
+                |> Seq.find (fun example -> example.GetProperty("Name").GetString() = "success-envelope-shape")
+
+            success.GetProperty("Document").GetProperty(
+                "ReturnValue"
+            )
+                .GetProperty(
+                "ValidationSets"
+            )
+                .ValueKind
+            |> should equal JsonValueKind.Array
 
     /// Runs validation-result record and returns the result and the requests sent.
     let private runRecord args =

@@ -15,6 +15,10 @@ type ValidationSet() =
     static member public Get(parameters: GetValidationSetParameters) =
         postServer<GetValidationSetParameters, ValidationSetDto> (parameters |> ensureCorrelationIdIsSet, "validation-set/get")
 
+    /// Lists the selected Branch's non-deleted validation sets.
+    static member public List(parameters: ListValidationSetsParameters) =
+        postServer<ListValidationSetsParameters, ValidationSetDto list> (parameters |> ensureCorrelationIdIsSet, "validation-set/list")
+
     /// Updates a validation set.
     static member public Update(parameters: UpdateValidationSetParameters) =
         postServer<UpdateValidationSetParameters, string> (parameters |> ensureCorrelationIdIsSet, "validation-set/update")
