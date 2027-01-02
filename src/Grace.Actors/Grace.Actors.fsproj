@@ -81,7 +81,7 @@
         <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
         <PackageReference Include="Azure.Storage.Common" Version="12.29.1" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
-        <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.64.0" />
+        <PackageReference Include="Microsoft.Azure.Cosmos" Version="3.65.0" />
         <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="11.0.1" />
         <PackageReference Include="Microsoft.Orleans.Core" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Runtime" Version="10.4.2" />
@@ -89,7 +89,7 @@
         <PackageReference Include="Microsoft.Orleans.Serialization.SystemTextJson" Version="10.4.2" />
         <PackageReference Include="Microsoft.Orleans.Streaming.AzureStorage" Version="10.4.2" />
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-        <PackageReference Include="NodaTime" Version="3.3.7" />
+        <PackageReference Include="NodaTime" Version="3.3.9" />
         <PackageReference Include="NodaTime.Serialization.SystemTextJson" Version="1.4.0" />
     </ItemGroup>
 
