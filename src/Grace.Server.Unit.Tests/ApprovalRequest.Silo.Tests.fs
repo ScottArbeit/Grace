@@ -73,7 +73,7 @@ type ApprovalRequestSerializationTests() =
             UpdatedAt = Some(Instant.FromUtc(2026, 12, 24, 10, 30, 6))
         }
 
-    /// The request, its decision and every command survive both Orleans paths.
+    /// Policies, requests, decisions and their commands survive both Orleans paths.
     [<Test>]
     member _.RequestDecisionAndCommandSurviveOrleansCopyAndRoundTrip() =
         let services = ServiceCollection()
@@ -114,6 +114,26 @@ type ApprovalRequestSerializationTests() =
                 Assert.That(received, Is.EqualTo $"%A{value}", $"{name} {path}")
 
         use _ = Assert.EnterMultipleScope()
+
+        let policy =
+            { ApprovalPolicy.Default with
+                ApprovalPolicyId = request.ApprovalPolicyId
+                Version = request.ApprovalPolicyVersion
+                Scope = request.Scope
+                Subject = request.Subject
+                Name = "release"
+                Status = ApprovalPolicyStatus.Enabled
+                RequiredResponder = request.RequiredResponder
+                TimeoutSeconds = Some 600
+                CreatedBy = request.CreatedBy
+                CreatedAt = request.CreatedAt
+                UpdatedAt = request.UpdatedAt
+            }
+
+        check "ApprovalPolicy" policy
+        check "ApprovalPolicyCommand.Create" (ApprovalPolicyCommand.Create policy)
+        check "ApprovalPolicyCommand.Update" (ApprovalPolicyCommand.Update policy)
+        check "ApprovalPolicyCommand.SetStatus" (ApprovalPolicyCommand.SetStatus(policy.ApprovalPolicyId, ApprovalPolicyStatus.Disabled, decision.DecidedAt))
         check "ApprovalRequest" request
         check "ApprovalRequestDecision" decision
         check "ApprovalRequestCommand.Create" (ApprovalRequestCommand.Create request)
@@ -625,6 +645,85 @@ type ApprovalRequestSiloTests() =
                 Grace.Actors.Context.setCosmosContainer previousContainer
                 Grace.Actors.Context.setHostServiceProvider previousServices
                 ApplicationContext.loggerFactory <- previousLogger
+        }
+
+    /// After an ambiguous save, only another activation can say which settings committed.
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.PolicySaveReloadsAfterFailure(committed: bool) =
+        task {
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.)
+            let repositoryId, id = Guid.NewGuid(), Guid.NewGuid()
+            let actor = silo.GrainFactory.GetGrain<IApprovalPoliciesActor>(repositoryId)
+            let grain = actor.GetGrainId()
+            let storage = silo.Storage
+            let send command = actor.Handle command "policy-save"
+
+            let original =
+                { ApprovalPolicy.Default with
+                    ApprovalPolicyId = id
+                    Name = "before"
+                    Subject = "promotion"
+                    RequiredResponder = "user:alice"
+                    Status = ApprovalPolicyStatus.Enabled
+                    Scope =
+                        { ApprovalScope.Default with
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = repositoryId
+                            TargetBranchId = Guid.NewGuid()
+                            ApprovalPolicyId = Some id
+                            ApprovalPolicyVersion = Some 1
+                        }
+                }
+
+            let! created = send (ApprovalPolicyCommand.Create original)
+            Assert.That(created, Is.EqualTo(Some original))
+            let mutable reads = 0
+
+            storage.BeforeRead <-
+                fun key ->
+                    if key = grain then
+                        reads <- reads + 1
+
+            let interrupt key =
+                if key = grain then
+                    failwith "interrupted policy save"
+
+            if committed then
+                storage.AfterWrite <- interrupt
+            else
+                storage.BeforeWrite <- interrupt
+
+            let! failed =
+                task {
+                    try
+                        let! _ = send (ApprovalPolicyCommand.SetStatus(id, ApprovalPolicyStatus.Disabled, getCurrentInstant ()))
+                        return false
+                    with _ ->
+                        return true
+                }
+
+            storage.BeforeWrite <- ignore
+            storage.AfterWrite <- ignore
+            Assert.That(failed, Is.True)
+            let! loaded = actor.GetAll "reload"
+            Assert.That(reads, Is.Positive)
+
+            let expected =
+                if committed then
+                    ApprovalPolicyStatus.Disabled
+                else
+                    ApprovalPolicyStatus.Enabled
+
+            Assert.That((Array.exactlyOne loaded).Status, Is.EqualTo expected)
+            let! updated = send (ApprovalPolicyCommand.Update { original with Name = "after" })
+            Assert.That(updated.Value.Status, Is.EqualTo expected)
+            Assert.That(updated.Value.Version, Is.EqualTo 2)
+            Assert.That(updated.Value.Scope.ApprovalPolicyVersion, Is.EqualTo(Some 2))
+            let! repeated = send (ApprovalPolicyCommand.Create original)
+            Assert.That(repeated, Is.EqualTo updated)
+            let! saved = actor.GetAll "read"
+            Assert.That(Array.exactlyOne saved, Is.EqualTo updated.Value)
         }
 
     /// Within one silo the ApprovalRequest is copied. Between silos it is serialized. Two users apply. One has no name, as

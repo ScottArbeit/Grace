@@ -1213,7 +1213,16 @@ module PromotionSet =
                         )
 
                     return Ok policies
-                with _ ->
+                with ex ->
+                    loggerFactory
+                        .CreateLogger("PromotionSet.Actor")
+                        .LogWarning(
+                            ex,
+                            "Could not read approval policies for Repository {RepositoryId}. CorrelationId {CorrelationId}",
+                            promotionSetDto.RepositoryId,
+                            correlationId
+                        )
+
                     return Error(GraceError.Create PoliciesUnavailable correlationId)
             | Option.None when fallbackApprovalPolicies.IsEmpty ->
                 return Error(GraceError.Create "Approval policy resolver is unavailable for promotion apply." correlationId)
