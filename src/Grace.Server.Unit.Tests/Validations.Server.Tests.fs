@@ -976,21 +976,16 @@ type DiffOwnershipTests() =
     let repositoryId = Guid.NewGuid()
     let other = Guid.NewGuid()
     let correlationId = "diff-ownership"
+    let ownerId = Guid.NewGuid()
+    let organizationId = Guid.NewGuid()
 
-    /// Run the actor without Blob storage or reminder delivery.
-    let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
+    /// Reuse the stored Diff across activations and let the test control reminder acknowledgement.
+    let runScenarioWithCacheDays cacheDays configureRoot cached foreignId incompleteId (create: Grace.Types.Reminder.ReminderDto -> Task) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
             cached
             |> Option.map (fun id -> box { Grace.Types.Diff.DiffDto.Default with RepositoryId = id; DirectoryVersionId1 = first; DirectoryVersionId2 = second })
-
-        let mutable attempts = 0
-
-        document.BeforeCommit <-
-            fun _ ->
-                attempts <- attempts + 1
-                failwith "Simulated Diff write failure"
 
         let turns = SimulatedGrainTurns("diff-input", TimeSpan.FromSeconds 30.)
 
@@ -1000,11 +995,20 @@ type DiffOwnershipTests() =
                     ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun _ _ ->
                         let repository =
                             { Grace.Types.Repository.RepositoryDto.Default with
+                                OwnerId = ownerId
+                                OrganizationId = organizationId
                                 RepositoryId = repositoryId
+                                DiffCacheDays = cacheDays
                                 ObjectStorageProvider = ObjectStorageProvider.Unknown
                             }
 
                         box (Task.FromResult repository))
+                    |> box
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor>(fun methodInfo arguments ->
+                        match methodInfo.Name with
+                        | "Create" -> box (create (unbox arguments[0]))
+                        | name -> failwith $"Unexpected Reminder call {name}")
                     |> box
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
                     let id = unbox<Guid> key
@@ -1029,17 +1033,47 @@ type DiffOwnershipTests() =
                 else
                     failwith $"Unexpected grain {grainInterface.Name}")
 
-        ActorTestHarness.withActorContext factory (fun () ->
+        /// Start a fresh activation from the last committed write.
+        let activate onDeactivate =
             task {
                 let grain = Grace.Actors.Diff.DiffActor(document.Activate())
                 let key = Grace.Actors.Extensions.ActorProxy.Diff.GetPrimaryKey first second
                 let grainId = GrainId.Create("diff", key)
-                ActorTestHarness.attachGrain grain grainId factory ignore
+                ActorTestHarness.attachGrain grain grainId factory onDeactivate
                 do! grain.OnActivateAsync System.Threading.CancellationToken.None
-                do! verify (grain :> Grace.Actors.Interfaces.IDiffActor)
-                Assert.That(attempts, Is.EqualTo(expectedWrites))
+                return grain :> Grace.Actors.Interfaces.IDiffActor
             }
-            :> Task)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            let work: Task<unit> = verify document activate
+            work :> Task)
+
+    /// Use the Repository default unless the scenario checks a specific retention period.
+    let runScenario = runScenarioWithCacheDays Grace.Types.Repository.RepositoryDto.Default.DiffCacheDays
+
+    /// Refuse every write in the ownership and input validation cases.
+    let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
+        let mutable reminders = 0
+
+        /// Allow a scheduled cleanup to reach the simulated write.
+        let create _ =
+            reminders <- reminders + 1
+            Task.CompletedTask
+
+        runScenario configureRoot cached foreignId incompleteId create (fun document activate ->
+            task {
+                let mutable attempts = 0
+
+                document.BeforeCommit <-
+                    fun _ ->
+                        attempts <- attempts + 1
+                        failwith "Simulated Diff write failure"
+
+                let! actor = activate ignore
+                do! verify actor
+                Assert.That(attempts, Is.EqualTo(expectedWrites))
+                Assert.That(reminders, Is.EqualTo(expectedWrites))
+            })
 
     /// Use empty roots for ownership, completeness and persistence checks.
     let run cached foreignId incompleteId expectedWrites verify = runWithRoots ignore cached foreignId incompleteId expectedWrites verify
@@ -1092,7 +1126,109 @@ type DiffOwnershipTests() =
                 Assert.That(result |> Option.exists Result.isError, Is.True)
             })
 
-    /// A failed write must not turn a retry on the same activation into a cache hit.
+    /// Zero days schedules immediate cleanup and fractional days preserve the full delay.
+    [<TestCase(0.0f, 0); TestCase(1.5f, 36); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CleanupReminderUsesRepositoryDiffCacheDays(cacheDays: single, expectedHours: int) =
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+
+        /// Capture the scheduled time without delivering the reminder.
+        let create reminder =
+            reminders.Add reminder
+            Task.CompletedTask
+
+        runScenarioWithCacheDays cacheDays ignore None Guid.Empty Guid.Empty create (fun _ activate ->
+            task {
+                let! actor = activate ignore
+                let started = getCurrentInstant ()
+                let! result = actor.Compute repositoryId correlationId
+                Assert.That(result |> Option.exists Result.isOk, Is.True)
+                Assert.That(reminders.Count, Is.EqualTo(1))
+                let reminder = reminders[0]
+                let delay = NodaTime.Duration.FromHours(float expectedHours)
+                Assert.That(reminder.ReminderTime, Is.InRange(started.Plus(delay), reminder.CreatedAt.Plus(delay)))
+            })
+
+    /// A refused reminder leaves neither a saved nor a published Diff. The retry can expire normally.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryAfterReminderFailureSavesAndExpiresTheDiff() =
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+
+        /// Fail once, before the reminder is stored.
+        let create reminder =
+            reminders.Add reminder
+
+            if reminders.Count = 1 then
+                Task.FromException(TimeoutException())
+            else
+                Task.CompletedTask
+
+        runScenario ignore None Guid.Empty Guid.Empty create (fun document activate ->
+            task {
+                let! actor = activate ignore
+                let! failed = actor.Compute repositoryId correlationId
+                Assert.That(failed |> Option.exists Result.isError, Is.True)
+                Assert.That(document.Document.IsNone, Is.True)
+                let! retry = actor.GetDiff repositoryId correlationId
+                Assert.That(retry |> Option.exists Result.isOk, Is.True)
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(2))
+                let reminder = reminders[1]
+                Assert.That(reminder.OwnerId, Is.EqualTo(ownerId))
+                Assert.That(reminder.OrganizationId, Is.EqualTo(organizationId))
+                Assert.That(reminder.RepositoryId, Is.EqualTo(repositoryId))
+                let! restarted = activate ignore
+                let! hit = restarted.GetDiff repositoryId correlationId
+                Assert.That(hit |> Option.exists Result.isOk, Is.True)
+                Assert.That(reminders.Count, Is.EqualTo(2))
+                Assert.That(document.Writes, Is.EqualTo(1))
+                let! cleared = restarted.ReceiveReminderAsync reminder
+                Assert.That(cleared |> Result.isOk, Is.True)
+                Assert.That(document.Document.IsNone, Is.True)
+            })
+
+    /// After an ambiguous save the next activation reuses a committed Diff or computes one if missing.
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FailedSaveRetiresTheDiffActor(committed: bool) =
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+
+        /// Record the reminder the service can deliver later.
+        let create reminder =
+            reminders.Add reminder
+            Task.CompletedTask
+
+        runScenario ignore None Guid.Empty Guid.Empty create (fun document activate ->
+            task {
+                document.EnforceEtag <- true
+                let mutable retired = false
+                let! actor = activate (fun () -> retired <- true)
+
+                if committed then
+                    document.AfterCommit <- fun _ -> raise (TimeoutException())
+                else
+                    document.BeforeCommit <- fun _ -> raise (TimeoutException())
+
+                let! failed = actor.Compute repositoryId correlationId
+                Assert.That(failed |> Option.exists Result.isError, Is.True)
+                Assert.That(document.Document.IsSome, Is.EqualTo(committed))
+                Assert.That(reminders.Count, Is.EqualTo(1))
+                document.AfterCommit <- ignore
+                document.BeforeCommit <- ignore
+
+                // Without retirement the old activation retries with a stale ETag after a lost reply.
+                let retiredAfterFailure = retired
+                let! next = if retiredAfterFailure then activate ignore else Task.FromResult actor
+                let! retry = next.GetDiff repositoryId correlationId
+                Assert.That(retry |> Option.exists Result.isOk, Is.True)
+                Assert.That(retiredAfterFailure, Is.True)
+                Assert.That(document.RejectedWrites, Is.Zero)
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(if committed then 1 else 2))
+                let! cleared = next.ReceiveReminderAsync reminders[0]
+                Assert.That(cleared |> Result.isOk, Is.True)
+                Assert.That(document.Document.IsNone, Is.True)
+            })
+
+    /// Even a direct call before retirement must not see a candidate that failed to save.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RetryAfterWriteFailureReachesStorageAgain() =
         run None Guid.Empty Guid.Empty 2 (fun actor ->

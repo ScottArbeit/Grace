@@ -199,6 +199,20 @@ module Diff =
                 | ObjectStorageProvider.Unknown -> return new MemoryStream() :> Stream
             }
 
+        /// Use the verified ownership IDs even when the computed Diff has not been published yet.
+        member private this.ScheduleReminderFor (diff: DiffDto) reminderType delay reminderState correlationId =
+            ReminderDto.Create
+                actorName
+                this.IdentityString
+                diff.OwnerId
+                diff.OrganizationId
+                diff.RepositoryId
+                reminderType
+                (getFutureInstant delay)
+                reminderState
+                correlationId
+            |> createReminder
+
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
@@ -209,24 +223,8 @@ module Diff =
             Task.CompletedTask
 
         interface IDiffActor with
-            /// Sets a Grace reminder to perform a physical deletion of this actor.
-            member this.ScheduleReminderAsync reminderType delay state correlationId =
-                task {
-                    let reminder =
-                        ReminderDto.Create
-                            actorName
-                            $"{this.IdentityString}"
-                            diffDto.OwnerId
-                            diffDto.OrganizationId
-                            diffDto.RepositoryId
-                            reminderType
-                            (getFutureInstant delay)
-                            state
-                            correlationId
-
-                    do! createReminder reminder
-                }
-                :> Task
+            /// Schedule a reminder for the currently published Diff.
+            member this.ScheduleReminderAsync reminderType delay state correlationId = this.ScheduleReminderFor diffDto reminderType delay state correlationId
 
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
@@ -373,7 +371,7 @@ module Diff =
                                                 ))
                                         )
 
-                                    // A failed write must leave the activation free to retry the computation.
+                                    // Keep the candidate private until both the reminder and the Blob have been saved.
                                     let computed =
                                         { DiffDto.Default with
                                             OwnerId = repositoryDto.OwnerId
@@ -388,20 +386,27 @@ module Diff =
                                             Differences = differences
                                         }
 
-                                    state.State <- computed
-                                    do! state.WriteStateAsync()
-                                    diffDto <- computed
-
                                     let (deleteCachedStateReminderState: DeleteCachedStateReminderState) =
                                         { DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState; CorrelationId = correlationId }
 
                                     do!
-                                        (this :> IDiffActor).ScheduleReminderAsync
+                                        this.ScheduleReminderFor
+                                            computed
                                             ReminderTypes.DeleteCachedState
                                             (Duration.FromDays(float repositoryDto.DiffCacheDays))
                                             (ReminderState.DiffDeleteCachedState deleteCachedStateReminderState)
                                             correlationId
 
+                                    state.State <- computed
+
+                                    try
+                                        do! state.WriteStateAsync()
+                                    with ex ->
+                                        // The upload may have committed without a reply. Reload on the next activation.
+                                        this.DeactivateActorOnIdle()
+                                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+
+                                    diffDto <- computed
                                     return Some(Ok "DiffActor.Compute: populated.")
                             | _ -> return None
                     with ex ->
