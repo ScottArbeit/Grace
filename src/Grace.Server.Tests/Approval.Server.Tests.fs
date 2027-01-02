@@ -48,18 +48,6 @@ module private ApprovalTestHelpers =
             envelope.ReturnValue
         | Error error -> raise (AssertionException($"{operation} failed through Grace.SDK: {error.Error}"))
 
-    /// Builds a deterministic client with group for integration setup fixture for the server integration approval assertions.
-    let createClientWithGroup (userId: string) (groupId: string) =
-        let client = createAuthenticatedClient userId
-        client.DefaultRequestHeaders.Add("x-grace-groups", groupId)
-        client
-
-    /// Builds a deterministic unauthenticated client for integration setup fixture for the server integration approval assertions.
-    let createUnauthenticatedClient () =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
-        client
-
     let grantRoleAsync
         (client: HttpClient)
         (scopeKind: string)
