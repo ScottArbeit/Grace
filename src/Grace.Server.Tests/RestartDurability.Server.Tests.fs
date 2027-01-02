@@ -3133,8 +3133,12 @@ module internal LostApplyReplyRestartScenario =
                 let! target, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
                 let branchId = string target.BranchId
 
-                // The reply is never read: only the stores say what happened.
-                let! _ = postPromotionSetAsync "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId
+                // The caller discards the reply, so only the stores say what happened. It is written to the test output
+                // only so a failed setup shows the server's answer.
+                let! firstStatus, firstBody =
+                    postPromotionSetAsync "/promotion-set/apply" (Parameters.PromotionSet.ApplyPromotionSetParameters()) repositoryId promotionSetId
+
+                TestContext.Out.WriteLine($"#34 lost Apply reply: discarded first reply {int firstStatus}: {firstBody}")
 
                 let! events = readEventsAsync repositoryId promotionSetId
                 let terminal = appliedTerminals events |> Array.exactlyOne
