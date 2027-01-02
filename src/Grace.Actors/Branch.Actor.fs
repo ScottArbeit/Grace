@@ -542,12 +542,14 @@ module Branch =
     /// the same set against the current Promotion (Decision 25A).
     [<Literal>]
     let StaleTerminalReveal =
-        "The receiving Branch's current Promotion changed after this PromotionSet was applied, so its terminal can't be revealed. The PromotionSet is recomputed against the current Promotion: apply it again, then reveal its new terminal."
+        "This PromotionSet's terminal wasn't computed against the receiving Branch's current Promotion, so it can't be revealed. The Reveal asks the PromotionSet to recompute against the current Promotion, and the Recompute property reports the answer. Once it's recomputed, apply it again, then reveal its new terminal."
 
-    /// The refusal for revealing a private PromotionSet's terminal before the set's Applied event names it. Revealed
-    /// early, it would be Public without ever becoming the Branch's current Promotion.
+    /// The refusal for revealing a private PromotionSet's terminal that the set's latest Applied event doesn't name: its
+    /// Apply hasn't finished, or a stale Reveal's recompute replaced it (Decision 25A). Revealed, it would be Public
+    /// without ever becoming the Branch's current Promotion.
     [<Literal>]
-    let UnappliedTerminalReveal = "This PromotionSet hasn't finished applying this terminal, so it can't be revealed yet. Retry the Apply, then the Reveal."
+    let UnappliedTerminalReveal =
+        "This PromotionSet hasn't applied this terminal, or a later recompute replaced it, so it can't be revealed. Apply the PromotionSet, then reveal the terminal its Apply returns."
 
     /// Reports whether a Commit, Checkpoint, Save, or Rebase slot names a Reference the latest-Reference query didn't return.
     /// Only then must recomputation read that Reference's durable state: the query may not see a Reference created
@@ -2643,6 +2645,10 @@ module Branch =
                             let reserved = record |> Option.exists (fun saved -> saved.Current = target.ReferenceId)
                             // The committed projection interleaves, so this Branch turn never waits for the set.
                             let! set = (PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId).GetForOperation()
+                            // A stale Reveal's recompute can reopen the set while this turn waits (Decision 25A). It clears
+                            // the applied terminal in the same write that moves the computed base, so a terminal still
+                            // applied after the set read means that read belongs to this terminal's Apply.
+                            let! stillApplied = appliedTerminal correlationId setId
                             let current = branchDto.LatestPromotion.ReferenceId
 
                             let inherited =
@@ -2659,7 +2665,9 @@ module Branch =
                                         |> List.tryHead
                                         |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = inherited)))
 
-                            if not reserved && not computedAgainstCurrent then
+                            if stillApplied <> Some target.ReferenceId then
+                                return Error(GraceError.Create StaleTerminalReveal correlationId)
+                            elif not reserved && not computedAgainstCurrent then
                                 return Error(GraceError.Create StaleTerminalReveal correlationId)
                             else
                                 match! reservePublication target.ReferenceId (fun _ -> false) correlationId with

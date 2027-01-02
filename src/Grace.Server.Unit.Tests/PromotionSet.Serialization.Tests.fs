@@ -1699,7 +1699,7 @@ type PromotionSetQueueRecoveryTests() =
 
                 box (
                     System.Threading.Tasks.Task.FromResult(
-                        Some { CommittedStatus = PromotionSetStatus.Ready; AppliedReferenceId = Option.None; CommitPending = false }
+                        Some { CommittedStatus = PromotionSetStatus.Ready; AppliedReferenceId = Option.None; CommitPending = false; EverApplied = false }
                     )
                 ))
 

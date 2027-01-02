@@ -295,11 +295,12 @@ module PromotionSet =
                     Task.FromResult Option.None
 
             match outcome with
-            | Some { AppliedReferenceId = Option.None } when
+            | Some({ AppliedReferenceId = Option.None } as unapplied) when
                 promotionSetDto.Visibility = ResourceVisibility.Private
                 && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
                 ->
-                let! current = readCurrentTerminalPromotion false promotionSetDto correlationId
+                // A set reopened after a stale Reveal builds only on the current public Promotion, as Apply does.
+                let! current = readCurrentTerminalPromotion unapplied.EverApplied promotionSetDto correlationId
 
                 return
                     current
@@ -892,15 +893,28 @@ module PromotionSet =
             Analysis = Option.None
         }
 
+    /// Names, in a Recompute's metadata, the terminal whose Reveal the receiving Branch refused as stale. Only that
+    /// Recompute reopens the set that applied the terminal (Decision 25A); any other Recompute of an applied set still
+    /// answers that it was already applied.
+    [<Literal>]
+    let StaleRevealReferenceId = "StaleRevealReferenceId"
+
     /// Names, in a reopening RecomputeStarted event's metadata, the applied terminal that the recompute supersedes.
     let private ReopensAppliedReferenceId = "ReopensAppliedReferenceId"
+
+    /// Reads one property from event metadata, which older events may store without properties.
+    let private metadataProperty (metadata: EventMetadata) key =
+        if isNull metadata.Properties then
+            Option.None
+        else
+            match metadata.Properties.TryGetValue key with
+            | true, value -> Some value
+            | _ -> Option.None
 
     /// Reports whether this event is the RecomputeStarted that reopened a privately applied set (Decision 25A).
     let private reopensAppliedSet (item: StoredPromotionSetEvent) =
         match item.Event with
-        | PromotionSetEventType.RecomputeStarted _ ->
-            not (isNull item.Metadata.Properties)
-            && item.Metadata.Properties.ContainsKey ReopensAppliedReferenceId
+        | PromotionSetEventType.RecomputeStarted _ -> (metadataProperty item.Metadata ReopensAppliedReferenceId).IsSome
         | _ -> false
 
     /// The terminal the set's latest Apply created, read from events because an old notification may have changed the
@@ -2856,8 +2870,9 @@ module PromotionSet =
 
                     match normalizedEvent.Event with
                     | PromotionSetEventType.Applied id -> committedTerminal <- Some id
-                    // A recompute reopens a privately applied set (Decision 25A). Its earlier terminal stays in history.
-                    | PromotionSetEventType.RecomputeStarted _ -> committedTerminal <- Option.None
+                    // Only the marked recompute reopens a privately applied set (Decision 25A), matching appliedReference
+                    // on activation. Its earlier terminal stays in history.
+                    | _ when reopensAppliedSet events[index] -> committedTerminal <- Option.None
                     | _ -> ()
 
                     let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
@@ -2980,6 +2995,13 @@ module PromotionSet =
                 else
                     match! this.GetCurrentTerminalPromotion() with
                     | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    // The reopen check saw a private terminal, but the set's own terminal was revealed and became current
+                    // before this read. It isn't stale, so the set stays applied.
+                    | Some(currentTerminalReferenceId, _, _) when
+                        (metadataProperty metadata ReopensAppliedReferenceId).IsSome
+                        && committedTerminal = Some currentTerminalReferenceId
+                        ->
+                        return this.BuildSuccess("PromotionSet was already applied.", metadata.CorrelationId, PromotionSetStatus.Succeeded)
                     | Some(currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
                         // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
@@ -3862,6 +3884,7 @@ module PromotionSet =
                                 CommittedStatus = promotionSetDto.Status
                                 AppliedReferenceId = committedTerminal
                                 CommitPending = pendingCommit.IsSome || committing
+                                EverApplied = everApplied state.State
                             }
                     )
 
@@ -4018,13 +4041,13 @@ module PromotionSet =
                 /// Runs PromotionSet command decisions, applies emitted events, and persists the result.
                 let processCommand (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =
                     task {
-                        // Decision 25A: a user's Recompute reopens a privately applied set while its terminal is still
-                        // private, so a stale Reveal recomputes in the same set. RunRecompute writes nothing when the
-                        // steps still match the current public Promotion. A system notification never reopens a set.
+                        // Decision 25A: only the Recompute that follows a stale Reveal of this set's applied terminal
+                        // reopens it, while the terminal is still private, so the Reveal recomputes in the same set.
+                        // RunRecompute writes nothing when the steps still match the current public Promotion.
                         let! reopens =
                             match promotionSetCommand, committedTerminal with
                             | PromotionSetCommand.RecomputeStepsIfStale _, Some terminalId when
-                                eventMetadata.Principal <> GraceSystemUser
+                                metadataProperty eventMetadata StaleRevealReferenceId = Some $"{terminalId}"
                                 && promotionSetDto.Visibility <> ResourceVisibility.Public
                                 && promotionSetDto.DeletedAt.IsNone
                                 && not outcomeUnknown

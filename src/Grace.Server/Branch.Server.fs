@@ -4714,15 +4714,26 @@ module Branch =
                                                         let promotionSetActorProxy =
                                                             Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy setId repositoryId correlationId
 
+                                                        // Only a Recompute naming the refused terminal reopens its applied set.
                                                         let recomputeMetadata = EventMetadata.New correlationId revealPrincipal
 
-                                                        let! recomputed =
-                                                            promotionSetActorProxy.Recompute (Some "The revealed terminal is stale.") recomputeMetadata
+                                                        recomputeMetadata.Properties[Grace.Actors.PromotionSet.StaleRevealReferenceId] <-
+                                                            $"{referenceDto.ReferenceId}"
 
-                                                        let answer =
-                                                            match recomputed with
-                                                            | Ok returnValue -> returnValue.ReturnValue
-                                                            | Error recomputeError -> recomputeError.Error
+                                                        // The refusal stands whatever the Recompute does, so a Recompute failure is reported with it.
+                                                        let! answer =
+                                                            task {
+                                                                try
+                                                                    match!
+                                                                        promotionSetActorProxy.Recompute
+                                                                            (Some "The revealed terminal is stale.")
+                                                                            recomputeMetadata
+                                                                    with
+                                                                    | Ok returnValue -> return returnValue.ReturnValue
+                                                                    | Error recomputeError -> return recomputeError.Error
+                                                                with _ ->
+                                                                    return "The Recompute didn't finish. Retry the Reveal to recompute again."
+                                                            }
 
                                                         return Error(error.enhance ("Recompute", answer))
                                                     | result -> return result

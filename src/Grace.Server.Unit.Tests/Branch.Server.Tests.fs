@@ -3911,6 +3911,7 @@ type BranchProjectionRebuildTests() =
                                         Grace.Actors.Interfaces.PromotionSetOutcome.CommittedStatus = dto.Status
                                         Grace.Actors.Interfaces.PromotionSetOutcome.AppliedReferenceId = terminalReferenceId
                                         Grace.Actors.Interfaces.PromotionSetOutcome.CommitPending = false
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.EverApplied = false
                                     }
                             )
                         )

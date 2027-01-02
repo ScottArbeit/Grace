@@ -389,8 +389,10 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
-    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
-    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union. `EverApplied` reports
+    /// whether any Apply of the set finished, even one a stale Reveal later reopened (Decision 25A). Such a set builds only
+    /// on the Branch's current public Promotion.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool; EverApplied: bool }
 
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]

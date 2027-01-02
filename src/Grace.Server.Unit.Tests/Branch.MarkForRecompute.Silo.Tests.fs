@@ -1347,6 +1347,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                             CommittedStatus = PromotionSetStatus.Succeeded
                                             AppliedReferenceId = Some earlierTerminal.ReferenceId
                                             CommitPending = false
+                                            EverApplied = true
                                         }
                             }
                         )
@@ -2622,6 +2623,7 @@ type BranchMarkForRecomputeSiloTests() =
                                     CommittedStatus = PromotionSetStatus.Succeeded
                                     AppliedReferenceId = Some(fixture.AppliedTerminal().ReferenceId)
                                     CommitPending = false
+                                    EverApplied = true
                                 }
                         ),
                         $"Committed outcome {outcome}"
@@ -4837,6 +4839,25 @@ type ReferenceRevealSiloTests() =
                             // The unrelated terminal was computed against the earlier Promotion, which is no longer current.
                             // Its own author's Reveal is refused, and nothing is stored (Decision 34R2A).
                             let staleBefore = storedEvents unrelated.TerminalId
+
+                            // Only a stale Reveal reopens an applied set (Decision 25A). An explicit Recompute still answers
+                            // that the set was already applied, and stores nothing.
+                            let storedSet () =
+                                silo.Storage.Stored<List<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(promotionSetGrainId unrelated.PromotionSetId)
+                                |> Option.map (fun events -> events.Count)
+
+                            let setBefore = storedSet ()
+
+                            let! explicitStatus, explicitBody =
+                                post
+                                    services
+                                    "other"
+                                    Grace.Server.PromotionSet.Recompute
+                                    (PromotionSet.RecomputePromotionSetParameters(PromotionSetId = string unrelated.PromotionSetId))
+
+                            Assert.That(explicitStatus, Is.EqualTo(200), explicitBody)
+                            Assert.That(explicitBody, Does.Contain("already applied"))
+                            Assert.That(storedSet (), Is.EqualTo(setBefore))
 
                             let! staleStatus, staleBody =
                                 post
