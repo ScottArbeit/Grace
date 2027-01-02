@@ -167,6 +167,10 @@ module internal RecomputeCompletion =
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// Apply must stop before ApplyStarted if the Repository cannot supply its policies.
+    [<Literal>]
+    let PoliciesUnavailable = "Approval policies could not be read. Please retry."
+
     /// The server returns this conflict only after checking the caller's visibility.
     [<Literal>]
     let OperationInProgress = "A Recompute or Apply is already in progress for this PromotionSet."
@@ -1198,16 +1202,19 @@ module PromotionSet =
         task {
             match resolver with
             | Option.Some policyResolver ->
-                let! policies =
-                    policyResolver.GetCurrentApprovalPoliciesForPromotionApply(
-                        promotionSetDto.OwnerId,
-                        promotionSetDto.OrganizationId,
-                        promotionSetDto.RepositoryId,
-                        promotionSetDto.TargetBranchId,
-                        correlationId
-                    )
+                try
+                    let! policies =
+                        policyResolver.GetCurrentApprovalPoliciesForPromotionApply(
+                            promotionSetDto.OwnerId,
+                            promotionSetDto.OrganizationId,
+                            promotionSetDto.RepositoryId,
+                            promotionSetDto.TargetBranchId,
+                            correlationId
+                        )
 
-                return Ok policies
+                    return Ok policies
+                with _ ->
+                    return Error(GraceError.Create PoliciesUnavailable correlationId)
             | Option.None when fallbackApprovalPolicies.IsEmpty ->
                 return Error(GraceError.Create "Approval policy resolver is unavailable for promotion apply." correlationId)
             | Option.None -> return Ok fallbackApprovalPolicies

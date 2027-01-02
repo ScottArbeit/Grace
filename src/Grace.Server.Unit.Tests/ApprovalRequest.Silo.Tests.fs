@@ -312,26 +312,10 @@ type ApprovalRequestSiloTests() =
 
                 storage.Seed(grains.GetGrain<IAccessControlActor>(Grace.Actors.AccessControl.getScopeKey scope).GetGrainId(), state)
 
-            let policy =
-                { ApprovalPolicy.Default with
-                    ApprovalPolicyId = Guid.NewGuid()
-                    Version = 3
-                    Name = "Alice approves main"
-                    Subject = "promotion"
-                    Scope =
-                        { ApprovalScope.Default with
-                            OwnerId = ownerId
-                            OrganizationId = organizationId
-                            RepositoryId = repositoryId
-                            TargetBranchId = branchId
-                        }
-                    RequiredResponder = "user:alice"
-                    TimeoutSeconds = Some 3600
-                    Status = ApprovalPolicyStatus.Enabled
-                }
-
-            ApprovalStore.upsertPolicy policy |> ignore
-
+            let policyActor = destination.GrainFactory.GetGrain<IApprovalPoliciesActor>(repositoryId)
+            let policyId = policyActor.GetGrainId()
+            let mutable writing = false
+            let policyReads = ConcurrentQueue<SiloAddress * GrainId>()
             let turns name = SimulatedGrainTurns(name, TimeSpan.FromSeconds 30.0)
             let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create grainType, GrainIdKeyExtensions.CreateGuidKey key)
 
@@ -368,11 +352,13 @@ type ApprovalRequestSiloTests() =
                         )
                     | name -> failwith $"Unexpected Repository call {name}.")
 
-            // Every call to a real grain leaves from the PromotionSet's silo.
+            // Policy administration uses the other silo's grain factory. Apply runs on home.
             let factory =
                 ActorTestHarness.grainFactory (fun grain key ->
                     if key :? string then
                         box (grains.GetGrain(grain, unbox<string> key))
+                    elif grain = typeof<IApprovalPoliciesActor> && writing then
+                        box policyActor
                     elif grain = typeof<IDirectoryVersionActor> then
                         let id = unbox<Guid> key
                         box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> (turns "directory") (grainId "directoryversion" id) (directoryGrain id))
@@ -380,6 +366,7 @@ type ApprovalRequestSiloTests() =
                         box (ActorTestHarness.turnGated<IGatedRepositoryActor> (turns "repository") (grainId "repository" repositoryId) repositoryGrain)
                     elif
                         [
+                            typeof<IApprovalPoliciesActor>
                             typeof<IApprovalRequestActor>
                             typeof<IBranchActor>
                             typeof<IReferenceActor>
@@ -442,6 +429,13 @@ type ApprovalRequestSiloTests() =
                             .Properties.Remove(Grace.Actors.Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty)
                         |> ignore
 
+                    if
+                        context.Grain :? IApprovalPoliciesActor
+                        && context.MethodName = "GetAll"
+                        && context.SourceId.HasValue
+                    then
+                        policyReads.Enqueue((context.TargetContext.Address.SiloAddress, context.SourceId.Value))
+
                     if context.Grain :? IApprovalRequestActor && context.MethodName = "Create" then
                         creates.Enqueue((context.TargetContext.Address.SiloAddress, context.SourceId.Value))
 
@@ -464,10 +458,65 @@ type ApprovalRequestSiloTests() =
                             let! warm = ColdGrainPlacement.onSilo home.Address (fun () -> promotionSet.Get "warm")
                             Assert.That(warm.PromotionSetId, Is.EqualTo promotionSetId)
 
+                            // Refuse the first cold policy read before any Apply event or ApprovalRequest can be saved.
+                            let before = setEvents ()
+
+                            storage.BeforeRead <-
+                                fun id ->
+                                    if id = policyId then
+                                        failwith "policy read unavailable"
+
+                            let! unavailable, failure = apply ()
+                            storage.BeforeRead <- ignore
+                            Assert.That(unavailable, Is.EqualTo 503, failure)
+                            Assert.That((deserialize<GraceError> failure).Error, Does.Contain "retry")
+                            Assert.That(setEvents (), Is.EqualTo before)
+                            Assert.That(creates, Is.Empty)
+
+                            writing <- true
+
+                            let create =
+                                Approval.CreateApprovalPolicyParameters(
+                                    OwnerId = string ownerId,
+                                    OrganizationId = string organizationId,
+                                    RepositoryId = string repositoryId,
+                                    TargetBranchId = string branchId,
+                                    Name = "Alice approves main",
+                                    Subject = "promotion",
+                                    RequiredResponder = "user:alice",
+                                    TimeoutSeconds = Nullable 3600
+                                )
+
+                            let! createdStatus, createdBody =
+                                ColdGrainPlacement.onSilo destination.Address (fun () -> post "admin" Option.None ApprovalPolicy.Create create)
+
+                            Assert.That(createdStatus, Is.EqualTo 200, createdBody)
+                            let saved = (deserialize<GraceReturnValue<ApprovalPolicy>> createdBody).ReturnValue
+
+                            let enable =
+                                Approval.EnableApprovalPolicyParameters(
+                                    OwnerId = string ownerId,
+                                    OrganizationId = string organizationId,
+                                    RepositoryId = string repositoryId,
+                                    TargetBranchId = string branchId,
+                                    ApprovalPolicyId = string saved.ApprovalPolicyId
+                                )
+
+                            let! enabledStatus, enabledBody = post "admin" Option.None ApprovalPolicy.Enable enable
+                            Assert.That(enabledStatus, Is.EqualTo 200, enabledBody)
+                            let policy = (deserialize<GraceReturnValue<ApprovalPolicy>> enabledBody).ReturnValue
+                            Assert.That(policy.Status, Is.EqualTo ApprovalPolicyStatus.Enabled)
+                            writing <- false
+                            policyReads.Clear()
+
                             // The hint puts the new ApprovalRequest on `destination`. The PromotionSet is already active on `home`.
                             let! firstStatus, firstBody = ColdGrainPlacement.onSilo destination.Address apply
 
                             // Whatever Apply answers next, its Create call must have crossed the silos this case names.
+                            let readSilo, readSource = Seq.exactlyOne policyReads
+                            Assert.That(readSilo, Is.EqualTo destination.Address)
+                            Assert.That(readSource, Is.EqualTo(promotionSet.GetGrainId()))
+                            TestContext.Out.WriteLine($"Apply on {home.Address} read policy {policy.ApprovalPolicyId} on {readSilo}.")
                             let createSilo, createSource = Seq.exactlyOne creates
                             Assert.That(createSilo, Is.EqualTo destination.Address)
                             Assert.That(createSource, Is.EqualTo(promotionSet.GetGrainId()))
@@ -569,8 +618,7 @@ type ApprovalRequestSiloTests() =
                         }
                         :> Task)
             finally
-                ApprovalStore.upsertPolicy { policy with Status = ApprovalPolicyStatus.Deleted }
-                |> ignore
+                storage.BeforeRead <- ignore
 
                 InProcessSilo.Incoming <- Func<_, _>(fun context -> context.Invoke())
                 Grace.Actors.Context.setActorStateStorageProvider previousProvider

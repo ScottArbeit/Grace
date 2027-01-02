@@ -561,8 +561,7 @@ type PromotionSetRouteIntegrationTests() =
         }
 
     /// Issue #1562: the first Apply on a Branch with an approval policy saves the whole ApprovalRequest and promotes
-    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy lives in
-    /// Grace.Server's memory and covers only the Branch made here, so it needs no cleanup.
+    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy covers only the Branch made here.
     [<Test>]
     member _.ApplyAsksForApprovalAndSucceedsOnceTheRequiredResponderApproves() =
         task {

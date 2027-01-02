@@ -772,7 +772,15 @@ type PromotionSetSerializationTests() =
                 let grainId = GrainId.Create(kind.Name, string key)
                 let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.)
 
-                if kind = typeof<IPromotionSetActor> && key = id then
+                if kind = typeof<IApprovalPoliciesActor> then
+                    box (
+                        ActorTestHarness.dispatchProxy<IApprovalPoliciesActor>(fun methodInfo _ ->
+                            if methodInfo.Name <> "GetAll" then
+                                failwith methodInfo.Name
+
+                            box (Task.FromResult Array.empty<Grace.Types.Webhooks.ApprovalPolicy>))
+                    )
+                elif kind = typeof<IPromotionSetActor> && key = id then
                     box active
                 elif kind = typeof<IBranchActor> then
                     box (

@@ -14,7 +14,6 @@ open Grace.Types.Webhooks
 open Microsoft.AspNetCore.Http
 open NodaTime
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Globalization
 open System.Security.Cryptography
@@ -28,8 +27,6 @@ module ApprovalStore =
     type ApprovalPolicyDto = Grace.Types.Webhooks.ApprovalPolicy
     /// Represents approval request dto used by Grace Server APIs and background services.
     type ApprovalRequestDto = Grace.Types.Webhooks.ApprovalRequest
-
-    let private policies = ConcurrentDictionary<ApprovalPolicyId, ApprovalPolicyDto>()
 
     /// Computes scope matches data used by Grace Server.
     let private scopeMatches (expected: ApprovalScope) (actual: ApprovalScope) =
@@ -72,28 +69,18 @@ module ApprovalStore =
         else
             Some request
 
-    /// Coordinates clear for tests processing for Grace Server.
-    let clearForTests () = policies.Clear()
+    /// Reads all policies once. Only a successful read can report that none match.
+    let listPolicies (scope: ApprovalScope) includeDeleted correlationId =
+        task {
+            let actor = ActorProxy.ApprovalPolicies.CreateActorProxy scope.RepositoryId correlationId
+            let! policies = actor.GetAll correlationId
 
-    /// Coordinates upsert policy processing for Grace Server.
-    let upsertPolicy (policy: ApprovalPolicyDto) =
-        policies[policy.ApprovalPolicyId] <- policy
-        policy
-
-    /// Gets try get policy data needed by the server flow.
-    let tryGetPolicy approvalPolicyId =
-        match policies.TryGetValue approvalPolicyId with
-        | true, policy -> Some policy
-        | _ -> None
-
-    /// Lists list policies data for the server response.
-    let listPolicies scope includeDeleted =
-        policies.Values
-        |> Seq.filter (fun policy ->
-            scopeMatches scope policy.Scope
-            && (includeDeleted || policy.Status <> ApprovalPolicyStatus.Deleted))
-        |> Seq.toArray
-        :> IReadOnlyList<ApprovalPolicyDto>
+            return
+                policies
+                |> Array.filter (fun policy ->
+                    scopeMatches scope policy.Scope
+                    && (includeDeleted || policy.Status <> ApprovalPolicyStatus.Deleted))
+        }
 
     /// Computes metadata data used by Grace Server.
     let private metadata correlationId principal =
@@ -454,7 +441,29 @@ module ApprovalPolicy =
                         }
         }
 
-    /// Implements policy id from context for the server request pipeline.
+    /// Use the Repository to locate the document. Permission checks use the scope of the saved policy.
+    let private findPolicy context (parameters: ApprovalPolicyParameters) =
+        task {
+            match tryParseGuid parameters.RepositoryId, tryParseGuid parameters.ApprovalPolicyId with
+            | Some repositoryId, Some id ->
+                let correlationId = Services.getCorrelationId context
+                let! policies = (ActorProxy.ApprovalPolicies.CreateActorProxy repositoryId correlationId).GetAll correlationId
+                return policies |> Array.tryFind (fun policy -> policy.ApprovalPolicyId = id)
+            | _ -> return None
+        }
+
+    /// Return only the version committed by the Repository's actor.
+    let private save context repositoryId command =
+        task {
+            let correlationId = Services.getCorrelationId context
+            let! saved = (ActorProxy.ApprovalPolicies.CreateActorProxy repositoryId correlationId).Handle command correlationId
+
+            match saved with
+            | Some policy -> return! context |> Services.result200Ok (GraceReturnValue.Create policy correlationId)
+            | None -> return! Services.result404NotFound context
+        }
+
+    /// Read the saved scope before authorizing a management request.
     let private policyIdFromContext<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
         task {
             context.Request.EnableBuffering()
@@ -462,9 +471,7 @@ module ApprovalPolicy =
 
             context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
-            return
-                tryParseGuid parameters.ApprovalPolicyId
-                |> Option.bind ApprovalStore.tryGetPolicy
+            return! findPolicy context parameters
         }
 
     /// Resolves resolve stored policy for manage data from request or repository state.
@@ -485,12 +492,14 @@ module ApprovalPolicy =
                 let! parameters = Services.parse<CreateApprovalPolicyParameters> context
                 let approvalPolicyId = Guid.NewGuid()
 
-                match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
-                | Error message -> return! context |> Services.result400BadRequest (error context message)
-                | Ok policy ->
+                if (scopeFromPolicyParameters parameters).RepositoryId = RepositoryId.Empty then
                     return!
                         context
-                        |> Services.result200Ok (GraceReturnValue.Create (ApprovalStore.upsertPolicy policy) (Services.getCorrelationId context))
+                        |> Services.result400BadRequest (error context "RepositoryId is required.")
+                else
+                    match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
+                    | Error message -> return! context |> Services.result400BadRequest (error context message)
+                    | Ok policy -> return! save context policy.Scope.RepositoryId (ApprovalPolicyCommand.Create policy)
             }
 
     /// Handles the Grace Server list request.
@@ -499,12 +508,11 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ListApprovalPoliciesParameters> context
                 let scope = scopeFromPolicyParameters parameters
+                let! policies = ApprovalStore.listPolicies scope parameters.IncludeDeleted (Services.getCorrelationId context)
 
                 return!
                     context
-                    |> Services.result200Ok (
-                        GraceReturnValue.Create (ApprovalStore.listPolicies scope parameters.IncludeDeleted) (Services.getCorrelationId context)
-                    )
+                    |> Services.result200Ok (GraceReturnValue.Create policies (Services.getCorrelationId context))
             }
 
     /// Handles the Grace Server show request.
@@ -513,10 +521,7 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ShowApprovalPolicyParameters> context
 
-                match
-                    tryParseGuid parameters.ApprovalPolicyId
-                    |> Option.bind ApprovalStore.tryGetPolicy
-                with
+                match! findPolicy context parameters with
                 | Some policy ->
                     return!
                         context
@@ -530,10 +535,7 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<UpdateApprovalPolicyParameters> context
 
-                match
-                    tryParseGuid parameters.ApprovalPolicyId
-                    |> Option.bind ApprovalStore.tryGetPolicy
-                with
+                match! findPolicy context parameters with
                 | None -> return! Services.result404NotFound context
                 | Some existing ->
                     let requestedScope = scopeFromPolicyParameters parameters
@@ -547,17 +549,7 @@ module ApprovalPolicy =
                         | Error message -> return! context |> Services.result400BadRequest (error context message)
                         | Ok policy ->
                             return!
-                                context
-                                |> Services.result200Ok (
-                                    GraceReturnValue.Create
-                                        (ApprovalStore.upsertPolicy
-                                            { policy with
-                                                CreatedBy = existing.CreatedBy
-                                                CreatedAt = existing.CreatedAt
-                                                UpdatedAt = Some(getCurrentInstant ())
-                                            })
-                                        (Services.getCorrelationId context)
-                                )
+                                save context existing.Scope.RepositoryId (ApprovalPolicyCommand.Update { policy with UpdatedAt = Some(getCurrentInstant ()) })
             }
 
     /// Handles the Grace Server set status request.
@@ -566,19 +558,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ApprovalPolicyParameters> context
 
-                match
-                    tryParseGuid parameters.ApprovalPolicyId
-                    |> Option.bind ApprovalStore.tryGetPolicy
-                with
+                match! findPolicy context parameters with
                 | None -> return! Services.result404NotFound context
                 | Some policy ->
-                    return!
-                        context
-                        |> Services.result200Ok (
-                            GraceReturnValue.Create
-                                (ApprovalStore.upsertPolicy { policy with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
-                                (Services.getCorrelationId context)
-                        )
+                    return! save context policy.Scope.RepositoryId (ApprovalPolicyCommand.SetStatus(policy.ApprovalPolicyId, status, getCurrentInstant ()))
             }
 
     /// Handles the Grace Server enable request.
@@ -597,8 +580,10 @@ module ApprovalPolicy =
                 let! parameters = Services.parse<EvaluateApprovalPolicyParameters> context
                 let scope = scopeFromPolicyParameters parameters
 
+                let! policies = ApprovalStore.listPolicies scope false (Services.getCorrelationId context)
+
                 let matches =
-                    ApprovalStore.listPolicies scope false
+                    policies
                     |> Seq.filter (fun policy ->
                         policy.Status = ApprovalPolicyStatus.Enabled
                         && (String.IsNullOrWhiteSpace parameters.Subject
