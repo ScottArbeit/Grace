@@ -61,6 +61,13 @@ namespace Grace.Server.Unit.Tests
 // 29. A command loses to that rewrite, and the next call answers from the event that was never saved. A Branch event's
 //     delivery then counts the Reference as restored, deleted or revealed, and nothing sends the command again.
 
+// 30. An undeleted Save or Checkpoint has no expiry after its old Reminder was skipped, or gets the wrong retention.
+// 31. Undelete postpones a future expiry, or a previously queued delivery erases the restored Reference early.
+// 32. A refused replacement leaves a live Reference without expiry, or a retry trusts the failed write.
+// 33. A refused GetOrAdd leaves a future time only in memory and Undelete mistakes it for a stored expiry.
+// 34. Delivery waits for the Reference while Undelete waits for the same Reminder, or the queued expiry erases it.
+// 35. An expiry admitted while a Reference is busy reads a partial write or returns Ok and loses its Reminder.
+
 open Grace.Actors
 open Grace.Actors.Interfaces
 open Grace.Server.ManifestContributionAccounting
@@ -673,6 +680,9 @@ type ReferenceExpiryInterruptionTests() =
     let deleteReference (host: ExpiryInterruptionHost) =
         host.Reference.Handle (ReferenceCommand.DeleteLogical(true, "test")) (EventMetadata.New "late-delete" "unit-test")
 
+    /// Restores a logically deleted Reference through its command handler.
+    let restoreReference (host: ExpiryInterruptionHost) = host.Reference.Handle ReferenceCommand.Undelete (EventMetadata.New "restore" "unit-test")
+
     /// Sends a logical delete whose write times out before storage has it, then restarts and reads the Reference without it.
     /// Returns the delayed write, which holds the ETag it was sent with.
     let timeOutDeleteThenRestart (host: ExpiryInterruptionHost) =
@@ -982,6 +992,106 @@ type ReferenceExpiryInterruptionTests() =
                 Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
                 assertFinished host
                 Assert.That(host.ReclaimReminder.IsSome, Is.True, "The root is handed to reclaim.")
+            })
+
+    /// A skipped expiry gets a full period. A future expiry survives unchanged, including when an old query delivers it.
+    [<TestCase("Save", "skipped");
+      TestCase("Checkpoint", "skipped");
+      TestCase("Save", "future");
+      TestCase("Checkpoint", "future");
+      TestCase("Save", "refused");
+      TestCase("Checkpoint", "overdue")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UndeleteRestoresAutomaticExpiry(kind: string, scenario: string) =
+        let host = ExpiryInterruptionHost(referenceTypeOf kind, 3.0f, 5.0f, 30.0f)
+
+        ActorTestHarness.withActorContext host.GrainFactory (fun () ->
+            task {
+                do! host.DeliverCreated()
+                let original = host.ExpiryReminder.Value
+
+                if scenario <> "future" then
+                    host.MakeExpiryDue()
+
+                host.Restart()
+                let! deleted = deleteReference host
+                Assert.That(Result.isOk deleted, Is.True)
+
+                if scenario = "skipped" || scenario = "refused" then
+                    let! skipped = host.DeliverExpiry()
+                    Assert.That(Result.isOk skipped && host.ExpiryReminder.IsNone, Is.True)
+
+                host.Restart()
+                let storage = host.ExpiryReminderStorage
+
+                if scenario = "refused" then
+                    storage.BeforeCommit <- fun _ -> raise (TimeoutException "replacement refused")
+
+                    try
+                        let! failed = restoreReference host
+                        Assert.That(Result.isError failed, Is.True)
+                    with :? TimeoutException ->
+                        ()
+
+                    storage.BeforeCommit <- ignore
+                    let! stillDeleted = host.Reference.IsDeleted "check"
+                    Assert.That(stillDeleted, Is.True)
+
+                let writes = storage.Writes
+                let before = host.Operations.Split(", ", StringSplitOptions.RemoveEmptyEntries).Length
+                let start = getCurrentInstant ()
+                let! restored = restoreReference host
+                let finish = getCurrentInstant ()
+                Assert.That(Result.isOk restored, Is.True)
+                let calls = host.Operations.Split(", ") |> Array.skip before
+                let count name = calls |> Array.filter ((=) name) |> Array.length
+                Assert.That(count "Repository.Get", Is.EqualTo 1, host.Operations)
+                Assert.That(count "Reminder.Get", Is.EqualTo 1, host.Operations)
+                host.Restart()
+                Assert.That(host.ExpiryReminder.IsSome, Is.True)
+                let expiry = host.ExpiryReminder.Value
+
+                if scenario = "future" then
+                    Assert.That(expiry.ReminderTime, Is.EqualTo original.ReminderTime)
+                    Assert.That(storage.Writes, Is.EqualTo writes)
+                else
+                    let period = NodaTime.Duration.FromDays(if kind = "Save" then 3.0 else 5.0)
+                    Assert.That(expiry.ReminderTime, Is.InRange(start.Plus period, finish.Plus period))
+                    Assert.That(storage.Writes, Is.EqualTo(writes + 1))
+
+                let! _ = host.DeliverExpiry()
+                Assert.That(host.RootPresent && host.ReferenceStored && host.ExpiryReminder.IsSome, Is.True)
+                host.MakeExpiryDue()
+                host.Restart()
+                let! expired = host.DeliverExpiry()
+                Assert.That(Result.isOk expired, Is.True)
+                assertFinished host
+            })
+
+    /// A rejected first expiry write must not leave a restored Save dependent on a later Created replay.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UndeleteDoesNotTrustUnstoredCreationExpiry() =
+        let host = ExpiryInterruptionHost(ReferenceType.Save, 3.0f, 5.0f, 30.0f)
+
+        ActorTestHarness.withActorContext host.GrainFactory (fun () ->
+            task {
+                let storage = host.ExpiryReminderStorage
+                storage.BeforeCommit <- fun _ -> raise (TimeoutException "initial expiry refused")
+
+                try
+                    do! host.Reference.EnsureAutomaticPhysicalDeletionReminderAsync "first"
+                    Assert.Fail("The first write should have failed.")
+                with :? TimeoutException ->
+                    ()
+
+                storage.BeforeCommit <- ignore
+                Assert.That(host.ExpiryReminder.IsNone, Is.True)
+                let! deleted = deleteReference host
+                Assert.That(Result.isOk deleted, Is.True)
+                let! restored = restoreReference host
+                Assert.That(Result.isOk restored, Is.True)
+                host.Restart()
+                Assert.That(host.ExpiryReminder.IsSome, Is.True)
             })
 
     /// Failures 23, 24 and 27: a logical delete times out, the server restarts and reads the record without it, and the

@@ -6250,9 +6250,42 @@ type BranchDeleteReferenceCascadeTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                     failwith $"Unexpected exact relationship call {methodInfo.Name}.")
 
-            let reminderGrain =
+            /// These Saves still have their original future expiry when the Branch restores them.
+            let reminderGrain (reminderId: Guid) =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
+                    | "Get" ->
+                        let reference, _ =
+                            references
+                            |> List.find (fun (dto, _) -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId dto.ReferenceId = reminderId)
+
+                        let state: Grace.Types.Reference.PhysicalDeletionReminderState =
+                            {
+                                RepositoryId = repositoryId
+                                BranchId = reference.BranchId
+                                DirectoryVersionId = reference.DirectoryId
+                                Sha256Hash = reference.Sha256Hash
+                                Blake3Hash = reference.Blake3Hash
+                                DeleteReason = "Save expiry"
+                                CorrelationId = "save"
+                            }
+
+                        let actorId = GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(reference.ReferenceId))
+
+                        let expiry =
+                            Grace.Types.Reminder.ReminderDto.CreateWithId
+                                reminderId
+                                Grace.Actors.Constants.ActorName.Reference
+                                $"{actorId}"
+                                ownerId
+                                organizationId
+                                repositoryId
+                                Grace.Types.Common.ReminderTypes.PhysicalDeletion
+                                (Grace.Shared.Utilities.getFutureInstant (Duration.FromDays 3.0))
+                                (Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion state)
+                                "save"
+
+                        box (Task.FromResult expiry)
                     | "Create" ->
                         lock gate (fun () -> reminders.Add(unbox<Grace.Types.Reminder.ReminderDto> arguments[0]))
                         box Task.CompletedTask
@@ -6329,7 +6362,7 @@ type BranchDeleteReferenceCascadeTests() =
                         box (activateReference (unbox<Guid> key))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
                         let grainId = GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
-                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns grainId reminderGrain)
+                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns grainId (reminderGrain (unbox<Guid> key)))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
                         let grainId = GrainId.Create(GrainType.Create("repository"), GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
                         box (ActorTestHarness.turnGated<IGatedRepositoryActor> repositoryTurns grainId repositoryGrain)

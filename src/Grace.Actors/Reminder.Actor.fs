@@ -136,7 +136,7 @@ module Reminder =
 
         let log = loggerFactory.CreateLogger("Reminder.Actor")
 
-        /// True after a deferral or UploadSession replacement of unknown outcome, until a reload succeeds. Storage
+        /// True after a deferral or expiry write of unknown outcome, until a reload succeeds. Storage
         /// may have committed that write without its reply, so this activation's ETag may be stale.
         let mutable persistedStateIsUncertain = false
 
@@ -281,7 +281,10 @@ module Reminder =
                                 task {
                                     do! this.EnsurePersistedStateIsCurrentAsync()
                                     // Expiry retries overwrite the same id. A lost reply leaves its ETag stale.
-                                    persistedStateIsUncertain <- reminder.ActorName = ActorName.UploadSession
+                                    persistedStateIsUncertain <-
+                                        reminder.ActorName = ActorName.UploadSession
+                                        || reminder.ActorName = ActorName.Reference
+
                                     let! saved = persistCreateWith (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
                                     persistedStateIsUncertain <- false
                                     return saved
@@ -301,7 +304,17 @@ module Reminder =
                         task {
                             do! this.EnsurePersistedStateIsCurrentAsync()
 
-                            return! persistGetOrAddWith reminderState.RecordExists (fun () -> reminderState.WriteStateAsync()) reminderState.State reminder
+                            // A rejected first write leaves the requested expiry in memory. Undelete must see
+                            // the saved Reminder, including when storage committed but lost its reply.
+                            let write () =
+                                task {
+                                    persistedStateIsUncertain <- reminder.ActorName = ActorName.Reference
+                                    do! reminderState.WriteStateAsync()
+                                    persistedStateIsUncertain <- false
+                                }
+                                :> Task
+
+                            return! persistGetOrAddWith reminderState.RecordExists write reminderState.State reminder
                         }),
                     reminder,
                     correlationId
