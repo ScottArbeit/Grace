@@ -22,8 +22,8 @@ type internal DeletableResource =
         Kind: string
         /// The Orleans storage state name of its event record.
         StateName: string
-        /// The field of its Created event that holds its ID.
-        CreatedIdField: string
+        /// The path to the ID within the first stored event.
+        FirstEventIdPath: string
         /// The property of its DTO that holds its ID.
         DtoIdField: string
         /// The actor name its physical-deletion reminder carries.
@@ -98,7 +98,7 @@ type PhysicalDeletionAspireTests() =
         {
             Kind = "owner"
             StateName = StateName.Owner
-            CreatedIdField = "ownerId"
+            FirstEventIdPath = "created.ownerId"
             DtoIdField = "OwnerId"
             ActorName = ActorName.Owner
             Create =
@@ -140,7 +140,7 @@ type PhysicalDeletionAspireTests() =
         {
             Kind = "organization"
             StateName = StateName.Organization
-            CreatedIdField = "organizationId"
+            FirstEventIdPath = "created.organizationId"
             DtoIdField = "OrganizationId"
             ActorName = ActorName.Organization
             Create =
@@ -186,7 +186,7 @@ type PhysicalDeletionAspireTests() =
         {
             Kind = "repository"
             StateName = StateName.Repository
-            CreatedIdField = "repositoryId"
+            FirstEventIdPath = "initialized.repositoryId"
             DtoIdField = "RepositoryId"
             ActorName = ActorName.Repository
             Create =
@@ -304,9 +304,7 @@ type PhysicalDeletionAspireTests() =
     /// Counts the events in each stored record of the resource. A cleared record has no events, so it isn't listed. A
     /// permanently deleted repository keeps a small record of three (#1319).
     let eventCountsAsync (state: TestHostState) (resource: DeletableResource) (id: string) =
-        QueryDefinition(
-            $"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.{resource.CreatedIdField} = @id"
-        )
+        QueryDefinition($"SELECT VALUE ARRAY_LENGTH(c.State) FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.{resource.FirstEventIdPath} = @id")
             .WithParameter("@grainType", resource.StateName)
             .WithParameter("@id", id)
         |> fun query -> (queryAsync state query: Task<int list>)

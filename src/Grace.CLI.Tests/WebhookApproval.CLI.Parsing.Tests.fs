@@ -155,6 +155,15 @@ module WebhookApprovalCommandParsingTests =
 
         assertParses args
 
+        if verb = "create" || verb = "update" then
+            let timed = Array.append args [| "--timeout-seconds"; "60" |]
+            assertParses timed
+            let valid = withIds timed
+            assertDoesNotParse (Array.append valid [| "--on-timeout"; "Reject" |])
+            assertDoesNotParse (Array.append valid [| "--notification-url"; "https://example.test/notify" |])
+            assertDoesNotParse (Array.append valid [| "--allow-unsafe-local-development" |])
+            assertDoesNotParse (Array.append valid [| "--acknowledge-unsafe-local-development" |])
+
     /// Verifies that approval request command parses required verbs.
     [<TestCase("list")>]
     [<TestCase("show")>]

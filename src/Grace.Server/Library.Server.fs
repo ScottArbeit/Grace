@@ -93,15 +93,15 @@ module Library =
                             diagnoseContentSizeWith
                                 (fun token ->
                                     task {
-                                        let! repository =
-                                            (repositoryActor.Get correlationId)
-                                                .WaitAsync(token)
+                                        let! repository = (repositoryActor.Get correlationId).WaitAsync(token)
 
-                                        if repository.RepositoryId <> scope.RepositoryId
-                                           || repository.OwnerId <> scope.OwnerId
-                                           || repository.OrganizationId <> scope.OrganizationId
-                                           || repository.UpdatedAt.IsNone
-                                           || repository.DeletedAt.IsSome then
+                                        if
+                                            repository.RepositoryId <> scope.RepositoryId
+                                            || repository.OwnerId <> scope.OwnerId
+                                            || repository.OrganizationId <> scope.OrganizationId
+                                            || repository.UpdatedAt.IsNone
+                                            || repository.DeletedAt.IsSome
+                                        then
                                             raise (InvalidDataException "Repository is missing, deleted or outside the requested scope.")
                                     })
                                 (fun token ->
@@ -177,8 +177,7 @@ module Library =
 
         graceError.Properties.Add("ReasonCode", reasonCode)
 
-        context
-        |> Services.returnResult StatusCodes.Status410Gone graceError
+        context |> Services.returnResult StatusCodes.Status410Gone graceError
 
     /// Answers a write the repository Library actor refused. The actor re-checks LibraryWrite inside its turn; a check
     /// that could not run comes back with the unavailable message and is a retryable 503, not a permission error.
@@ -203,12 +202,8 @@ module Library =
         {
             OwnerId = ids.OwnerId
             OrganizationId = ids.OrganizationId
-            Principals =
-                PrincipalMapper.getPrincipals context.User
-                |> List.toArray
-            EffectiveClaims =
-                PrincipalMapper.getEffectiveClaims context.User
-                |> Set.toArray
+            Principals = PrincipalMapper.getPrincipals context.User |> List.toArray
+            EffectiveClaims = PrincipalMapper.getEffectiveClaims context.User |> Set.toArray
         }
 
     /// Computes stable catalog-operation identity independently from the resulting catalog version.
@@ -233,9 +228,7 @@ module Library =
             pathsEqual normalizedPath normalizedRoot
             || normalizedPath.StartsWith(normalizedRoot + "/", StringComparison.OrdinalIgnoreCase)
 
-        directoryVersion.RelativePath
-        |> string
-        |> ownsPath
+        directoryVersion.RelativePath |> string |> ownsPath
         || directoryVersion.Files
            |> Seq.exists (fun file -> file.RelativePath |> string |> ownsPath)
 
@@ -252,9 +245,7 @@ module Library =
 
                 references
                 |> Seq.filter (fun reference -> reference.DeletedAt.IsNone)
-                |> Seq.iter (fun reference ->
-                    directoryVersionIds.Add reference.DirectoryId
-                    |> ignore)
+                |> Seq.iter (fun reference -> directoryVersionIds.Add reference.DirectoryId |> ignore)
 
             let mutable occupied = false
 
@@ -279,9 +270,7 @@ module Library =
                 let ids = Services.getGraceIds context
                 let correlationId = Services.getCorrelationId context
 
-                let! catalog =
-                    (libraryActor ids.RepositoryId correlationId)
-                        .GetCatalog(correlationId)
+                let! catalog = (libraryActor ids.RepositoryId correlationId).GetCatalog(correlationId)
 
                 return! ok context catalog
             }
@@ -293,9 +282,7 @@ module Library =
                 let ids = Services.getGraceIds context
                 let correlationId = Services.getCorrelationId context
 
-                let! catalog =
-                    (libraryActor ids.RepositoryId correlationId)
-                        .GetCatalog(correlationId)
+                let! catalog = (libraryActor ids.RepositoryId correlationId).GetCatalog(correlationId)
 
                 return!
                     ok
@@ -340,24 +327,21 @@ module Library =
 
                 let requestHash = catalogRequestHash ids.RepositoryId add expectedVersion path operationId
 
-                match! (libraryActor ids.RepositoryId correlationId)
-                           .ChangeCatalog
-                           add
-                           expectedVersion
-                           path
-                           operationId
-                           requestHash
-                           (principalId context)
-                           (writeAuthorization context)
-                           outgoingSystemEmpty
-                           correlationId
-                    with
+                match!
+                    (libraryActor ids.RepositoryId correlationId).ChangeCatalog
+                        add
+                        expectedVersion
+                        path
+                        operationId
+                        requestHash
+                        (principalId context)
+                        (writeAuthorization context)
+                        outgoingSystemEmpty
+                        correlationId
+                with
                 | Ok result ->
                     let clients () =
-                        context
-                            .RequestServices
-                            .GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>()
-                            .Clients
+                        context.RequestServices.GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>().Clients
 
                     do! Notification.notifyLibraryCatalogChanged clients ids.RepositoryId result.Outcome
                     return! ok context result
@@ -365,7 +349,14 @@ module Library =
             }
 
     /// Adds one exact-version Library root.
-    let AddLibrary: HttpHandler = changeLibrary true
+    let AddLibrary: HttpHandler =
+        fun next context ->
+            task {
+                try
+                    return! changeLibrary true next context
+                with :? Grace.Actors.Services.QueryUnavailableException as ex ->
+                    return! error StatusCodes.Status503ServiceUnavailable context ex.Message
+            }
 
     /// Removes one exact-version Library root.
     let RemoveLibrary: HttpHandler = changeLibrary false
@@ -378,10 +369,12 @@ module Library =
                 let correlationId = Services.getCorrelationId context
                 let! parameters = context.BindJsonAsync<PrepareLibraryContentParameters>()
 
-                if parameters.OperationId = Guid.Empty
-                   || not (isLowercaseHash parameters.Blake3Hash)
-                   || not (isLowercaseHash parameters.Sha256Hash)
-                   || parameters.Size <= 0L then
+                if
+                    parameters.OperationId = Guid.Empty
+                    || not (isLowercaseHash parameters.Blake3Hash)
+                    || not (isLowercaseHash parameters.Sha256Hash)
+                    || parameters.Size <= 0L
+                then
                     return! error StatusCodes.Status400BadRequest context "OperationId, lowercase hashes, and a positive size are required."
                 else
                     let uploadSessionId = Grace.Actors.LibraryDecision.deterministicGuid ids.RepositoryId parameters.OperationId "upload-session"
@@ -407,11 +400,7 @@ module Library =
                                 Some { OperationId = parameters.OperationId; PrincipalId = principalId context; ExpectedSha256 = parameters.Sha256Hash }
                         }
 
-                    let! prepared =
-                        (libraryActor ids.RepositoryId correlationId)
-                            .PrepareContent
-                            start
-                            correlationId
+                    let! prepared = (libraryActor ids.RepositoryId correlationId).PrepareContent start correlationId
 
                     match prepared with
                     | Ok upload ->
@@ -438,17 +427,11 @@ module Library =
 
                 match validateChangeShape parameters with
                 | Error message -> return! error StatusCodes.Status400BadRequest context message
-                | Ok () ->
+                | Ok() ->
                     let command = toChangeCommand ids.RepositoryId parameters
                     let correlationId = Services.getCorrelationId context
 
-                    match! (libraryActor ids.RepositoryId correlationId)
-                               .Submit
-                               command
-                               (principalId context)
-                               (writeAuthorization context)
-                               correlationId
-                        with
+                    match! (libraryActor ids.RepositoryId correlationId).Submit command (principalId context) (writeAuthorization context) correlationId with
                     | Ok receipt -> return! ok context receipt
                     | Error reason -> return! refusal context reason
             }
@@ -475,11 +458,7 @@ module Library =
                 else
                     let correlationId = Services.getCorrelationId context
 
-                    let! page =
-                        (libraryActor ids.RepositoryId correlationId)
-                            .StartBootstrap
-                            parameters.PageSize
-                            correlationId
+                    let! page = (libraryActor ids.RepositoryId correlationId).StartBootstrap parameters.PageSize correlationId
 
                     return! ok context page
             }
@@ -496,13 +475,13 @@ module Library =
                 else
                     let correlationId = Services.getCorrelationId context
 
-                    match! (libraryActor ids.RepositoryId correlationId)
-                               .ContinueBootstrap
-                               parameters.BootstrapId
-                               parameters.PageToken
-                               parameters.PageSize
-                               correlationId
-                        with
+                    match!
+                        (libraryActor ids.RepositoryId correlationId).ContinueBootstrap
+                            parameters.BootstrapId
+                            parameters.PageToken
+                            parameters.PageSize
+                            correlationId
+                    with
                     | Some page -> return! ok context page
                     | None -> return! error StatusCodes.Status410Gone context "The bootstrap page token is invalid or expired."
             }
@@ -519,12 +498,7 @@ module Library =
                 else
                     let correlationId = Services.getCorrelationId context
 
-                    match! (libraryActor ids.RepositoryId correlationId)
-                               .GetChanges
-                               parameters.AfterCursor
-                               parameters.PageSize
-                               correlationId
-                        with
+                    match! (libraryActor ids.RepositoryId correlationId).GetChanges parameters.AfterCursor parameters.PageSize correlationId with
                     | Ok page -> return! ok context page
                     | Error message -> return! error StatusCodes.Status400BadRequest context message
             }
@@ -547,9 +521,7 @@ module Library =
                     ->
                     match! actor.GetContentLocation parameters.ContentVersionId correlationId with
                     | Some location ->
-                        let expiresAt =
-                            SystemClock.Instance.GetCurrentInstant()
-                            + Duration.FromSeconds 60L
+                        let expiresAt = SystemClock.Instance.GetCurrentInstant() + Duration.FromSeconds 60L
 
                         let token =
                             Grace.Actors.LibraryTokens.contentRead
@@ -573,7 +545,7 @@ module Library =
 
                 match Grace.Actors.LibraryTokens.tryContentRead (service<byte array> context) (now.ToUnixTimeSeconds()) token with
                 | None -> return! Services.result404NotFound context
-                | Some (repositoryId, itemId, contentVersionId, contentRevision) ->
+                | Some(repositoryId, itemId, contentVersionId, contentRevision) ->
                     let correlationId = Services.getCorrelationId context
                     let actor = libraryActor repositoryId correlationId
                     let! accepted = actor.GetAcceptedChange contentRevision correlationId
@@ -607,21 +579,16 @@ module Library =
                                 fileVersion
                                 correlationId
                                 context.RequestAborted
-                            with
+                        with
                         | Error _ -> return! Services.result404NotFound context
                         | Ok bytes ->
                             context.Response.ContentLength <- int64 bytes.Length
                             context.Response.Headers.ETag <- $"\"{location.Content.Blake3Hash}\""
-                            context.Response.Headers[ "X-Content-BLAKE3" ] <- location.Content.Blake3Hash
-                            context.Response.Headers[ "X-Content-SHA256" ] <- location.Content.Sha256Hash
+                            context.Response.Headers["X-Content-BLAKE3"] <- location.Content.Blake3Hash
+                            context.Response.Headers["X-Content-SHA256"] <- location.Content.Sha256Hash
                             context.Response.ContentType <- "application/octet-stream"
 
-                            do!
-                                context
-                                    .Response
-                                    .Body
-                                    .WriteAsync(bytes, context.RequestAborted)
-                                    .AsTask()
+                            do! context.Response.Body.WriteAsync(bytes, context.RequestAborted).AsTask()
 
                             return Some context
                     | _ -> return! Services.result404NotFound context

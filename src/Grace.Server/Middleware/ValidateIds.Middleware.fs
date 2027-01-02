@@ -329,7 +329,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                     //logToConsole
                     //    $"********About to call next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
 
-                    let nextTask = next.Invoke(context)
+                    do! next.Invoke(context)
 
                     //logToConsole
                     //    $"********After call to next.Invoke(context) in ValidateIds.Middleware.fs. CorrelationId: {correlationId}. Path: {context.Request.Path}; RepositoryId: {graceIds.RepositoryId}."
@@ -347,23 +347,32 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                             "{CurrentInstant}: Path: {path}; Elapsed: {elapsed}ms; Status code: {statusCode}; graceIds: {graceIds}",
                             getCurrentInstantExtended (),
                             context.Request.Path,
-                            duration_ms,
+                            getDurationRightAligned_ms startTime,
                             context.Response.StatusCode,
                             serialize graceIds
                         )
 #endif
-                    do! nextTask
             with ex ->
-                log.LogError(
-                    ex,
-                    // Everything after this middleware can throw here, so the text names no one component.
-                    "{CurrentInstant}: An unhandled exception occurred while handling the request.",
-                    getCurrentInstantExtended ()
-                )
+                // Use only the registered route template. An unmatched request can contain arbitrary path text.
+                let route = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) String.Empty
 
-                context.Response.StatusCode <- 500
+                if String.IsNullOrEmpty route then
+                    log.LogError(ex, "{CurrentInstant}: An unhandled exception occurred while handling the request.", getCurrentInstantExtended ())
+                else
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: An unhandled exception occurred while handling the request. Route: {Route}. CorrelationId: {CorrelationId}",
+                        getCurrentInstantExtended (),
+                        route,
+                        correlationForLog (getCorrelationId context)
+                    )
 
-                do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred while handling the request.")
+                // Let the server interrupt a partial response without masking the handler's exception.
+                if context.Response.HasStarted then
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+                else
+                    context.Response.StatusCode <- 500
+                    do! context.Response.WriteAsync($"{getCurrentInstantExtended ()}: An unhandled exception occurred while handling the request.")
 
         }
         :> Task

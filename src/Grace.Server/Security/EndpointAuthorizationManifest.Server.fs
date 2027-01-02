@@ -294,18 +294,14 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/isEmpty" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/setAllowsLargeFiles" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setAnonymousAccess" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setCheckpointDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setConflictResolutionPolicy" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setDefaultServerApiVersion" Authenticated
             endpoint "POST" "/repository/setDescription" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDiffCacheDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setDirectoryVersionCacheDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setLogicalDeleteDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setName" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setRecordSaves" Authenticated
             endpoint "POST" "/repository/setSaveDays" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setStatus" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setVisibility" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/undelete" (Authorized(RepositoryAdmin, Repository))
             |> openWhenRepositoryDeleted

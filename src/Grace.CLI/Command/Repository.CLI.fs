@@ -120,28 +120,6 @@ module Repository =
             ))
                 .AcceptOnlyFromAmong(RepositoryType.Names)
 
-        let status =
-            (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(RepositoryStatus.Names)
-
-        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
-        let recordSaves =
-            new Option<Nullable<bool>>(
-                OptionName.RecordSaves,
-                Required = true,
-                Description = "True to record all saves; false to turn it off.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
-        let defaultServerApiVersion =
-            (new Option<String>(
-                OptionName.DefaultServerApiVersion,
-                Required = true,
-                Description = "The default version of the server API that clients should use when accessing this repository.",
-                Arity = ArgumentArity.ExactlyOne
-            ))
-                .AcceptOnlyFromAmong(ServerApiVersions.Names)
-
         let saveDays =
             new Option<single>(
                 OptionName.SaveDays,
@@ -225,15 +203,6 @@ module Repository =
                 Required = false,
                 Description = "Include deleted branches in the result.",
                 DefaultValueFactory = (fun _ -> false)
-            )
-
-        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
-        let anonymousAccess =
-            new Option<Nullable<bool>>(
-                OptionName.AnonymousAccess,
-                Required = true,
-                Description = "The anonymous access setting to store for the Repository. Permission checks ignore this setting.",
-                Arity = ArgumentArity.ExactlyOne
             )
 
         // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
@@ -564,6 +533,8 @@ module Repository =
                                 CorrelationId = parameters.CorrelationId
                             )
 
+                        // The initial Promotion and automatic child Branch Rebases allow init. Any other stored Reference
+                        // blocks it. Uploading DirectoryVersions without creating a Reference leaves init retryable.
                         let! repositoryIsEmpty = environment.IsRepositoryEmpty isEmptyParameters
 
                         match checkInitResponse parameters.CorrelationId repositoryIsEmpty with
@@ -572,6 +543,18 @@ module Repository =
                             match Current().ObjectStorageProvider with
                             | AzureBlobStorage ->
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
+
+                                let! libraries =
+                                    getCurrentLibraries
+                                        parameters.OwnerId
+                                        parameters.OwnerName
+                                        parameters.OrganizationId
+                                        parameters.OrganizationName
+                                        parameters.RepositoryId
+                                        parameters.RepositoryName
+                                        parameters.CorrelationId
+
+                                use _policy = beginLibraryPolicy libraries
 
                                 match parseResult |> hasOutput with
                                 | showProgress ->
@@ -925,14 +908,6 @@ module Repository =
 
                                     return Ok(GraceReturnValue.Create output (parseResult |> getCorrelationId))
                             | provider -> return Error(GraceError.Create (unsupportedStorageMessage provider) (getCorrelationId parseResult))
-                    // Take functionality from grace maint update... most of it is already there.
-                    // We need to double-check that we have the correct owner/organization/repository because we're
-                    //   going to be uploading files to object storage placed in containers named after the owner/organization/repository.
-                    // Test on small, medium, and large repositories.
-                    // Test on repositories with multiple branches - should fail.
-                    // Test on repositories with only initial branch and no references - should succeed.
-                    // Test on repositories with only initial branch and references - should fail.
-                    // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
             with
@@ -1273,114 +1248,6 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
-    /// Repository.SetStatus subcommand definition
-    type SetStatus() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous set status action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task {
-                try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let parameters =
-                            Repository.SetRepositoryStatusParameters(
-                                OwnerId = graceIds.OwnerIdString,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                OrganizationName = graceIds.OrganizationName,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                RepositoryName = graceIds.RepositoryName,
-                                Status = parseResult.GetValue(Options.status),
-                                CorrelationId = getCorrelationId parseResult
-                            )
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                            let! response = Repository.SetStatus(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Repository.SetStatus(parameters)
-
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
-            }
-
-    /// Repository.SetRecordSaves subcommand definition
-    type SetRecordSaves() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous set record saves action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task {
-                try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let parameters =
-                            Repository.RecordSavesParameters(
-                                OwnerId = graceIds.OwnerIdString,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                OrganizationName = graceIds.OrganizationName,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                RepositoryName = graceIds.RepositoryName,
-                                RecordSaves = parseResult.GetValue(Options.recordSaves).Value,
-                                CorrelationId = getCorrelationId parseResult
-                            )
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                            let! response = Repository.SetRecordSaves(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Repository.SetRecordSaves(parameters)
-
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
-            }
-
     /// Repository.SetSaveDays subcommand definition
     type SetSaveDays() =
         inherit AsynchronousCommandLineAction()
@@ -1639,62 +1506,6 @@ module Repository =
                                         })
                             else
                                 Repository.SetLogicalDeleteDays(parameters)
-
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
-            }
-
-    // Set-DefaultServerApiVersion subcommand
-    /// Repository.SetDefaultServerApiVersion subcommand definition
-    type SetDefaultServerApiVersion() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous set default server api version action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task {
-                try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let parameters =
-                            Repository.SetDefaultServerApiVersionParameters(
-                                OwnerId = graceIds.OwnerIdString,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                OrganizationName = graceIds.OrganizationName,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                RepositoryName = graceIds.RepositoryName,
-                                CorrelationId = getCorrelationId parseResult,
-                                DefaultServerApiVersion = parseResult.GetValue(Options.defaultServerApiVersion)
-                            )
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                            let! response = Repository.SetDefaultServerApiVersion(parameters)
-
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Repository.SetDefaultServerApiVersion(parameters)
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
@@ -1977,59 +1788,6 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
-    /// Repository.SetAnonymousAccess subcommand definition
-    type SetAnonymousAccess() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous set anonymous access action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task {
-                try
-                    if parseResult |> verbose then
-                        printParseResult parseResult
-
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let parameters =
-                            Repository.SetAnonymousAccessParameters(
-                                OwnerId = graceIds.OwnerIdString,
-                                OwnerName = graceIds.OwnerName,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                OrganizationName = graceIds.OrganizationName,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                RepositoryName = graceIds.RepositoryName,
-                                AnonymousAccess = parseResult.GetValue(Options.anonymousAccess).Value,
-                                CorrelationId = getCorrelationId parseResult
-                            )
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Setting anonymous access.[/]")
-                                            let! response = Repository.SetAnonymousAccess(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Repository.SetAnonymousAccess(parameters)
-
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
-            }
-
     /// Repository.SetAllowsLargeFiles subcommand definition
     type SetAllowsLargeFiles() =
         inherit AsynchronousCommandLineAction()
@@ -2165,22 +1923,6 @@ module Repository =
         setVisibilityCommand.Action <- new SetVisibility()
         repositoryCommand.Subcommands.Add(setVisibilityCommand)
 
-        let setStatusCommand =
-            new Command("set-status", Description = "Sets the status of the repository.")
-            |> addOption Options.status
-            |> addCommonOptions
-
-        setStatusCommand.Action <- new SetStatus()
-        repositoryCommand.Subcommands.Add(setStatusCommand)
-
-        let setAnonymousAccessCommand =
-            new Command("set-anonymous-access", Description = "Stores the Repository's anonymous access setting. Permission checks ignore this setting.")
-            |> addOption Options.anonymousAccess
-            |> addCommonOptions
-
-        setAnonymousAccessCommand.Action <- new SetAnonymousAccess()
-        repositoryCommand.Subcommands.Add(setAnonymousAccessCommand)
-
         let setAllowsLargeFilesCommand =
             new Command("set-allows-large-files", Description = "Sets the large files status of the repository.")
             |> addOption Options.allowsLargeFiles
@@ -2188,25 +1930,6 @@ module Repository =
 
         setAllowsLargeFilesCommand.Action <- new SetAllowsLargeFiles()
         repositoryCommand.Subcommands.Add(setAllowsLargeFilesCommand)
-
-        let setRecordSavesCommand =
-            new Command("set-record-saves", Description = "Sets whether the repository defaults to recording every save.")
-            |> addOption Options.recordSaves
-            |> addCommonOptions
-
-        setRecordSavesCommand.Action <- new SetRecordSaves()
-        repositoryCommand.Subcommands.Add(setRecordSavesCommand)
-
-        let setDefaultServerApiVersionCommand =
-            new Command(
-                "set-default-server-api-version",
-                Description = "Sets the default server API version for clients to use when accessing this repository."
-            )
-            |> addOption Options.defaultServerApiVersion
-            |> addCommonOptions
-
-        setDefaultServerApiVersionCommand.Action <- new SetDefaultServerApiVersion()
-        repositoryCommand.Subcommands.Add(setDefaultServerApiVersionCommand)
 
         let setSaveDaysCommand =
             new Command("set-save-days", Description = "Sets the number of days to keep saves in the repository.")

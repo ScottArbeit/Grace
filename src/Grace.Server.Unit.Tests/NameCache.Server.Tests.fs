@@ -309,7 +309,7 @@ type NameCacheScopeTests() =
             priorOwnerId
             priorOrganizationId
             priorName
-            (Grace.Types.Repository.RepositoryEventType.Created(
+            (Grace.Types.Repository.RepositoryEventType.Initialized(
                 createdName,
                 Guid.NewGuid(),
                 createdOwnerId,
@@ -373,7 +373,7 @@ type NameCacheScopeTests() =
             [
                 {
                     Event =
-                        Grace.Types.Repository.RepositoryEventType.Created(
+                        Grace.Types.Repository.RepositoryEventType.Initialized(
                             "Before",
                             Guid.NewGuid(),
                             Guid.NewGuid(),
@@ -444,7 +444,7 @@ type StoredNameTests() =
                         [|
                             {
                                 Event =
-                                    Grace.Types.Repository.RepositoryEventType.Created(
+                                    Grace.Types.Repository.RepositoryEventType.Initialized(
                                         created,
                                         id,
                                         ownerId,
@@ -674,7 +674,7 @@ type FailedRenameTests() =
             [
                 {
                     Event =
-                        Grace.Types.Repository.RepositoryEventType.Created(
+                        Grace.Types.Repository.RepositoryEventType.Initialized(
                             "Original",
                             repositoryId,
                             ownerId,

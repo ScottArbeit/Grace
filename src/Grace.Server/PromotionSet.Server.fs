@@ -113,6 +113,16 @@ module PromotionSet =
         else
             canObservePromotionSet context promotionSet
 
+    /// Review, Queue and WorkItem treat missing, out-of-scope and hidden PromotionSets alike.
+    let internal observableRequestedPromotionSet context repositoryId (promotionSet: PromotionSetDto) =
+        task {
+            if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                return Option.None
+            else
+                let! visible = canObserveRequestedPromotionSet context repositoryId promotionSet
+                return if visible then Some promotionSet else Option.None
+        }
+
     /// Builds the stable route-equivalent missing DTO for unused and hidden private PromotionSet ids.
     let internal missingPromotionSetDtoForRoute () = PromotionSetDto.Default
 
@@ -264,9 +274,6 @@ module PromotionSet =
             | ApprovalRequestStatus.Pending -> policySummary PromotionSetApprovalState.Pending (Some "Approval is required before apply can continue.")
             | ApprovalRequestStatus.Approved -> policySummary PromotionSetApprovalState.Approved Option.None
             | ApprovalRequestStatus.Rejected -> policySummary PromotionSetApprovalState.Rejected (Some "Approval request was rejected.")
-            | ApprovalRequestStatus.Expired -> policySummary PromotionSetApprovalState.Expired (Some "Approval request is expired.")
-            | ApprovalRequestStatus.Cancelled -> policySummary PromotionSetApprovalState.Stale (Some "Approval request was cancelled.")
-            | ApprovalRequestStatus.Superseded -> policySummary PromotionSetApprovalState.Stale (Some "Approval request was superseded.")
 
     /// Implements multiple policies approval summary for the server request pipeline.
     let private multiplePoliciesApprovalSummary (promotionSet: PromotionSetDto) =

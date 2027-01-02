@@ -24,8 +24,6 @@ from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
 from grace_sdk._generated.openapi.models.approval_policy_status import ApprovalPolicyStatus
 from grace_sdk._generated.openapi.models.approval_scope import ApprovalScope
-from grace_sdk._generated.openapi.models.approval_timeout_action import ApprovalTimeoutAction
-from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -41,14 +39,12 @@ class ApprovalPolicy(BaseModel):
     subject: Optional[StrictStr] = Field(default=None, alias="Subject")
     scope: Optional[ApprovalScope] = Field(default=None, alias="Scope")
     required_responder: Optional[StrictStr] = Field(default=None, alias="RequiredResponder")
-    notification_url: Optional[ScopedOutboundUrl] = Field(default=None, alias="NotificationUrl")
     timeout_seconds: Optional[StrictInt] = Field(default=None, alias="TimeoutSeconds")
-    on_timeout: Optional[ApprovalTimeoutAction] = Field(default=None, alias="OnTimeout")
     status: Optional[ApprovalPolicyStatus] = Field(default=None, alias="Status")
     created_by: Optional[StrictStr] = Field(default=None, alias="CreatedBy")
     created_at: Optional[datetime] = Field(default=None, alias="CreatedAt")
     updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
-    __properties: ClassVar[List[str]] = ["Class", "ApprovalPolicyId", "Version", "Name", "Subject", "Scope", "RequiredResponder", "NotificationUrl", "TimeoutSeconds", "OnTimeout", "Status", "CreatedBy", "CreatedAt", "UpdatedAt"]
+    __properties: ClassVar[List[str]] = ["Class", "ApprovalPolicyId", "Version", "Name", "Subject", "Scope", "RequiredResponder", "TimeoutSeconds", "Status", "CreatedBy", "CreatedAt", "UpdatedAt"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -92,9 +88,6 @@ class ApprovalPolicy(BaseModel):
         # override the default output from pydantic by calling `to_dict()` of scope
         if self.scope:
             _dict['Scope'] = self.scope.to_dict()
-        # override the default output from pydantic by calling `to_dict()` of notification_url
-        if self.notification_url:
-            _dict['NotificationUrl'] = self.notification_url.to_dict()
         return _dict
 
     @classmethod
@@ -114,9 +107,7 @@ class ApprovalPolicy(BaseModel):
             "Subject": obj.get("Subject"),
             "Scope": ApprovalScope.from_dict(obj["Scope"]) if obj.get("Scope") is not None else None,
             "RequiredResponder": obj.get("RequiredResponder"),
-            "NotificationUrl": ScopedOutboundUrl.from_dict(obj["NotificationUrl"]) if obj.get("NotificationUrl") is not None else None,
             "TimeoutSeconds": obj.get("TimeoutSeconds"),
-            "OnTimeout": obj.get("OnTimeout"),
             "Status": obj.get("Status"),
             "CreatedBy": obj.get("CreatedBy"),
             "CreatedAt": obj.get("CreatedAt"),

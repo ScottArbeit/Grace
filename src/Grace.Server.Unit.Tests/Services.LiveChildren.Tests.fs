@@ -51,12 +51,12 @@ module private ChildList =
                 let state = stored.RootElement.GetProperty("State")
 
                 if length = 3 then
-                    let deleted = state[ 1 ].GetProperty("Event")
-                    let restored = state[ 2 ].GetProperty("Event")
+                    let deleted = state[1].GetProperty("Event")
+                    let restored = state[2].GetProperty("Event")
                     TestContext.Out.WriteLine($"{typeof<'Event>.Name} stored {deleted.GetRawText()} and {restored.GetRawText()}")
 
                 let container =
-                    RecordingCosmosContainer (fun query ->
+                    RecordingCosmosContainer(fun query ->
                         let rows =
                             if included query state then
                                 [|
@@ -98,13 +98,7 @@ type LiveChildrenTests() =
         let created = event (Organization.Created(organizationId, "org", ownerId))
 
         ChildList.check<_, Services.OrganizationEventValue, Organization.OrganizationDto>
-            [|
-                created
-                deleted
-                restored
-                deleted
-                restored
-            |]
+            [| created; deleted; restored; deleted; restored |]
             length
             includeDeleted
             (Services.getOrganizations ownerId Int32.MaxValue)
@@ -118,16 +112,10 @@ type LiveChildrenTests() =
         let event kind : Repository.RepositoryEvent = { Event = kind; Metadata = EventMetadata.New "repository-list" "test" }
         let deleted = event (Repository.LogicalDeleted(false, "test"))
         let restored = event Repository.Undeleted
-        let created = event (Repository.Created("repo", repositoryId, ownerId, organizationId, ObjectStorageProvider.AzureBlobStorage))
+        let created = event (Repository.Initialized("repo", repositoryId, ownerId, organizationId, ObjectStorageProvider.AzureBlobStorage))
 
         ChildList.check<_, Services.RepositoryEventValue, Repository.RepositoryDto>
-            [|
-                created
-                deleted
-                restored
-                deleted
-                restored
-            |]
+            [| created; deleted; restored; deleted; restored |]
             length
             includeDeleted
             (Services.getRepositories ownerId organizationId Int32.MaxValue)

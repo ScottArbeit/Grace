@@ -1036,7 +1036,11 @@ module PromotionSet =
                 if matches then
                     Ok promotionSetCommand
                 else
-                    Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
+                    Error(
+                        GraceError.Create
+                            $"Decisions do not match the current blocked step. Inspect conflicts again. Run grace promotion-set conflicts show --promotion-set {currentPromotionSetDto.PromotionSetId}"
+                            eventMetadata.CorrelationId
+                    )
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             // InputPromotionsUpdated clears Computing before starting another Recompute.
@@ -3445,9 +3449,6 @@ module PromotionSet =
                             let state, message =
                                 match request.Status with
                                 | ApprovalRequestStatus.Rejected -> PromotionSetApprovalState.Rejected, "Approval request was rejected."
-                                | ApprovalRequestStatus.Expired -> PromotionSetApprovalState.Expired, "Approval request is expired."
-                                | ApprovalRequestStatus.Cancelled -> PromotionSetApprovalState.Stale, "Approval request was cancelled."
-                                | ApprovalRequestStatus.Superseded -> PromotionSetApprovalState.Stale, "Approval request was superseded."
                                 | ApprovalRequestStatus.Approved -> PromotionSetApprovalState.Stale, "Approval request is expired."
                                 | ApprovalRequestStatus.Pending -> PromotionSetApprovalState.Stale, "Approval request is expired."
 

@@ -173,21 +173,26 @@ Once you have `GRACE_SERVER_URI` and `GRACE_TOKEN` set, run:
 grace authenticate whoami
 ```
 
-For a read-only diagnostic report that checks local configuration, authentication environment, local state, and
-machine-readable output shape, run:
+Run `grace doctor` to check your configuration, authentication environment, and local state.
+Every diagnostic run checks Grace Server at `/healthz`, even when you select only local checks.
+If Doctor cannot reach the server or the health check fails, it reports the failure and exits with code 1.
 
 ```powershell
 grace doctor
 grace --output Json doctor --select Status
 ```
 
-Server probes are non-default checks. To run them explicitly, select the `Server` category or a specific `server.*`
-check ID:
+To run only the server checks, use `--check Server`. To run one check, select it by ID. The principal check uses a valid
+`GRACE_TOKEN` when available. The working-tree scan uses the authenticated SDK to read the Repository Library
+catalog and excludes Library paths. If Doctor cannot read the catalog, it fails the check without scanning files.
 
 ```powershell
 grace doctor --check Server
 grace doctor --check server.healthz.reachable
+grace doctor --check working-tree.scan
 ```
+
+Use `grace doctor --help`, `--list-checks`, `--schema`, or `--examples` without a server connection.
 
 ### Machine-readable CLI output
 

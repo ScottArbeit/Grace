@@ -3459,6 +3459,49 @@ module Watch =
 
     let private graceWatchResyncTransitionLock = obj ()
 
+    // Each new resync starts without a delay, including when a retired generation number is reused.
+    let mutable private resyncSaveRetry: (int * DateTime) option = None
+
+    /// The last upload may already exist on the server. Keep its links and status together.
+    type internal PendingWatchUpload =
+        {
+            Scope: Grace.CLI.LocalStateDb.WatchJournalScope
+            Contents: Set<RelativePath * Sha256Hash * Blake3Hash>
+            Batch: RebuiltDirectoryVersions * DirectoryVersion array
+        }
+
+    let mutable private pendingResyncUpload: PendingWatchUpload option = None
+
+    /// Consume the batch once. Only another failed upload can put it back.
+    let private takePendingUpload attempt =
+        lock graceWatchResyncTransitionLock (fun () ->
+            if isGraceWatchResyncAttemptActive attempt then
+                let batch = pendingResyncUpload
+                pendingResyncUpload <- None
+                batch
+            else
+                None)
+
+    /// Keeps timer ticks from repeating the scan before the next Save is due.
+    let private resyncSaveDeferred () =
+        lock graceWatchResyncTransitionLock (fun () ->
+            resyncSaveRetry
+            |> Option.exists (fun (_, due) -> stableFileIdentityNowForWatch () < due))
+
+    /// Only the resync that saw the failure may delay its next attempt.
+    let private deferResyncSave attempt pending =
+        lock graceWatchResyncTransitionLock (fun () ->
+            if isGraceWatchResyncAttemptActive attempt then
+                let seconds =
+                    match resyncSaveRetry with
+                    | None -> 5
+                    | Some(prior, _) -> min 300 (2 * prior)
+
+                let due = (stableFileIdentityNowForWatch ()).AddSeconds(float seconds)
+                pendingResyncUpload <- pending
+                resyncSaveRetry <- Some(seconds, due)
+                logToAnsiConsole Colors.Error $"Grace Watch resync Save failed. Retrying in {seconds} seconds at {due:O}.")
+
     /// Keep at most one failed ordinary upload. A resync discards the previous observation scope.
     let mutable private pendingWatchUpload: (WatchObservationScope * RebuiltDirectoryVersions) option = None
 
@@ -3466,6 +3509,7 @@ module Watch =
     let private tryClearGraceWatchResyncAttemptAndMarkerCompletionConfidenceLoss attempt =
         lock graceWatchResyncTransitionLock (fun () ->
             if tryClearGraceWatchResyncAttempt attempt then
+                pendingResyncUpload <- None
                 Volatile.Write(&markerCompletionConfidenceLossActive, 0)
                 Volatile.Write(&localObservationConfidenceLossActive, 0)
                 true
@@ -3480,12 +3524,25 @@ module Watch =
     /// Restores the evidence-retirement interleaving probe after deterministic Watch resync transition tests.
     let internal resetBeforeGraceWatchResyncEvidenceRetirementProbeForWatchTests () = beforeGraceWatchResyncEvidenceRetirementProbe <- fun () -> ()
 
+    /// Capture deletion generations before reading the working tree.
+    let private snapshotStatusTriggers () =
+        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+
+    /// A later deletion at the same path must survive the completed scan.
+    let private retireStatusTriggers (snapshot: StatusUpdateTriggerSnapshot array) =
+        for trigger in snapshot do
+            let pair = KeyValuePair(trigger.RelativePath, trigger.Generation)
+
+            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
+            |> ignore
+
     /// Atomically retires recovery evidence and resumes incremental mode only while this exact attempt still owns recovery.
-    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths =
+    let private tryCompleteGraceWatchResyncRecovery attempt recoveredEvidencePaths scannedTriggers =
         lock graceWatchResyncTransitionLock (fun () ->
             if isGraceWatchResyncAttemptActive attempt then
                 retireFileRecoveryEvidenceForPaths recoveredEvidencePaths
                 removeUploadedFileVersionsForPaths recoveredEvidencePaths
+                retireStatusTriggers scannedTriggers
                 setGraceWatchRuntimeMode GraceWatchRuntimeMode.HealthyIncremental
                 true
             else
@@ -4666,6 +4723,7 @@ module Watch =
             setGraceWatchRuntimeMode GraceWatchRuntimeMode.Suspended
 
             if tryClearGraceWatchResyncAttempt attempt then
+                pendingResyncUpload <- None
                 publishGraceWatchResyncRequired ()
                 logToAnsiConsole Colors.Error $"Grace Watch suspended incremental processing: {reason}."
             else
@@ -4683,6 +4741,8 @@ module Watch =
 
             let startupReplayRowsDurablyTerminal = quarantinePendingWatchWork reason retainPendingFile
 
+            resyncSaveRetry <- None
+            pendingResyncUpload <- None
             Interlocked.Increment(&graceWatchResyncGeneration) |> ignore
 
             if startupReplayRowsDurablyTerminal then
@@ -5300,9 +5360,7 @@ module Watch =
         |> Seq.toArray
 
     /// Coordinates status only trigger snapshot behavior for this CLI command path.
-    let private statusOnlyTriggerSnapshot () =
-        directoriesToProcess.Keys.ToArray(),
-        statusUpdateTriggers.ToArray().Select(fun trigger -> { RelativePath = trigger.Key; Generation = trigger.Value }).ToArray()
+    let private statusOnlyTriggerSnapshot () = directoriesToProcess.Keys.ToArray(), snapshotStatusTriggers ()
 
     /// Coordinates drain status only triggers behavior for this CLI command path.
     let private drainStatusOnlyTriggers (directorySnapshot: string array) (statusTriggerSnapshot: StatusUpdateTriggerSnapshot array) =
@@ -5311,11 +5369,7 @@ module Watch =
         for directory in directorySnapshot do
             directoriesToProcess.TryRemove(directory, &removedPendingDirectory) |> ignore
 
-        for statusTrigger in statusTriggerSnapshot do
-            let pair = KeyValuePair(statusTrigger.RelativePath, statusTrigger.Generation)
-
-            (statusUpdateTriggers :> ICollection<KeyValuePair<string, int64>>).Remove(pair)
-            |> ignore
+        retireStatusTriggers statusTriggerSnapshot
 
     /// Drains the watch work proven by either a scan-derived update or the matched pre-derived differences.
     let private drainAppliedStatusWork
@@ -8714,13 +8768,41 @@ module Watch =
 
     /// Publish only after the complete set of DirectoryVersions has been built.
     let private saveBuiltStatus
+        (statusChanges: List<FileSystemDifference>)
         (clients: WatchSaveClients)
+        (resyncAttempt: int64 option, reportFailure)
         graceStatus
         (differences: List<FileSystemDifference>)
         correlationId
         (newGraceStatus: GraceStatus, newDirectoryVersions: List<LocalDirectoryVersion>)
         =
         task {
+            // Resolving saved file references can rewrite both hashes. Compare the two scans before that happens.
+            let contents =
+                if isGraceWatchResyncPending () then
+                    newDirectoryVersions
+                    |> Seq.map (fun dv -> dv.RelativePath, dv.Sha256Hash, dv.Blake3Hash)
+                    |> Set.ofSeq
+                else
+                    Set.empty
+
+            let scope = currentWatchJournalScope graceStatus
+
+            let pending =
+                // A locked file can postpone this build. Consume the retained IDs only after a complete build.
+                resyncAttempt
+                |> Option.bind takePendingUpload
+                |> Option.filter (fun prior -> prior.Scope = scope && prior.Contents = contents)
+                |> Option.map (fun prior -> prior.Batch)
+                |> ref
+
+            /// A failed read has no upload to retain.
+            let reportRecoverableFailure () =
+                reportFailure (
+                    pending.Value
+                    |> Option.map (fun batch -> { Scope = scope; Contents = contents; Batch = batch })
+                )
+
             // Log the changes.
             for dv in newDirectoryVersions do
                 logToAnsiConsole
@@ -8810,7 +8892,7 @@ module Watch =
 
                 let scope = watchObservationScopeForStatus graceStatus
 
-                let pending =
+                let ordinaryPending =
                     lock graceWatchResyncTransitionLock (fun () ->
                         let prior = pendingWatchUpload
                         pendingWatchUpload <- None
@@ -8819,13 +8901,18 @@ module Watch =
                         | Some(previous, batch) when previous = scope -> ref (Some batch)
                         | _ -> ref None)
 
+                let retry =
+                    match resyncAttempt with
+                    | Some _ -> ResyncUpload pending
+                    | None -> OrdinaryUpload ordinaryPending
+
                 // If there are changes either to files or just to directories, create a save reference.
                 let! saveResult =
                     task {
                         try
                             return!
                                 saveWatchChangesWithRecovery
-                                    pending
+                                    retry
                                     clients.Recovery
                                     clients.ReadSavedTree
                                     statusSideEffectStillAllowed
@@ -8843,14 +8930,37 @@ module Watch =
 
                 match saveResult with
                 | Error error ->
+                    // Once Reference creation starts, an error can mean that only the reply was lost.
+                    // A new scan would generate a different ReferenceId.
+                    let beforeReference = localReferenceIntent.Value.IsNone
+
                     lock graceWatchResyncTransitionLock (fun () ->
                         // A file notification invalidates writes for this pass even if the bytes did not change.
                         // The next pass checks scope, prepared content and write permission again.
-                        if not (isGraceWatchResyncPending ()) then
-                            pendingWatchUpload <- pending.Value |> Option.map (fun batch -> scope, batch))
+                        if resyncAttempt.IsNone && not (isGraceWatchResyncPending ()) then
+                            pendingWatchUpload <- ordinaryPending.Value |> Option.map (fun batch -> scope, batch))
 
                     failLocalReferenceIntent ()
                     logToAnsiConsole Colors.Error error.Error
+
+                    if beforeReference then
+                        match error.Properties.TryGetValue "StatusCode", error.Properties.TryGetValue "TransportFailure" with
+                        | (true, (:? string as code)), _ when
+                            Set.contains
+                                code
+                                (set
+                                    [
+                                        "RequestTimeout"
+                                        "TooManyRequests"
+                                        "BadGateway"
+                                        "ServiceUnavailable"
+                                        "GatewayTimeout"
+                                    ])
+                            ->
+                            reportRecoverableFailure ()
+                        | (false, _), (true, value) when Object.Equals(value, "true") -> reportRecoverableFailure ()
+                        | _ -> ()
+
                     return None
                 | Ok None -> return None
                 | Ok(Some(_, None)) ->
@@ -8872,7 +8982,7 @@ module Watch =
                             | _ -> do! clients.UpdateObjectCache finalOutcome.NewDirectoryVersions
 
                             // Apply incremental changes to the Grace Status DB.
-                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions differences
+                            do! clients.ApplyGraceStatusIncremental newGraceStatusWithUpdatedTime finalOutcome.NewDirectoryVersions statusChanges
 
                             match localReferenceIntent.Value, completedLocalReferenceId with
                             | Some intent, Some referenceId -> localCurrentBranchReferenceEchoLedger.Complete(intent, referenceId)
@@ -8896,14 +9006,22 @@ module Watch =
         }
 
     /// A listed Add may still be locked. Queue its normal upload retry and discard the incomplete build.
-    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+    let internal updateGraceStatusFromDifferencesWith
+        (clients: WatchSaveClients)
+        (resyncAttempt: int64 option, reportFailure)
+        graceStatus
+        (differences: List<FileSystemDifference>)
+        correlationId
+        =
         task {
             printDifferences differences
+
+            let statusChanges = changesForStatus (currentLibraries ()) graceStatus differences
 
             let! built =
                 task {
                     try
-                        let! result = clients.BuildUpdatedGraceStatus graceStatus differences
+                        let! result = clients.BuildUpdatedGraceStatus graceStatus statusChanges
                         return Some result
                     with :? WorkingFileReadException as ex ->
                         if statusSideEffectStillAllowed "working-file retry queueing" then
@@ -8915,17 +9033,18 @@ module Watch =
 
             match built with
             | None -> return None
-            | Some result -> return! saveBuiltStatus clients graceStatus differences correlationId result
+            | Some result -> return! saveBuiltStatus statusChanges clients (resyncAttempt, reportFailure) graceStatus differences correlationId result
         }
 
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
     let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =
-        updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) graceStatus differences correlationId
+        updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) (None, ignore) graceStatus differences correlationId
 
     /// Runs one automatic save through Watch's background status update with injected clients, while Watch's confidence
     /// in the update follows `trustPredicate`.
     let internal updateGraceStatusFromDifferencesWithClientsForWatchTests trustPredicate clients graceStatus differences correlationId =
-        runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
+        runWithStatusSideEffectTrustPredicate trustPredicate (fun () ->
+            updateGraceStatusFromDifferencesWith clients (None, ignore) graceStatus differences correlationId)
 
     /// Updates the Grace Status file's Index with updates detected from the file system.
     let updateGraceStatus graceStatus correlationId =
@@ -9521,7 +9640,8 @@ module Watch =
         copyFileToObjectDirectoryAndUploadToStorageClient
         _updateGraceStatusClient
         (_scanForDifferencesClient: GraceStatus -> Task<List<FileSystemDifference>>)
-        (updateGraceStatusFromDifferencesClient: GraceStatus -> List<FileSystemDifference> -> CorrelationId -> Task<GraceStatus option>)
+        (updateGraceStatusFromDifferencesClient:
+            (int64 option * (PendingWatchUpload option -> unit)) -> GraceStatus -> List<FileSystemDifference> -> CorrelationId -> Task<GraceStatus option>)
         applyGraceStatusIncrementalClient
         updateGraceWatchInterprocessFileClient
         =
@@ -9580,13 +9700,25 @@ module Watch =
 
                         let resyncStatusUpdateStillTrusted () = isGraceWatchResyncAttemptActive resyncAttempt
 
+                        let deferred = resyncSaveDeferred ()
+
                         let! recoveryEvidenceReady =
-                            if uploadRetryBlocked || not (resyncStatusUpdateStillTrusted ()) then
+                            if deferred || uploadRetryBlocked || not (resyncStatusUpdateStillTrusted ()) then
                                 Task.FromResult(false)
                             else
                                 recoveryEvidenceReadyForResyncScan ()
 
-                        if uploadRetryBlocked then
+                        if deferred then
+                            if
+                                resyncStatusUpdateStillTrusted ()
+                                && (graceWatchStatusUpdateTime < getCurrentInstant().Minus(Duration.FromMinutes(4.8))
+                                    || publishedConfigurationVersionIsOutdated ())
+                            then
+                                let emptyDirectoryIds = HashSet<DirectoryVersionId>()
+
+                                publishWatchIpcWithFreshPendingWorkProbe nonIncrementalPendingWorkPublicationStatus emptyDirectoryIds (fun () ->
+                                    updateGraceWatchInterprocessFileClient nonIncrementalPendingWorkPublicationStatus (Some emptyDirectoryIds))
+                        elif uploadRetryBlocked then
                             logToAnsiConsole
                                 Colors.Important
                                 "Grace Watch retained pending file work during resync; scan-derived status recovery will retry after final bytes are uploadable."
@@ -9607,16 +9739,19 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
+                            let scannedTriggers = snapshotStatusTriggers ()
                             let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
                                 failwith "scan-derived resync did not complete successfully"
 
+                            let mutable recoverableSaveFailure = None
+
                             let! statusUpdateResult =
                                 if scanDerivedDifferences.Count > 0 then
                                     updateGraceStatusFromDifferencesWhenTrusted
                                         resyncStatusUpdateStillTrusted
-                                        updateGraceStatusFromDifferencesClient
+                                        (updateGraceStatusFromDifferencesClient (Some resyncAttempt, fun batch -> recoverableSaveFailure <- Some batch))
                                         graceStatus
                                         scanDerivedDifferences
                                         correlationId
@@ -9636,7 +9771,7 @@ module Watch =
 
                                 beforeGraceWatchResyncEvidenceRetirementProbe ()
 
-                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths then
+                                if tryCompleteGraceWatchResyncRecovery resyncAttempt recoveredEvidencePaths scannedTriggers then
                                     let materializationPendingLatchOwned = hasManualPendingWatchWorkStatusFlag ()
 
                                     if materializationPendingLatchOwned then
@@ -9741,6 +9876,7 @@ module Watch =
                                 logToAnsiConsole
                                     Colors.Important
                                     $"Grace Watch skipped stale resync commit for attempt {resyncAttempt} because confidence changed before commit."
+                            | None when recoverableSaveFailure.IsSome -> deferResyncSave resyncAttempt recoverableSaveFailure.Value
                             | None ->
                                 if filesToProcess.IsEmpty then
                                     suspendGraceWatchAttemptAfterFailedRecovery resyncAttempt "scan-derived status update returned no durable status"
@@ -9903,7 +10039,7 @@ module Watch =
                                             return!
                                                 updateGraceStatusFromDifferencesWhenTrusted
                                                     statusUpdateStillTrusted
-                                                    updateGraceStatusFromDifferencesClient
+                                                    (updateGraceStatusFromDifferencesClient (None, ignore))
                                                     graceStatus
                                                     statusDifferencesForApply.Applicable
                                                     correlationId
@@ -10129,7 +10265,7 @@ module Watch =
             (fun (_: unit -> bool) parameters fullPath -> copyFileToObjectDirectoryAndUploadToStorageClient parameters fullPath)
             updateGraceStatusClient
             scanForDifferencesClient
-            updateGraceStatusFromDifferencesClient
+            (fun _ -> updateGraceStatusFromDifferencesClient)
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
@@ -10155,7 +10291,8 @@ module Watch =
                 copyFileToObjectDirectoryAndUploadToStorageWhile
                 updateGraceStatus
                 scanForDifferencesWithWatchIgnoreSnapshot
-                updateGraceStatusFromDifferences
+                (fun reportFailure status differences correlationId ->
+                    updateGraceStatusFromDifferencesWith (defaultWatchSaveClients correlationId) reportFailure status differences correlationId)
                 applyGraceStatusIncrementalAndRecordRevision
                 updateGraceWatchInterprocessFile
         | _ ->

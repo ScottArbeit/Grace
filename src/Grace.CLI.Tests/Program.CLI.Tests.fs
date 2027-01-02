@@ -2979,7 +2979,7 @@ module HelpDoesNotReadConfigTests =
     [<TestCase("", "commit|-m|-h|--help", 0)>]
     [<TestCase("-m", "commit|@|-h|-h", 0)>]
     [<TestCase("--help", "commit|@", 0)>]
-    [<TestCase("", "repository|set-record-saves|--record-saves|--help", 1)>]
+    [<TestCase("", "repository|set-allows-large-files|--allows-large-files|--help", 1)>]
     [<TestCase("", "branch|get-commits|--max-count|--help", 1)>]
     [<TestCase("", "commit|-m|-h|--bogus", 1)>]
     let ``a request for help never runs the command`` (contents: string) (typed: string) (expectedExitCode: int) =

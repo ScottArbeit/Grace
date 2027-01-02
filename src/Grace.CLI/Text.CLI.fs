@@ -12,9 +12,6 @@ module Text =
         let AllowsLargeFiles = "--allows-large-files"
 
         [<Literal>]
-        let AnonymousAccess = "--anonymous-access"
-
-        [<Literal>]
         let BranchId = "--branch-id"
 
         [<Literal>]
@@ -40,9 +37,6 @@ module Text =
 
         [<Literal>]
         let D2 = "--d2"
-
-        [<Literal>]
-        let DefaultServerApiVersion = "--default-server-api-version"
 
         [<Literal>]
         let DeleteReason = "--delete-reason"
@@ -126,9 +120,6 @@ module Text =
         let NewName = "--new-name"
 
         [<Literal>]
-        let Offline = "--offline"
-
-        [<Literal>]
         let OrganizationId = "--organization-id"
 
         [<Literal>]
@@ -169,9 +160,6 @@ module Text =
 
         [<Literal>]
         let Repo = "--repo"
-
-        [<Literal>]
-        let RecordSaves = "--record-saves"
 
         [<Literal>]
         let ReassignChildBranches = "--reassign-child-branches"

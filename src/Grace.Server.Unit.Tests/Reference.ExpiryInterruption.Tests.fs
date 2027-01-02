@@ -116,7 +116,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
             [
                 {
                     Event =
-                        RepositoryEventType.Created(
+                        RepositoryEventType.Initialized(
                             RepositoryName "expiry-interruption",
                             repositoryId,
                             ownerId,

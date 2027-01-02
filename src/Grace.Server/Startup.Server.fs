@@ -1929,9 +1929,6 @@ module Application =
                                 route "/setAllowsLargeFiles" (composeHandlers requireRepositoryAdmin Repository.SetAllowsLargeFiles)
                                 |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
-                                route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
-                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
-
                                 route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
                                 |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
 
@@ -1940,9 +1937,6 @@ module Application =
 
                                 route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
                                 |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
-
-                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
-                                |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
 
                                 route "/setConflictResolutionPolicy" (composeHandlers requireRepositoryAdmin Repository.SetConflictResolutionPolicy)
                                 |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
@@ -1956,14 +1950,8 @@ module Application =
                                 route "/setName" (composeHandlers requireRepositoryAdmin Repository.SetName)
                                 |> addMetadata typeof<Repository.SetRepositoryNameParameters>
 
-                                route "/setRecordSaves" Repository.SetRecordSaves
-                                |> addMetadata typeof<Repository.RecordSavesParameters>
-
                                 route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                 |> addMetadata typeof<Repository.SetSaveDaysParameters>
-
-                                route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
-                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
                                 route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
                                 |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>

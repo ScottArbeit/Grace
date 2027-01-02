@@ -16,16 +16,18 @@
       "ApprovalPolicyVersion": null
     },
     "RequiredResponder": "",
-    "NotificationUrl": {
-      "Url": "https://example.invalid/notify",
-      "Safety": "publicHttps"
-    },
     "TimeoutSeconds": 60,
-    "OnTimeout": "reject",
     "Status": "disabled",
     "CreatedBy": "",
     "CreatedAt": "2000-01-01T00:00:00Z",
     "UpdatedAt": "2026-12-28T12:00:00Z"
+  },
+  "WebhookRule": {
+    "Class": "WebhookRule",
+    "Url": {
+      "Url": "https://example.invalid/notify",
+      "Safety": "publicHttps"
+    }
   },
   "FileVersion": {
     "Class": "FileVersion",
@@ -55,10 +57,7 @@
     "StorageAccountName": "",
     "StorageContainerName": "grace-objects",
     "RepositoryType": "private",
-    "RepositoryStatus": "active",
-    "AnonymousAccess": false,
     "AllowsLargeFiles": false,
-    "DefaultServerApiVersion": "latest",
     "DefaultBranchName": "main",
     "LogicalDeleteDays": 30,
     "SaveDays": 7,
@@ -66,7 +65,6 @@
     "DirectoryVersionCacheDays": 1,
     "DiffCacheDays": 1,
     "Description": "",
-    "RecordSaves": true,
     "ConflictResolutionPolicy": {
       "conflictsAllowed": 0.8
     },
@@ -92,10 +90,7 @@
     "StorageAccountName": "",
     "StorageContainerName": "grace-objects",
     "RepositoryType": "private",
-    "RepositoryStatus": "active",
-    "AnonymousAccess": false,
     "AllowsLargeFiles": false,
-    "DefaultServerApiVersion": "latest",
     "DefaultBranchName": "main",
     "LogicalDeleteDays": 30,
     "SaveDays": 7,
@@ -103,7 +98,6 @@
     "DirectoryVersionCacheDays": 1,
     "DiffCacheDays": 1,
     "Description": "",
-    "RecordSaves": true,
     "ConflictResolutionPolicy": {
       "conflictsAllowed": 0.8
     },
