@@ -1886,8 +1886,55 @@ module MissingDirectoryVersionRecoveryTests =
 
         fixture.Server.DirectoryReads |> should be Empty
 
+    /// Read the confirmed manifest from SQLite and give the next Save only the reloaded status.
+    let private reloadManifestStatus (fixture: Fixture) path reference =
+        withTemporaryConfiguration (fun () ->
+            let db = (Current()).GraceStatusFile
+            let status = fixture.PreviousStatus
+            let child = status.Index[fixture.ChildId]
+
+            // Locate the file by path because SQLite can return rows in any order.
+            let checkReference (snapshot: GraceStatus) =
+                let saved =
+                    snapshot.Index[fixture.ChildId].Files
+                    |> Seq.find (fun file -> file.RelativePath = path)
+
+                trySavedContentReference fixture.ChildId saved
+                |> should equal (Some reference)
+
+                saved
+
+            let roundTrip =
+                task {
+                    do! Grace.CLI.LocalStateDb.replaceStatusSnapshot db status
+                    let! first = Grace.CLI.LocalStateDb.readStatusSnapshot db
+                    checkReference first |> ignore
+                    do! Grace.CLI.LocalStateDb.applyStatusIncremental db status [ child ] Seq.empty
+                    do! Grace.CLI.LocalStateDb.upsertObjectCache db status.Index.Values
+                    let! reloaded = Grace.CLI.LocalStateDb.readStatusSnapshot db
+                    let saved = checkReference reloaded
+                    use connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False")
+                    connection.Open()
+                    use command = connection.CreateCommand()
+                    command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = $path;"
+
+                    command.Parameters.AddWithValue("$path", string path)
+                    |> ignore
+
+                    command.ExecuteScalar()
+                    |> should equal saved.SavedContentReference.Value
+
+                    return reloaded
+                }
+
+            try
+                roundTrip.GetAwaiter().GetResult()
+            finally
+                Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools())
+
     /// A small file can already have a manifest. Only a matching saved reference can replace the recursive read.
     [<TestCase("known", 0)>]
+    [<TestCase("sqlite", 0)>]
     [<TestCase("5000", 0)>]
     [<TestCase("missing", 0)>]
     [<TestCase("stale", 1)>]
@@ -1940,6 +1987,12 @@ module MissingDirectoryVersionRecoveryTests =
         | "mismatched" -> files[1] <- { files[1] with SavedContentReference = files[0].SavedContentReference }
         | _ -> ()
 
+        let previousStatus =
+            if state = "sqlite" then
+                reloadManifestStatus fixture unchanged.Path reference
+            else
+                fixture.PreviousStatus
+
         let operations =
             {
                 SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
@@ -1958,7 +2011,7 @@ module MissingDirectoryVersionRecoveryTests =
             (Grace.CLI.Command.Branch.uploadSaveDirectoryVersionsWith
                 operations
                 fixture.Server.GetSavedDirectoryVersions
-                fixture.PreviousStatus
+                previousStatus
                 fixture.UpdatedStatus
                 fixture.NewDirectoryVersions
                 uploaded)
