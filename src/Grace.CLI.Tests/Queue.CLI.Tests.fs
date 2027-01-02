@@ -3,6 +3,7 @@ namespace Grace.CLI.Tests
 open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
+open Grace.Shared.Parameters.Queue
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Queue
@@ -56,26 +57,28 @@ module QueueCommandTests =
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
 
-    /// Verifies that queue enqueue rejects invalid work item id.
+    /// Check the SDK request bodies for status, pause/resume, enqueue and dequeue without sending them.
     [<Test>]
-    let ``queue enqueue rejects invalid work item id`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                withIdsAndSilent
-                    [|
-                        "queue"
-                        "enqueue"
-                        "--branch-id"
-                        branchId.ToString()
-                        "--promotion-set"
-                        Guid.NewGuid().ToString()
-                        "--work"
-                        "not-a-guid"
-                    |]
-            )
+    let ``queue requests keep branch and promotion set IDs without a work item`` () =
+        let branch = branchId.ToString()
+        let promotion = Guid.NewGuid().ToString()
 
-        let exitCode = parseResult.Invoke()
-        exitCode |> should equal -1
+        /// Read the content produced by the same serializer used by the SDK.
+        let check request expectedPromotion =
+            use content = createJsonContent request
+            use document = JsonDocument.Parse(content.ReadAsStringAsync().GetAwaiter().GetResult())
+            let body = document.RootElement
+            body.GetProperty("TargetBranchId").GetString() |> should equal branch
+            body.TryGetProperty("WorkItemId") |> fst |> should equal false
+
+            match expectedPromotion with
+            | Some id -> body.GetProperty("PromotionSetId").GetString() |> should equal id
+            | None -> body.TryGetProperty("PromotionSetId") |> fst |> should equal false
+
+        check (QueueStatusParameters(TargetBranchId = branch)) None
+        check (QueueActionParameters(TargetBranchId = branch)) None
+        check (EnqueueParameters(TargetBranchId = branch, PromotionSetId = promotion)) (Some promotion)
+        check (PromotionSetActionParameters(TargetBranchId = branch, PromotionSetId = promotion)) (Some promotion)
 
     /// Verifies that queue dequeue rejects invalid promotion set id.
     [<Test>]

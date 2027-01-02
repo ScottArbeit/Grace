@@ -14,7 +14,7 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. The inherited Sha256Hash and ReferenceId fields and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
+ * Parameters for the /branch/get and /branch/getParentBranch endpoints, which select the branch by BranchId or BranchName only. ReferenceId and IncludeDeleted are accepted for client compatibility but are not read. To look up a version by SHA-256 or BLAKE3 hash, use /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize.
  * @export
  * @interface GetBranchParameters
  */
@@ -80,12 +80,6 @@ export interface GetBranchParameters {
      */
     BranchName?: string;
     /**
-     * Empty value or lowercase or uppercase 2- to 64-character SHA-256 version hash prefix.
-     * @type {string}
-     * @memberof GetBranchParameters
-     */
-    Sha256Hash?: string;
-    /**
      *
      * @type {string}
      * @memberof GetBranchParameters
@@ -132,7 +126,6 @@ export function GetBranchParametersFromJSONTyped(json: any, ignoreDiscriminator:
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
         'BranchId': json['BranchId'] == null ? undefined : json['BranchId'],
         'BranchName': json['BranchName'] == null ? undefined : json['BranchName'],
-        'Sha256Hash': json['Sha256Hash'] == null ? undefined : json['Sha256Hash'],
         'ReferenceId': json['ReferenceId'] == null ? undefined : json['ReferenceId'],
         'IncludeDeleted': json['IncludeDeleted'] == null ? undefined : json['IncludeDeleted'],
         'IncludeSwitchSaveProtection': json['IncludeSwitchSaveProtection'] == null ? undefined : json['IncludeSwitchSaveProtection'],
@@ -160,7 +153,6 @@ export function GetBranchParametersToJSONTyped(value?: GetBranchParameters | nul
         'RepositoryName': value['RepositoryName'],
         'BranchId': value['BranchId'],
         'BranchName': value['BranchName'],
-        'Sha256Hash': value['Sha256Hash'],
         'ReferenceId': value['ReferenceId'],
         'IncludeDeleted': value['IncludeDeleted'],
         'IncludeSwitchSaveProtection': value['IncludeSwitchSaveProtection'],

@@ -419,7 +419,7 @@ module WorkItem =
         |]
 
     let internal canonicalAddSummaryContractMessage =
-        "Canonical add-summary requests must provide SummaryContent (required), PromptContent (optional), PromptOrigin (optional with PromptContent), and PromotionSetId (optional). Caller-supplied SummaryArtifactId/PromptArtifactId values are not supported."
+        "Canonical add-summary requests must provide SummaryContent (required), PromptContent (optional), and PromotionSetId (optional). Caller-supplied SummaryArtifactId/PromptArtifactId values are not supported."
 
     /// Parses try parse non empty guid input into the server model.
     let private tryParseNonEmptyGuid (value: string) =
@@ -460,11 +460,6 @@ module WorkItem =
                 || not <| String.IsNullOrWhiteSpace(parameters.PromptArtifactId)
             then
                 Error($"Caller-supplied artifact IDs are not supported by add-summary. {canonicalAddSummaryContractMessage}")
-            elif
-                not <| String.IsNullOrWhiteSpace(parameters.PromptOrigin)
-                && String.IsNullOrWhiteSpace(parameters.PromptContent)
-            then
-                Error($"PromptOrigin can only be provided when PromptContent is provided. {canonicalAddSummaryContractMessage}")
             elif
                 not <| String.IsNullOrWhiteSpace(parameters.PromotionSetId)
                 && (tryParseNonEmptyGuid parameters.PromotionSetId |> Option.isNone)

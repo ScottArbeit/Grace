@@ -29,14 +29,14 @@ module ReminderCommandTests =
     let private parse (arguments: string list) =
         [ "admin"; "reminder" ]
         @ arguments
-          @ [
-              "--owner-id"
-              ownerId
-              "--organization-id"
-              organizationId
-              "--repository-id"
-              repositoryId
-          ]
+        @ [
+            "--owner-id"
+            ownerId
+            "--organization-id"
+            organizationId
+            "--repository-id"
+            repositoryId
+        ]
         |> List.toArray
         |> GraceCommand.fullRootCommand.Value.Parse
 
@@ -50,19 +50,12 @@ module ReminderCommandTests =
         ]
 
     /// Builds create arguments from option and value pairs.
-    let private createArguments options =
-        "create"
-        :: (options
-            |> List.collect (fun (name, value) -> [ name; value ]))
+    let private createArguments options = "create" :: (options |> List.collect (fun (name, value) -> [ name; value ]))
 
     /// Runs create with a made-up answer in place of the request. Returns the exit code, stdout, the parameters sent,
     /// and whether the progress display was running when the request was made.
     let private runCreate (extraArguments: string list) (answer: GraceResult<string>) =
-        let parseResult =
-            parse (
-                createArguments requiredCreateOptions
-                @ extraArguments
-            )
+        let parseResult = parse (createArguments requiredCreateOptions @ extraArguments)
 
         parseResult.Errors.Count |> should equal 0
         let sent = ResizeArray<CreateReminderParameters>()
@@ -88,10 +81,7 @@ module ReminderCommandTests =
             console.Profile.Width <- 500
             AnsiConsole.Console <- console
 
-            let exitCode =
-                (Admin.Reminder.createHandlerWith send parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let exitCode = (Admin.Reminder.createHandlerWith send parseResult).GetAwaiter().GetResult()
 
             sent.Count |> should equal 1
             exitCode, writer.ToString(), sent[0], progressShown
@@ -105,45 +95,44 @@ module ReminderCommandTests =
     /// Counts how many times a piece of text appears in the output.
     let private occurrences (text: string) (output: string) = output.Split(text).Length - 1
 
-    /// Verifies that create sends every value given on the command line.
+    /// The old option accepted zero or one value. Both forms must fail on the option itself.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``reminder create refuses state-json as an unknown option`` (withValue: bool) =
+        let state = if withValue then [ "--state-json"; "{\"Sample\":1}" ] else [ "--state-json" ]
+        let result = parse (createArguments requiredCreateOptions @ state)
+
+        result.UnmatchedTokens |> should contain "--state-json"
+
+        result.Errors |> should not' (be Empty)
+
+    /// Verifies that create still parses the actor, reminder type and fire time without a state option.
+    [<Test>]
+    let ``reminder create parses the required options`` () =
+        let result = parse (createArguments requiredCreateOptions)
+        result.Errors.Count |> should equal 0
+
+        for name, value in requiredCreateOptions do
+            result.GetValue<string>(name) |> should equal value
+
+    /// Verifies that create sends the parsed values and repository scope.
     [<Test>]
     let ``reminder create sends the values it was given`` () =
-        let exitCode, _, parameters, _ =
-            runCreate
-                [
-                    "--state-json"
-                    "{\"Sample\":1}"
-                    "--output"
-                    "Silent"
-                ]
-                created
+        let exitCode, _, parameters, _ = runCreate [ "--output"; "Silent" ] created
 
         exitCode |> should equal 0
         parameters.ActorName |> should equal "Branch"
         parameters.ActorId |> should equal actorId
 
-        parameters.ReminderType
-        |> should equal "Maintenance"
+        parameters.ReminderType |> should equal "Maintenance"
 
         parameters.FireAt |> should equal fireAt
 
-        parameters.StateJson
-        |> should equal "{\"Sample\":1}"
-
         parameters.OwnerId |> should equal ownerId
 
-        parameters.OrganizationId
-        |> should equal organizationId
+        parameters.OrganizationId |> should equal organizationId
 
-        parameters.RepositoryId
-        |> should equal repositoryId
-
-    /// Verifies that leaving out the optional state sends an empty string.
-    [<Test>]
-    let ``reminder create sends empty state when none is given`` () =
-        let _, _, parameters, _ = runCreate [ "--output"; "Silent" ] created
-
-        parameters.StateJson |> should equal String.Empty
+        parameters.RepositoryId |> should equal repositoryId
 
     /// Verifies that Normal output shows the server's confirmation, which holds the ReminderId, exactly once.
     /// Verbose output isn't run here, because it looks for a configuration file in every directory above the test.
@@ -166,10 +155,7 @@ module ReminderCommandTests =
         exitCode |> should equal 0
         use json = JsonDocument.Parse(stdout)
 
-        json
-            .RootElement
-            .GetProperty("ReturnValue")
-            .GetString()
+        json.RootElement.GetProperty("ReturnValue").GetString()
         |> should equal confirmation
 
     /// Verifies that --select asks for JSON whatever the output format is, so stdout is one JSON document and no progress
@@ -197,11 +183,9 @@ module ReminderCommandTests =
         let exitCode, stdout, _, _ = runCreate [ "--output"; "Normal" ] rejected
         exitCode |> should equal -1
 
-        occurrences "The server said no." stdout
-        |> should equal 1
+        occurrences "The server said no." stdout |> should equal 1
 
-        occurrences "Reminder created" stdout
-        |> should equal 0
+        occurrences "Reminder created" stdout |> should equal 0
 
     /// Verifies that create stops at parsing and names the option when a required one is left out.
     [<Test>]
@@ -214,8 +198,7 @@ module ReminderCommandTests =
 
         parseResult.Errors.Count |> should equal 1
 
-        parseResult.Errors[0].Message
-        |> should contain missing
+        parseResult.Errors[0].Message |> should contain missing
 
     /// Verifies that list parses without its filters, and reads them when they are given.
     [<Test>]
@@ -223,23 +206,14 @@ module ReminderCommandTests =
         let unfiltered = parse [ "list" ]
         unfiltered.Errors.Count |> should equal 0
 
-        unfiltered.GetValue<string>("--actor-name")
-        |> should be Null
+        unfiltered.GetValue<string>("--actor-name") |> should be Null
 
-        unfiltered.GetValue<string>("--reminder-type")
-        |> should be Null
+        unfiltered.GetValue<string>("--reminder-type") |> should be Null
 
-        let filtered =
-            parse [ "list"
-                    "--actor-name"
-                    "Branch"
-                    "--reminder-type"
-                    "Maintenance" ]
+        let filtered = parse [ "list"; "--actor-name"; "Branch"; "--reminder-type"; "Maintenance" ]
 
         filtered.Errors.Count |> should equal 0
 
-        filtered.GetValue<string>("--actor-name")
-        |> should equal "Branch"
+        filtered.GetValue<string>("--actor-name") |> should equal "Branch"
 
-        filtered.GetValue<string>("--reminder-type")
-        |> should equal "Maintenance"
+        filtered.GetValue<string>("--reminder-type") |> should equal "Maintenance"
