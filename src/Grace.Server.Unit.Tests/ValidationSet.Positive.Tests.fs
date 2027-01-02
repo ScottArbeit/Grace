@@ -102,13 +102,14 @@ module ValidationSetPositive =
 
             let factory = DispatchProxy.Create<IGrainFactory, ValidationSetGrainFactory>()
             (factory :?> ValidationSetGrainFactory).Id <- id
-            (factory :?> ValidationSetGrainFactory).Actor <- recorder
+            (factory :?> ValidationSetGrainFactory).Actor <- box recorder
             Grace.Actors.Context.setOrleansClient factory
 
             use services =
                 ServiceCollection()
                     .AddLogging()
                     .AddRouting()
+                    .AddSingleton<Diagnostics.DiagnosticListener>(new Diagnostics.DiagnosticListener "validation-set-positive")
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                     .AddSingleton<IGracePermissionEvaluator>(evaluator)
@@ -153,6 +154,9 @@ module ValidationSetPositive =
                         }
 
                     context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, "validation-set-test") ], "test"))
+                    // The web host normally starts the activity tagged by Services.returnResult.
+                    use activity = new Diagnostics.Activity("validation-set-request")
+                    activity.Start() |> ignore
                     do! invoke.Invoke context
                     let body = Encoding.UTF8.GetString(output.ToArray())
 
