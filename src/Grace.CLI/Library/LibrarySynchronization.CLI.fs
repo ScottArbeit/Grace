@@ -1464,7 +1464,7 @@ module internal LibrarySynchronization =
                                     else
                                         parent + "/" + name
 
-                                source, vacant 0, None)
+                                source, vacant 0, None, false)
                         elif
                             rename
                             && (not incoming.Prepared
@@ -1497,7 +1497,7 @@ module internal LibrarySynchronization =
                                     else
                                         None
 
-                                Some(pending.SourcePath, live + "/" + accepted.Name, cleanup)
+                                Some(pending.SourcePath, live + "/" + accepted.Name, cleanup, false)
                             | _ -> None
                         elif rename then
                             // A prepared rename may have reached disk before local completion.
@@ -1509,7 +1509,7 @@ module internal LibrarySynchronization =
                                 && not (Array.isEmpty (retainedRenameRows items operations source destination))
                                 && not (priorStillThere source)
                             then
-                                Some(source, destination, None)
+                                Some(source, destination, None, false)
                             else
                                 None
                         else
@@ -1533,7 +1533,19 @@ module internal LibrarySynchronization =
                                         && (retainedParent pending |> Option.bind (fun p -> p.ItemId)) = Some ancestorId
                                         && priorStillThere destination
                                     then
-                                        Some(pending.SourcePath, destination + "/" + Path.GetFileName pending.SourcePath, None)
+                                        // Only this return can leave a live replacement child in place.
+                                        // A prepared rename still lists its old source until completion.
+                                        let ownedChild =
+                                            items
+                                            |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) pending.SourcePath)
+
+                                        let name =
+                                            pending.Accepted
+                                            |> Option.bind (fun accepted -> accepted.Item.Namespace)
+                                            |> Option.map (fun placement -> placement.Name)
+                                            |> Option.defaultValue (Path.GetFileName pending.SourcePath)
+
+                                        Some(pending.SourcePath, destination + "/" + name, None, ownedChild)
                                     else
                                         None
                                 else
@@ -1556,7 +1568,7 @@ module internal LibrarySynchronization =
                                             else
                                                 None)
 
-                                    Some(source, destination, cleanup))))
+                                    Some(source, destination, cleanup, false))))
             | _ -> None)
 
     /// Move by directory kind, never by the bytes of a child which may have changed.
@@ -1568,7 +1580,7 @@ module internal LibrarySynchronization =
 
         match retainedMove priorStillThere items operations with
         | None -> false
-        | Some(source, destination, cleanup) ->
+        | Some(source, destination, cleanup, ownedChild) ->
             let rows = retainedPathRows operations source destination
             use held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
             let path = fullPath configuration
@@ -1579,13 +1591,6 @@ module internal LibrarySynchronization =
                 rows
                 |> Array.tryPick (fun (op, _) -> if pathsEqual op.SourcePath source then Some op.Kind else None)
                 |> Option.defaultValue Grace.Types.Common.ItemKind.Directory
-
-            // The replacement may own a same-named child as well as its parent. Its bytes
-            // stay there. Only the retained paths change; the accepted create or edit publishes later.
-            let ownedChild =
-                rows |> Array.exists (fun (op, _) -> pathsEqual op.SourcePath source)
-                && items
-                   |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
 
             // No physical rename means children captured under the live replacement keep their paths.
             let rows =

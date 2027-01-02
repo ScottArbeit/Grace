@@ -579,6 +579,25 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submits))
         }
 
+    /// Renames one item over HTTP, as another copy or a tool would.
+    let private renameOverHttpAsync (repositoryId: Guid) (item: LibraryItemDto) (name: string) =
+        task {
+            let request = Parameters.Library.SubmitLibraryChangeParameters()
+            request.OwnerId <- ownerId
+            request.OrganizationId <- organizationId
+            request.RepositoryId <- repositoryId.ToString("D")
+            request.OperationId <- Guid.NewGuid()
+            request.ChangeKind <- ChangeKind.Rename
+            request.ItemKind <- item.ItemKind
+            request.ItemId <- Nullable item.ItemId
+            request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+            request.DestinationName <- name
+            request.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
+            let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
+            Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
+        }
+
     /// Orders a real file rename or deletion ahead of a saved edit in the other working copy.
     let private changeNamespaceAsync (repositoryId: Guid) (item: LibraryItemDto) deleted =
         task {
@@ -3188,32 +3207,13 @@ module LibrarySynchronizationWindowsServerTests =
 
             let notes, other, folder = named "notes.txt", named "other.txt", named "Drafts"
 
-            /// Renames one item over HTTP, as another copy or a tool would.
-            let renameAsync (item: LibraryItemDto) (name: string) =
-                task {
-                    let request = Parameters.Library.SubmitLibraryChangeParameters()
-                    request.OwnerId <- ownerId
-                    request.OrganizationId <- organizationId
-                    request.RepositoryId <- repositoryId.ToString("D")
-                    request.OperationId <- Guid.NewGuid()
-                    request.ChangeKind <- ChangeKind.Rename
-                    request.ItemKind <- item.ItemKind
-                    request.ItemId <- Nullable item.ItemId
-                    request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
-                    request.DestinationName <- name
-                    request.CorrelationId <- generateCorrelationId ()
-                    use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
-                    let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
-                    Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
-                }
-
             let! _ = changeNamespaceAsync repositoryId notes true
             File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
 
             if folderRenamed then
-                do! renameAsync folder "Archive"
+                do! renameOverHttpAsync repositoryId folder "Archive"
 
-            do! renameAsync other "notes.txt"
+            do! renameOverHttpAsync repositoryId other "notes.txt"
             let folderName = if folderRenamed then "Archive" else "Drafts"
             let keptB = Path.Combine(copyB, "Library", folderName, "notes.txt")
 
@@ -6451,6 +6451,7 @@ module LibrarySynchronizationWindowsServerTests =
             use proxy = createdProxy
             let edit = scenario = "edit"
             let populated = scenario = "populated"
+            let renameRestart = scenario = "rename-restart"
             let sameName = scenario <> "sibling" && scenario <> "restart"
             let seed = if edit then Some "new.txt" else None
             let! originals, name = deleteLocationWithFileAsync copyA copyB repositoryId proxy false seed
@@ -6475,7 +6476,12 @@ module LibrarySynchronizationWindowsServerTests =
 
                 File.WriteAllText(Path.Combine(copyA, "Library", name, other), "belongs to Drafts")
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
-                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress [| "library"; "rename"; $"Library/{name}"; "Drafts"; "--output"; "Json" |]
+
+                if renameRestart then
+                    do! renameOverHttpAsync repositoryId (liveItemNamed copyA repositoryId child) "Z"
+
+                do! renameOverHttpAsync repositoryId replacement "Drafts"
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
                 Assert.That((liveItemNamed copyA repositoryId "Drafts").ItemId, Is.EqualTo replacement.ItemId)
             else
                 do! deleteOverHttpAsync repositoryId replacement
@@ -6490,6 +6496,27 @@ module LibrarySynchronizationWindowsServerTests =
 
             if populated then
                 File.WriteAllText(Path.Combine(path, "b.txt"), "captured under the live child")
+
+            if renameRestart then
+                // Stop after the live replacement's child moved, before its pending paths follow.
+                localSql
+                    copyB
+                    "CREATE TRIGGER interrupt_child_rename BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction='local' AND instr(OLD.operation_json,'Library/Outer/Empty')>0 AND instr(NEW.operation_json,'Library/Outer/Z')>0 BEGIN SELECT RAISE(ABORT,'child rename interrupted'); END;"
+                |> ignore
+
+                let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+                Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+                Assert.That(Directory.Exists(path), Is.False)
+                Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", name, "Z", "other.txt")), Is.EqualTo "belongs to Drafts")
+
+                let pending =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.filter (fun op -> op.Direction = "local")
+                    |> Array.exactlyOne
+
+                Assert.That(pending.SourcePath, Is.EqualTo $"Library/{relative}")
+                Assert.That(pending.Terminal, Is.False)
+                localSql copyB "DROP TRIGGER interrupt_child_rename;" |> ignore
 
             if scenario = "restart" then
                 // Stop only on the return from Drafts, after the restored parent has been prepared.
@@ -6513,7 +6540,9 @@ module LibrarySynchronizationWindowsServerTests =
             let files = if emptyDirectory then [||] else [| relative, "belongs to Outer" |]
 
             let files =
-                if renamed then
+                if renameRestart then
+                    [| "Drafts/Z/other.txt", "belongs to Drafts" |]
+                elif renamed then
                     Array.append files [| $"Drafts/{other}", "belongs to Drafts" |]
                 else
                     files
@@ -6525,7 +6554,9 @@ module LibrarySynchronizationWindowsServerTests =
                     files
 
             let folders =
-                if sameName && emptyDirectory then
+                if renameRestart then
+                    [| name; relative; "Drafts"; "Drafts/Z" |]
+                elif sameName && emptyDirectory then
                     [| name; relative; "Drafts"; "Drafts/Empty" |]
                 elif renamed then
                     [| name; "Drafts" |]
@@ -6579,7 +6610,12 @@ module LibrarySynchronizationWindowsServerTests =
                 if renamed then
                     Assert.That((liveItemNamed copy repositoryId "Drafts").ItemId, Is.EqualTo replacement.ItemId)
 
-                    if sameName then
+                    if renameRestart then
+                        let moved = liveItemNamed copy repositoryId "Z"
+                        Assert.That(moved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some replacement.ItemId))
+                        Assert.That(moved.ItemId, Is.EqualTo (liveItemNamed copyA repositoryId "Z").ItemId)
+                        Assert.That(moved.ItemId, Is.Not.EqualTo saved.ItemId)
+                    elif sameName then
                         Assert.That((childOf replacement.ItemId).ItemId, Is.Not.EqualTo saved.ItemId)
                     else
                         Assert.That((liveItemNamed copy repositoryId "other.txt").Namespace.Value.Parent.ItemId, Is.EqualTo(Some replacement.ItemId))
@@ -6596,6 +6632,10 @@ module LibrarySynchronizationWindowsServerTests =
     /// Edits follow the original item. Pending children of the live replacement stay under that replacement.
     [<TestCase("edit"); TestCase("populated")>]
     let DeletedLocationReplacementOwnership (scenario: string) = replacementLeavesAsync true (scenario = "populated") scenario
+
+    /// A prepared rename of the live child must replay before the original parent returns.
+    [<Test>]
+    let DeletedLocationChildRenameRestart () = replacementLeavesAsync true true "rename-restart"
 
     /// A file took the deleted directory's name. Stop B after the rename on disk but before SQLite records it.
     /// A fresh CLI must find the retained child without creating it again or overwriting A's file.
