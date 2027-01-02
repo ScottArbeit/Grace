@@ -1206,6 +1206,44 @@ module BranchServerTestHelpers =
                 }
         }
 
+    /// Add conflict.txt independently on both Branches so NoConflicts blocks this Promotion.
+    let conflictingPromotionAsync (repository: string) (ct: Threading.CancellationToken) =
+        task {
+            let policy =
+                Parameters.Repository.SetConflictResolutionPolicyParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repository,
+                    ConflictResolutionPolicy = nameof ConflictResolutionPolicy.NoConflicts,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/repository/setConflictResolutionPolicy", createJsonContent policy, ct)
+            let! body = response.Content.ReadAsStringAsync ct
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
+            let upload path content = uploadTextFileAsync repository path content
+            let! theirs = upload "conflict.txt" $"theirs {repository}\n"
+            let! receivingFile = upload "receiving.txt" $"receiving {repository}\n"
+            let! promotion = createBasedPromotionAsync repository "Peer" [ receivingFile ] [ theirs ]
+            let! mainId = stagingBranchId repository
+            let! main = getBranchAsync repository mainId
+            let! target = createBranchAsync repository main $"PeerTarget{Guid.NewGuid():N}"
+            do! enablePromotionAsync repository target
+            do! enableAssignAsync repository target
+            let! ours = upload "conflict.txt" $"ours {repository}\n"
+            let! targetRoot = saveRootWithFilesAsync repository [ ours ]
+            let! assignedId = createRootReferenceAsync repository "/branch/assign" target targetRoot
+
+            let pointer: PromotionSet.PromotionPointer =
+                {
+                    BranchId = promotion.Receiving.BranchId
+                    ReferenceId = promotion.PromotionReferenceId
+                    DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                }
+
+            return target, pointer, assignedId, targetRoot.DirectoryVersionId
+        }
+
     /// Saves branch reference through the branch test routes.
     let private saveBranchReferenceAsync repositoryId (branch: Branch.BranchDto) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         task {

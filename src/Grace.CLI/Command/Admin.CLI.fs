@@ -112,7 +112,7 @@ module Admin =
                 new Option<String>(
                     "--actor-name",
                     Required = false,
-                    Description = "Filter by target actor name (e.g., Branch, Repository, Owner).",
+                    Description = "Filter by target actor name (e.g., BranchActor, RepositoryActor, OwnerActor).",
                     Arity = ArgumentArity.ZeroOrOne
                 )
 
@@ -163,7 +163,7 @@ module Admin =
                 new Option<String>(
                     "--actor-name",
                     Required = true,
-                    Description = "The target actor name (e.g., Branch, Repository, Owner).",
+                    Description = "The target actor name (e.g., BranchActor, RepositoryActor, OwnerActor).",
                     Arity = ArgumentArity.ExactlyOne
                 )
 
@@ -196,18 +196,13 @@ module Admin =
 
             /// Routes the list reminders command from parsed options through validation, the SDK call, and result rendering.
             let listRemindersImpl (parseResult: ParseResult) : Tasks.Task<int> =
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
-                let validateIncomingParameters =
-                    parseResult
-                    |> Grace.CLI.Common.Validations.CommonValidations
+                let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                 match validateIncomingParameters with
-                | Error error ->
-                    Task.FromResult(
-                        GraceResult.Error error
-                        |> renderOutput parseResult
-                    )
+                | Error error -> Task.FromResult(GraceResult.Error error |> renderOutput parseResult)
                 | Ok _ ->
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -228,10 +223,7 @@ module Admin =
                                 (parseResult.GetValue(Options.actorName)
                                  |> Option.ofObj
                                  |> Option.defaultValue ""),
-                            DueAfter =
-                                (parseResult.GetValue(Options.dueAfter)
-                                 |> Option.ofObj
-                                 |> Option.defaultValue ""),
+                            DueAfter = (parseResult.GetValue(Options.dueAfter) |> Option.ofObj |> Option.defaultValue ""),
                             DueBefore =
                                 (parseResult.GetValue(Options.dueBefore)
                                  |> Option.ofObj
@@ -295,8 +287,7 @@ module Admin =
                 task {
                     try
                         return! listRemindersImpl parseResult
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             renderOutput
                                 parseResult
@@ -312,11 +303,10 @@ module Admin =
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
                 task {
                     try
-                        if parseResult |> verbose then printParseResult parseResult
+                        if parseResult |> verbose then
+                            printParseResult parseResult
 
-                        let validateIncomingParameters =
-                            parseResult
-                            |> Grace.CLI.Common.Validations.CommonValidations
+                        let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                         match validateIncomingParameters with
                         | Ok _ ->
@@ -359,8 +349,7 @@ module Admin =
                                 return result |> renderOutput parseResult
                         | Error error -> return Error error |> renderOutput parseResult
 
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             renderOutput
                                 parseResult
@@ -376,11 +365,10 @@ module Admin =
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
                 task {
                     try
-                        if parseResult |> verbose then printParseResult parseResult
+                        if parseResult |> verbose then
+                            printParseResult parseResult
 
-                        let validateIncomingParameters =
-                            parseResult
-                            |> Grace.CLI.Common.Validations.CommonValidations
+                        let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                         match validateIncomingParameters with
                         | Ok _ ->
@@ -415,8 +403,7 @@ module Admin =
                             return result |> renderOutput parseResult
                         | Error error -> return Error error |> renderOutput parseResult
 
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             renderOutput
                                 parseResult
@@ -432,11 +419,10 @@ module Admin =
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
                 task {
                     try
-                        if parseResult |> verbose then printParseResult parseResult
+                        if parseResult |> verbose then
+                            printParseResult parseResult
 
-                        let validateIncomingParameters =
-                            parseResult
-                            |> Grace.CLI.Common.Validations.CommonValidations
+                        let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                         match validateIncomingParameters with
                         | Ok _ ->
@@ -472,8 +458,7 @@ module Admin =
                             return result |> renderOutput parseResult
                         | Error error -> return Error error |> renderOutput parseResult
 
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             renderOutput
                                 parseResult
@@ -489,11 +474,10 @@ module Admin =
             override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
                 task {
                     try
-                        if parseResult |> verbose then printParseResult parseResult
+                        if parseResult |> verbose then
+                            printParseResult parseResult
 
-                        let validateIncomingParameters =
-                            parseResult
-                            |> Grace.CLI.Common.Validations.CommonValidations
+                        let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                         match validateIncomingParameters with
                         | Ok _ ->
@@ -529,8 +513,7 @@ module Admin =
                             return result |> renderOutput parseResult
                         | Error error -> return Error error |> renderOutput parseResult
 
-                    with
-                    | ex ->
+                    with ex ->
                         return
                             renderOutput
                                 parseResult
@@ -541,17 +524,14 @@ module Admin =
         /// Runs the create command, sending the request with the given function and printing the server's confirmation.
         let internal createHandlerWith (createReminder: CreateReminderParameters -> Task<GraceResult<String>>) (parseResult: ParseResult) =
             // --select asks for JSON even when the output format is Normal or Verbose, so nothing else may reach stdout.
-            let showText =
-                (parseResult |> hasOutput)
-                && not (parseResult |> json)
+            let showText = (parseResult |> hasOutput) && not (parseResult |> json)
 
             task {
                 try
-                    if showText && (parseResult |> verbose) then printParseResult parseResult
+                    if showText && (parseResult |> verbose) then
+                        printParseResult parseResult
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
+                    let validateIncomingParameters = parseResult |> Grace.CLI.Common.Validations.CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -599,8 +579,7 @@ module Admin =
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult

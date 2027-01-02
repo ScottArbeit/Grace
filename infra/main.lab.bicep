@@ -115,7 +115,6 @@ module redisContainer 'modules/redis-container.bicep' = {
   }
 }
 
-output profile string = 'infrastructure-lab'
 output storageAccountName string = storage.outputs.accountName
 output cosmosEndpoint string = cosmos.outputs.endpoint
 output cosmosDatabaseName string = cosmos.outputs.databaseName
@@ -126,7 +125,3 @@ output serviceBusEventSubscription string = serviceBus.outputs.eventSubscription
 output serviceBusRetryTopic string = serviceBus.outputs.retryTopicName
 output serviceBusRetrySubscription string = serviceBus.outputs.retrySubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
-output redisContainerGroupName string = redisContainer.outputs.containerGroupName
-output redisContainerImage string = redisContainer.outputs.image
-output redisEndpoint string = redisContainer.outputs.fqdn
-output redisTlsPort int = redisContainer.outputs.tlsPort
