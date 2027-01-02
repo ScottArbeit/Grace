@@ -614,6 +614,74 @@ type StorageContentBlockSdkContract() =
             Assert.That(error.Error, Does.Contain("stable replay manifest address"))
             Assert.That(error.CorrelationId, Is.EqualTo("corr-tampered-replay"))
 
+    /// Stalled early reads must leave room for required reads from both small and large submissions.
+    [<Test; NonParallelizable>]
+    member _.ClaimedMetadataReadsDrainInOrderAndLeaveRoomForAnotherUpload() =
+        task {
+            let pool = StoragePoolId "pool"
+            let pending = TaskCompletionSource<ContentBlockMetadata option>()
+            let later = TaskCompletionSource<ContentBlockMetadata option>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let calls = System.Collections.Concurrent.ConcurrentQueue<string>()
+
+            /// Hold every admitted read until the test records which submissions got through.
+            let read (claim: ClaimedReuseRange) =
+                calls.Enqueue claim.ContentBlockAddress
+
+                match claim.ContentBlockAddress with
+                | "later" -> later.Task
+                | _ -> pending.Task
+
+            /// Build one claim per address, including when the manifest repeats a block.
+            let submit addresses =
+                let blocks =
+                    addresses
+                    |> List.mapi (fun i address -> ContentBlock.Create(address, int64 i, 1L))
+
+                let claims: ClaimedReuseRange array =
+                    addresses
+                    |> List.distinct
+                    |> List.map (fun address ->
+                        {
+                            StoragePoolId = pool
+                            ContentBlockAddress = address
+                            OrdinalStart = 0
+                            OrdinalCount = 1
+                            PhysicalOffset = 0L
+                            PhysicalLength = 1L
+                            MetadataVersion = 1L
+                            ClaimedAt = NodaTime.Instant.FromUnixTimeSeconds 0L
+                        })
+                    |> List.toArray
+
+                let session = { UploadSessionDto.Default with StoragePoolId = pool; ClaimedReuseRanges = claims }
+                Storage.loadClaimedMetadataWithRead read session (FileManifest.Create("manifest", int64 blocks.Length, blocks)) "test"
+
+            let first = submit [ "first"; "later"; "first"; "unreachable" ]
+            let beforeDuplicate = calls.ToArray()
+            let second = submit [ for i in 1..20 -> string i ]
+            let large = submit [ for i in 21..40 -> string i ]
+            let third = submit [ "a"; "b" ]
+            let singles = [| for i in 1..4 -> submit [ $"single{i}" ] |]
+            let admitted = calls.ToArray()
+            pending.SetResult None
+            let returnedBeforeDrain = first.IsCompleted
+            later.SetException(IOException "dropped connection")
+            let! results = Task.WhenAll(Array.append [| first; second; large; third |] singles)
+            Assert.That(beforeDuplicate, Is.EqualTo(box [| "first"; "later" |]))
+            Assert.That(admitted, Does.Contain "a", "A two-block submission must also get its required read.")
+
+            for i in 1..4 do
+                Assert.That(admitted, Does.Contain $"single{i}")
+
+            Assert.That(admitted, Does.Contain "4", "The large upload should still start several independent reads.")
+            Assert.That(admitted.Length, Is.LessThanOrEqualTo 16)
+            Assert.That(returnedBeforeDrain, Is.False)
+
+            match results[0] with
+            | Error error -> Assert.That(error.Error, Does.Contain "absent for first")
+            | Ok _ -> Assert.Fail "The missing first block must prevent hydration."
+        }
+
     /// Verifies that finalize Claimed Reuse Evidence Allows Equivalent Current State But Fails Closed On Unsafe Drift.
     [<Test>]
     member _.FinalizeClaimedReuseEvidenceAllowsEquivalentCurrentStateButFailsClosedOnUnsafeDrift() =

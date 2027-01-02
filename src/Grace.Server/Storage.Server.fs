@@ -646,27 +646,95 @@ module Storage =
             | Error error -> return Error error
         }
 
-    /// Coordinates load claimed metadata for finalize with processing for Grace Server.
-    let private loadClaimedMetadataForFinalizeWith
-        (rangeMatches: ClaimedReuseRange -> ContentBlockMetadata -> bool)
-        (evidenceMetadata: ClaimedReuseRange -> ContentBlockMetadata -> ContentBlockMetadata)
-        staleOrIncompleteMessage
-        (requestContext: UploadSessionRequestContext)
-        (manifest: FileManifest)
-        correlationId
-        =
+    /// Use the Grace Server storage limit across all concurrent finalize requests in this process.
+    let private claimedMetadataReadLimit = Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism
+
+    /// Leave nine slots for required reads so stalled early reads cannot crowd out smaller submissions.
+    let private earlyReadLimit = claimedMetadataReadLimit / 2 - 1
+
+    /// Limit early reads across submissions, even when several start at once.
+    let private earlyReadSlots = new System.Threading.SemaphoreSlim(earlyReadLimit, earlyReadLimit)
+
+    /// Count every claimed metadata read, including reads that must run in sequence.
+    let private claimedMetadataReadSlots = new System.Threading.SemaphoreSlim(claimedMetadataReadLimit, claimedMetadataReadLimit)
+
+    /// Release both reservations even if creating the proxy or reloading the actor fails.
+    let private readClaimedMetadata early (read: ClaimedReuseRange -> Task<ContentBlockMetadata option>) claimedRange =
         task {
-            let storagePoolId = requestContext.SessionForScope.StoragePoolId
+            if not early then
+                do! claimedMetadataReadSlots.WaitAsync()
 
-            let manifestBlocks = manifestBlocksRequiringClaimedMetadata requestContext.SessionForScope manifest
+            try
+                return! read claimedRange
+            finally
+                claimedMetadataReadSlots.Release() |> ignore
 
+                if early then
+                    earlyReadSlots.Release() |> ignore
+        }
+
+    /// Never queue an early read ahead of another submission's required read.
+    let private tryReserveEarlyRead () =
+        if not (earlyReadSlots.Wait 0) then
+            false
+        elif claimedMetadataReadSlots.Wait 0 then
+            true
+        else
+            earlyReadSlots.Release() |> ignore
+            false
+
+    /// While the current Get is pending, use free slots for the next distinct, single-candidate blocks.
+    let private startFollowingClaimedMetadataReads
+        (session: UploadSessionDto)
+        (blocks: ContentBlock array)
+        start
+        getMetadata
+        (pending: Queue<ClaimedReuseRange array * Task<ContentBlockMetadata option>>)
+        =
+        let addresses = HashSet<ContentBlockAddress>()
+        let current = blocks[start]
+        addresses.Add current.Address |> ignore
+        let mutable reading = current.Size > 0L && not (String.IsNullOrWhiteSpace current.Address)
+        let mutable next = start + 1
+
+        // Bound the extra work on failure even if slots become available while starting the group.
+        while reading && next < blocks.Length && next - start <= earlyReadLimit do
+            let block = blocks[next]
+
+            if
+                block.Size <= 0L
+                || String.IsNullOrWhiteSpace block.Address
+                || not (addresses.Add block.Address)
+            then
+                reading <- false
+            else
+                match claimedRangesForManifestBlockNewestFirst session block.Address with
+                | [| claimedRange |] as candidates when claimedRange.StoragePoolId = session.StoragePoolId && tryReserveEarlyRead () ->
+                    let read = readClaimedMetadata true getMetadata claimedRange
+                    pending.Enqueue(candidates, read)
+                    reading <- not read.IsCompleted
+                    next <- next + 1
+                | _ -> reading <- false
+
+    /// Validate each result in manifest order, including failures from actor reads that finished out of order.
+    let internal loadClaimedMetadataWithRead getMetadata (session: UploadSessionDto) (manifest: FileManifest) correlationId =
+        task {
+            let storagePoolId = session.StoragePoolId
+            let manifestBlocks = manifestBlocksRequiringClaimedMetadata session manifest
+
+            let pending = Queue<ClaimedReuseRange array * Task<ContentBlockMetadata option>>()
             let metadata = ResizeArray<ContentBlockMetadata>()
             let mutable error = None
             let mutable index = 0
 
             while error.IsNone && index < manifestBlocks.Length do
                 let block = manifestBlocks[index]
-                let candidates = claimedRangesForManifestBlockNewestFirst requestContext.SessionForScope block.Address
+
+                let candidates, prefetched =
+                    match pending.TryDequeue() with
+                    | true, (candidates, read) -> candidates, Some read
+                    | _ -> claimedRangesForManifestBlockNewestFirst session block.Address, None
+
                 let validatedCandidates = ResizeArray<ClaimedReuseRange * ContentBlockMetadata>()
                 let mutable firstError = None
                 let mutable candidateIndex = 0
@@ -683,13 +751,25 @@ module Storage =
                                         correlationId
                                 )
                     else
-                        let metadataActor =
-                            grainFactory.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(
-                                Grace.Actors.ContentBlockMetadataActorKey.Create claimedRange.StoragePoolId claimedRange.ContentBlockAddress,
-                                correlationId
-                            )
+                        let read =
+                            match prefetched with
+                            | Some read -> read
+                            | None -> readClaimedMetadata false getMetadata claimedRange
 
-                        let! authoritativeMetadata = metadataActor.Get correlationId
+                        if
+                            prefetched.IsNone
+                            && not read.IsCompleted
+                            && candidates.Length = 1
+                            && index + 1 < manifestBlocks.Length
+                        then
+                            startFollowingClaimedMetadataReads session manifestBlocks index getMetadata pending
+
+                            if pending.Count > 0 then
+                                // Drain the group, then await each task in manifest order so a later exception cannot mask an earlier error.
+                                let group = Task.WhenAll(pending |> Seq.map (fun (_, later) -> later :> Task))
+                                do! group.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+
+                        let! authoritativeMetadata = read
 
                         match authoritativeMetadata with
                         | None ->
@@ -700,9 +780,14 @@ module Storage =
                                             $"Authoritative ContentBlockMetadata is absent for {claimedRange.ContentBlockAddress}; claimed reuse cannot be finalized."
                                             correlationId
                                     )
-                        | Some authoritativeMetadata when not (rangeMatches claimedRange authoritativeMetadata) ->
+                        | Some authoritativeMetadata when not (authoritativeClaimedRangeMatchesForFinalize claimedRange authoritativeMetadata) ->
                             if firstError.IsNone then
-                                firstError <- Some(GraceError.Create $"{staleOrIncompleteMessage} {claimedRange.ContentBlockAddress}." correlationId)
+                                firstError <-
+                                    Some(
+                                        GraceError.Create
+                                            $"Authoritative ContentBlockMetadata is stale or incomplete for claimed reuse range {claimedRange.ContentBlockAddress}."
+                                            correlationId
+                                    )
                         | Some authoritativeMetadata -> validatedCandidates.Add((claimedRange, authoritativeMetadata))
 
                     candidateIndex <- candidateIndex + 1
@@ -720,7 +805,7 @@ module Storage =
                             validatedCandidates
                             |> Seq.tryFind (fun (validatedClaim, _) -> validatedClaim = coveredClaim)
                         with
-                        | Some(validatedClaim, authoritativeMetadata) -> metadata.Add(evidenceMetadata validatedClaim authoritativeMetadata)
+                        | Some(_, authoritativeMetadata) -> metadata.Add authoritativeMetadata
                         | None -> ()
 
                         coveredClaimIndex <- coveredClaimIndex + 1
@@ -744,13 +829,17 @@ module Storage =
 
     /// Coordinates load claimed metadata for finalize processing for Grace Server.
     let private loadClaimedMetadataForFinalize (requestContext: UploadSessionRequestContext) (manifest: FileManifest) correlationId =
-        loadClaimedMetadataForFinalizeWith
-            authoritativeClaimedRangeMatchesForFinalize
-            (fun _ authoritativeMetadata -> authoritativeMetadata)
-            "Authoritative ContentBlockMetadata is stale or incomplete for claimed reuse range"
-            requestContext
-            manifest
-            correlationId
+        /// Read the same metadata actor for each candidate in the session's storage pool.
+        let getMetadata (claimedRange: ClaimedReuseRange) =
+            let metadataActor =
+                grainFactory.CreateActorProxyWithCorrelationId<IContentBlockMetadataActor>(
+                    Grace.Actors.ContentBlockMetadataActorKey.Create claimedRange.StoragePoolId claimedRange.ContentBlockAddress,
+                    correlationId
+                )
+
+            metadataActor.Get correlationId
+
+        loadClaimedMetadataWithRead getMetadata requestContext.SessionForScope manifest correlationId
 
     /// Implements hydrate finalize evidence from claimed metadata for the server request pipeline.
     let private hydrateFinalizeEvidenceFromClaimedMetadata
