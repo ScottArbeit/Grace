@@ -87,9 +87,6 @@ module Text =
         let FullHashes = "--full-hashes"
 
         [<Literal>]
-        let FullSha = "--full-sha"
-
-        [<Literal>]
         let GraceConfig = "--grace-config"
 
         [<Literal>]
@@ -127,9 +124,6 @@ module Text =
 
         [<Literal>]
         let NewName = "--new-name"
-
-        [<Literal>]
-        let Offline = "--offline"
 
         [<Literal>]
         let OrganizationId = "--organization-id"

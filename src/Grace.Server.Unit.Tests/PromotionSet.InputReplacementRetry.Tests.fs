@@ -64,10 +64,7 @@ type PromotionSetInputReplacementRetryTests() =
         let firstMain = promotion [] [ shared; "main.txt", "1" ]
         let movedMain = promotion [] [ shared; "main.txt", "2" ]
 
-        let basedOnOriginal =
-            [
-                ReferenceLinkType.BasedOn original.ReferenceId
-            ]
+        let basedOnOriginal = [ ReferenceLinkType.BasedOn original.ReferenceId ]
 
         let firstInput = promotion basedOnOriginal [ shared; "first-only.txt", "3" ]
         let revisedInput = promotion basedOnOriginal [ shared; "revised-only.txt", "4" ]
@@ -84,15 +81,19 @@ type PromotionSetInputReplacementRetryTests() =
                 let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
 
                 if kind = typeof<IBranchActor> then
-                    ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = main }))
+                    ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
+                        if methodInfo.Name = "GetLatestPromotion" then
+                            box (Task.FromResult ReferenceDto.Default)
+                        else
+                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = main }))
                     |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                     |> box
                 elif kind = typeof<IRepositoryActor> then
-                    ActorTestHarness.dispatchProxy<IRepositoryActor> (fun _ _ -> box (Task.FromResult Grace.Types.Repository.RepositoryDto.Default))
+                    ActorTestHarness.dispatchProxy<IRepositoryActor>(fun _ _ -> box (Task.FromResult Grace.Types.Repository.RepositoryDto.Default))
                     |> ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                     |> box
                 elif kind = typeof<IReferenceActor> then
-                    ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
+                    ActorTestHarness.dispatchProxy<IReferenceActor>(fun _ _ ->
                         [ original; firstInput; revisedInput ]
                         |> List.find (fun reference -> reference.ReferenceId = key)
                         |> Task.FromResult
@@ -100,7 +101,7 @@ type PromotionSetInputReplacementRetryTests() =
                     |> ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                     |> box
                 elif kind = typeof<IDirectoryVersionActor> then
-                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
+                    ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun methodInfo arguments ->
                         let dto () = { DirectoryVersionDto.Default with DirectoryVersion = directoryVersions[key] }
 
                         match methodInfo.Name with
@@ -108,7 +109,7 @@ type PromotionSetInputReplacementRetryTests() =
                         | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto () |]))
                         | "Handle" ->
                             match unbox<DirectoryVersionCommand> arguments[0] with
-                            | DirectoryVersionCommand.Create (directoryVersion, _) ->
+                            | DirectoryVersionCommand.Create(directoryVersion, _) ->
                                 directoryVersions.Add(key, directoryVersion)
                                 box (Task.FromResult(Ok(GraceReturnValue.Create "Created." "create"): GraceResult<string>))
                             | command -> failwith $"Unexpected DirectoryVersion command {command}."
@@ -155,6 +156,7 @@ type PromotionSetInputReplacementRetryTests() =
                                     Option.None
                                 )
                             Metadata = EventMetadata.New "create" "alice"
+                            RecomputeIdentity = Skippable.Skip
                             BlockedDetails = Skippable.Skip
                         }
 
@@ -199,7 +201,7 @@ type PromotionSetInputReplacementRetryTests() =
 
                     let firstStep =
                         match snd firstHistory[3] with
-                        | StepsUpdated ([ step ], _) -> step
+                        | StepsUpdated([ step ], _) -> step
                         | other -> failwith $"Expected one computed step, but found {other}."
 
                     // Main moves, and the replacement is interrupted.
@@ -211,8 +213,10 @@ type PromotionSetInputReplacementRetryTests() =
                         fun _ ->
                             attempts <- attempts + 1
 
-                            if interruption = "input-rejected"
-                               || interruption = "start-rejected" && attempts = 2 then
+                            if
+                                interruption = "input-rejected"
+                                || interruption = "start-rejected" && attempts = 2
+                            then
                                 raise (TimeoutException "The write never reached storage.")
 
                     if interruption = "input-reply-lost" then
@@ -288,22 +292,8 @@ type PromotionSetInputReplacementRetryTests() =
                     // Both submissions keep their own input, original base, computation base and result.
                     for step, input, computedAgainst, result in
                         [
-                            firstStep,
-                            firstInput,
-                            firstMain,
-                            [
-                                "first-only.txt", "3"
-                                "main.txt", "1"
-                                shared
-                            ]
-                            revisedStep,
-                            revisedInput,
-                            movedMain,
-                            [
-                                "main.txt", "2"
-                                "revised-only.txt", "4"
-                                shared
-                            ]
+                            firstStep, firstInput, firstMain, [ "first-only.txt", "3"; "main.txt", "1"; shared ]
+                            revisedStep, revisedInput, movedMain, [ "main.txt", "2"; "revised-only.txt", "4"; shared ]
                         ] do
                         Assert.That(step.OriginalPromotion, Is.EqualTo(pointer input))
                         Assert.That(step.OriginalBasePromotionReferenceId, Is.EqualTo(original.ReferenceId))

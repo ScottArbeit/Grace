@@ -21,7 +21,7 @@ Grace assumes that AI belongs in the version control system, reacting to events 
 
 Along with version control, Grace is designed to capture the work items, the prompts, the specifications, the model versions, and so much more - everything that goes into doing agentic coding - so you and your agents have the best possible context to complete the work successfully, and review it with confidence.
 
-All you have to do is tell your agents to run `grace agent bootstrap` at the start of the session. Grace and your agents will take care of the rest, automatically capturing what's going on. The `bootstrap` is customizable, and Grace will even help you customize it.
+All you have to do is tell your agents to run `grace agent bootstrap` at the start of every session. It prints a short guide that names the current Owner, Organization, Repository, and Branch, and shows your agents which Grace commands to use and when.
 
 In the repository, you define which events call your webhooks, and which promotions need approval before they go through, and Grace Server will do the rest.
 
@@ -74,6 +74,11 @@ In normal development and debugging, there are three steps to running Grace.
 ### First time setup
 
 The first-time steps use local emulators for storage and test authentication for Grace. Configure a development Service Bus topic and subscription before starting Aspire. See [Azure Service Bus for Local Aspire](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
+
+Grace Server also needs one of these settings before it starts:
+
+- `grace__operations__sql__connectionstring`, the connection string of an existing SQL Server 2025 database, where Grace keeps its storage history.
+- `grace__operations__sql__local_only=true`, to run on your own machine without SQL Server. Grace then keeps no storage history. See [Operations SQL](src/docs/ENVIRONMENT.md#operations-sql).
 
 1. **Install prerequisites** for your platform:
    - [.NET SDK 11.0.100](https://dotnet.microsoft.com/en-us/download), selected by `global.json`
@@ -131,13 +136,21 @@ The first-time steps use local emulators for storage and test authentication for
     grace connect demo/sandbox/hello
 
     # Initialize the repo with the contents of the current directory
-    grace repository init --directory .
+    grace repository init
     ```
 
     To see your current state:
 
     ```powershell
     grace status
+    ```
+
+    Your first Branch, `main`, accepts Promotions but not Checkpoints or Commits. Create a child Branch before you make your first ones. Grace switches to the new Branch for you:
+
+    ```powershell
+    grace branch create --branch-name first-change --parent-branch-name main
+    grace checkpoint -m "First checkpoint"
+    grace commit -m "First commit"
     ```
 
     To see what's changed in your branch vs. previous states, use `grace diff`:
@@ -148,6 +161,10 @@ The first-time steps use local emulators for storage and test authentication for
     grace diff checkpoint
     ```
 
+### Run a separate server for each worktree (Windows only)
+
+`-Isolated` starts a server that belongs to one worktree, beside any others. It runs only on Windows and has its own requirements. See [Isolated DebugLocal](src/docs/ENVIRONMENT.md#isolated-debuglocal-for-parallel-worktrees).
+
 ### Verify the CLI can talk to the server
 
 Once you have `GRACE_SERVER_URI` and `GRACE_TOKEN` set, run:
@@ -156,21 +173,26 @@ Once you have `GRACE_SERVER_URI` and `GRACE_TOKEN` set, run:
 grace authenticate whoami
 ```
 
-For a read-only diagnostic report that checks local configuration, authentication environment, local state, and
-machine-readable output shape, run:
+Run `grace doctor` to check your configuration, authentication environment, and local state.
+Every diagnostic run checks Grace Server at `/healthz`, even when you select only local checks.
+If Doctor cannot reach the server or the health check fails, it reports the failure and exits with code 1.
 
 ```powershell
 grace doctor
 grace --output Json doctor --select Status
 ```
 
-Server probes are non-default checks. To run them explicitly, select the `Server` category or a specific `server.*`
-check ID:
+To run only the server checks, use `--check Server`. To run one check, select it by ID. The principal check uses a valid
+`GRACE_TOKEN` when available. The working-tree scan uses the authenticated SDK to read the Repository Library
+catalog and excludes Library paths. If Doctor cannot read the catalog, it fails the check without scanning files.
 
 ```powershell
 grace doctor --check Server
 grace doctor --check server.healthz.reachable
+grace doctor --check working-tree.scan
 ```
+
+Use `grace doctor --help`, `--list-checks`, `--schema`, or `--examples` without a server connection.
 
 ### Machine-readable CLI output
 
@@ -307,8 +329,6 @@ Grace is evolving quickly. Strap in....
 ### Improved database backpressure handling
 
 ### AI review of changes, with prompts you write and models you choose, and agent skills to help you create and update the review policies
-
-### `grace agent bootstrap` command to give coding agents context for using Grace
 
 ### Ergonomics
 

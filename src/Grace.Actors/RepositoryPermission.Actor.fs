@@ -1,13 +1,11 @@
 namespace Grace.Actors
 
 open Grace.Actors.Constants
-open Grace.Actors.Context
 open Grace.Actors.Interfaces
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Types.Authorization
 open Grace.Types.Common
-open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Runtime
 open System
@@ -28,12 +26,8 @@ module RepositoryPermission =
 
     /// Implements the Orleans grain for repository permission actor.
     type RepositoryPermissionActor
-        (
-            [<PersistentState(StateName.RepositoryPermission, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryPermissionState>
-        ) =
+        ([<PersistentState(StateName.RepositoryPermission, Grace.Shared.Constants.GraceActorStorage)>] state: IPersistentState<RepositoryPermissionState>) =
         inherit Grain()
-
-        let log = loggerFactory.CreateLogger("RepositoryPermission.Actor")
 
         let mutable permissionState = RepositoryPermissionState.Empty
 
@@ -42,15 +36,16 @@ module RepositoryPermission =
 
             Task.CompletedTask
 
-        /// Persists the updated RepositoryPermission actor state through the Orleans storage provider.
+        /// Persists the updated RepositoryPermission actor state through the Orleans storage provider. If that fails, the storage provider
+        /// retires this activation, because the change is already in memory (RetireOnFailedSaveStorage).
         member private this.SaveState() =
             task {
                 state.State <- permissionState
 
                 if permissionState.PathPermissions |> List.isEmpty then
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.ClearStateAsync())
+                    do! state.ClearStateAsync()
                 else
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.WriteStateAsync())
+                    do! state.WriteStateAsync()
             }
 
         /// Stores upsert data in the RepositoryPermission actor state.

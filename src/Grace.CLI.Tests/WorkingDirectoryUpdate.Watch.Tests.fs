@@ -41,25 +41,25 @@ module WorkingDirectoryUpdateWatchTests =
             member _.OpenReadAsync(_, _) = Task.FromResult(new MemoryStream(bytes, writable = false) :> Stream)
             member _.Dispose() = ()
 
-    /// Creates one complete root status containing a single direct file.
-    let private status (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (path: string) (bytes: byte array) =
+    /// Describes a file with the same bytes and timestamp as the working copy.
+    let private trackedFile (path: string) (bytes: byte array) modified =
         let sha256, blake3 = hashes bytes
 
-        let file =
-            LocalFileVersion.CreateWithHashes
-                (RelativePath path)
-                sha256
-                blake3
-                false
-                (int64 bytes.Length)
-                (Grace.Shared.Utilities.getCurrentInstant ())
-                true
-                DateTime.UtcNow
+        LocalFileVersion.CreateWithHashes
+            (RelativePath path)
+            sha256
+            blake3
+            false
+            (int64 bytes.Length)
+            (Grace.Shared.Utilities.getCurrentInstant ())
+            true
+            modified
 
+    /// Creates a root status from its direct files.
+    let private rootStatus (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (files: LocalFileVersion array) =
         let entries =
-            [|
-                Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
-            |]
+            files
+            |> Array.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
 
         let root =
             LocalDirectoryVersion.CreateWithHashes
@@ -71,8 +71,8 @@ module WorkingDirectoryUpdateWatchTests =
                 (Services.computeSha256ForDirectoryEntries (RelativePath RootDirectoryPath) entries)
                 (Services.computeBlake3ForDirectory (RelativePath RootDirectoryPath) entries)
                 (List<DirectoryVersionId>())
-                (List<LocalFileVersion>([| file |]))
-                file.Size
+                (List<LocalFileVersion>(files))
+                (files |> Array.sumBy (fun file -> file.Size))
                 DateTime.UtcNow
 
         let index = GraceIndex()
@@ -86,16 +86,18 @@ module WorkingDirectoryUpdateWatchTests =
         },
         root
 
+    /// Creates one complete root status containing a single direct file.
+    let private status configuration rootId path bytes = rootStatus configuration rootId [| trackedFile path bytes DateTime.UtcNow |]
+
     /// Builds exact prepared content for one single-file target status.
     let private preparedContent (path: string) bytes =
         let sha256, blake3 = hashes bytes
 
         let manifest =
-            WorkingDirectoryUpdateContracts.PreparedManifest.create [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(
-                                                                          RelativePath path,
-                                                                          sha256,
-                                                                          blake3
-                                                                      ) ]
+            WorkingDirectoryUpdateContracts.PreparedManifest.create
+                [
+                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(RelativePath path, sha256, blake3)
+                ]
             |> required
 
         WorkingDirectoryUpdateContracts.PreparedContent.create manifest (new ByteReader(path, bytes)) CancellationToken.None
@@ -166,8 +168,7 @@ module WorkingDirectoryUpdateWatchTests =
             configuration.GraceObjectCacheFile <- configuration.GraceStatusFile
             configuration.ConfigurationDirectory <- configuration.GraceDirectory
 
-            Directory.CreateDirectory(configuration.ConfigurationDirectory)
-            |> ignore
+            Directory.CreateDirectory(configuration.ConfigurationDirectory) |> ignore
 
             saveConfigFile (Path.Combine(configuration.ConfigurationDirectory, GraceConfigFileName)) configuration
             resetConfiguration ()
@@ -180,7 +181,360 @@ module WorkingDirectoryUpdateWatchTests =
             resetConfiguration ()
             SqliteConnection.ClearAllPools()
 
-            if Directory.Exists(root) then Directory.Delete(root, true)
+            if Directory.Exists(root) then
+                Directory.Delete(root, true)
+
+    /// A skipped refresh can leave both the status file and its parent directory absent.
+    let private cleanWatchStatus (ipc: string) =
+        if File.Exists(ipc) then
+            File.Delete(ipc)
+
+        let directory = Path.GetDirectoryName(ipc)
+
+        if Directory.Exists(directory) then
+            Directory.Delete(directory)
+
+    /// Rebase must leave Watch status absent when no Watch owns the working directory, even if Watch just stopped.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Rebase refresh leaves no status without a running Watch`` (stopDuringRefresh: bool) =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable stopped = false
+
+            // The synthetic lock reports Held while the status file exists and Free after it is removed.
+            let stopWatch () =
+                if File.Exists(ipc) then
+                    File.Delete(ipc)
+                    stopped <- true
+
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                if stopDuringRefresh then
+                    let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+
+                    (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+
+                    Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkStateAfterInspectionForWatchTests stopWatch merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(stopped, Is.True)
+                else
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+
+                Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
+            finally
+                cleanWatchStatus ipc)
+
+    /// A Reference made after Rebase must include the next edit as well as both sides of the merge.
+    [<NonParallelizable>]
+    [<TestCase("save")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("commit")>]
+    let ``the first Reference after Rebase without Watch includes the next edit`` (commandType: string) =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+
+            /// Writes the expected bytes independently of the handler's scan.
+            let write (path: string) (text: string) =
+                let bytes = Encoding.UTF8.GetBytes(text)
+                let fullPath = Path.Combine(root, path)
+                File.WriteAllBytes(fullPath, bytes)
+                trackedFile path bytes (File.GetLastWriteTimeUtc(fullPath))
+
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            let files = [| write "child.txt" "local"; write "parent.txt" "promoted" |]
+            let merged, mergedRoot = rootStatus configuration (Guid.NewGuid()) files
+
+            try
+                let args =
+                    [|
+                        "branch"
+                        commandType
+                        "-m"
+                        "after rebase"
+                        "--owner-id"
+                        string configuration.OwnerId
+                        "--organization-id"
+                        string configuration.OrganizationId
+                        "--repository-id"
+                        string configuration.RepositoryId
+                        "--branch-id"
+                        string configuration.BranchId
+                        "--output"
+                        "Silent"
+                    |]
+
+                let parsed = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args false)
+                Assert.That(parsed.Errors, Is.Empty)
+                Services.parseResult <- parsed
+                (Services.writeGraceStatusFile merged).GetAwaiter().GetResult()
+                Assert.That(File.Exists(ipc), Is.False)
+                Assert.That((Services.inspectGraceWatchStatus ()).Result.WatchIsRunning, Is.False)
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                Assert.That(File.Exists(ipc), Is.False)
+
+                let after = write "after.txt" "after rebase"
+                let saved = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+                let savedRoot =
+                    Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [| mergedRoot |]
+                    |> Seq.exactlyOne
+
+                saved.Add(savedRoot.DirectoryVersionId, savedRoot)
+                let requests = ResizeArray<Grace.Shared.Parameters.Branch.CreateReferenceParameters>()
+
+                /// Records the DirectoryVersions sent for storage. A healthy save needs no recovery.
+                let operations: Services.MissingDirectoryVersionRecoveryOperations =
+                    {
+                        SaveDirectoryVersions =
+                            fun versions ->
+                                for version in versions do
+                                    saved.Add(version.DirectoryVersionId, version)
+
+                                Task.FromResult(Ok())
+                        EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery"
+                        UploadFileVersions = fun _ -> failwith "Unexpected recovery"
+                        GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
+                        NewDirectoryVersionId = fun () -> failwith "Unexpected recovery"
+                    }
+
+                /// Returns the pre-edit tree if the handler needs saved file metadata.
+                let readTree (id: DirectoryVersionId) _ =
+                    Assert.That(id, Is.EqualTo(merged.RootDirectoryId))
+
+                    Task.FromResult(Ok [| savedRoot |])
+
+                /// Supplies the successful SDK reply without dispatching the command.
+                let reply value = Task.FromResult(Ok(GraceReturnValue.Create value "post-rebase"))
+
+                let result =
+                    Branch.createReferenceHandlerWith
+                        (fun _ _ -> Task.FromResult(Array.empty))
+                        (fun _ _ -> operations)
+                        (fun parameters -> reply parameters.FileVersions)
+                        readTree
+                        parsed
+                        "after rebase"
+                        (fun request ->
+                            requests.Add(request)
+                            let created = GraceReturnValue.Create "created" "post-rebase"
+                            created.Properties.Add("ReferenceEventCursor", ReferenceCursor.encode (Grace.Shared.Utilities.getCurrentInstant ()))
+                            Task.FromResult(Ok created))
+                        commandType
+                    |> fun work -> work.GetAwaiter().GetResult()
+
+                match result with
+                | Error error -> Assert.Fail(error.Error)
+                | Ok _ -> ()
+
+                let request = requests |> Seq.exactlyOne
+                let referenced = saved[request.DirectoryVersionId]
+                Assert.That(request.Sha256Hash, Is.EqualTo(referenced.Sha256Hash))
+                Assert.That(request.Blake3Hash, Is.EqualTo(referenced.Blake3Hash))
+
+                let actual =
+                    referenced.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                    |> Seq.toArray
+
+                let expected =
+                    Array.append files [| after |]
+                    |> Array.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+
+                Assert.That(actual, Is.EquivalentTo(expected))
+            finally
+                cleanWatchStatus ipc)
+
+    /// Diff compares the Checkpoint with the scanned tree, including the edit made after the merge.
+    [<Test; NonParallelizable>]
+    let ``diff checkpoint lists the file added after Rebase without Watch`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let originalOut = Console.Out
+            let originalConsole = Spectre.Console.AnsiConsole.Console
+            use output = new StringWriter()
+
+            /// Tracks the timestamp that the scan will see for each unchanged file.
+            let write (path: string) (text: string) =
+                let bytes = Encoding.UTF8.GetBytes(text)
+                let fullPath = Path.Combine(root, path)
+                File.WriteAllBytes(fullPath, bytes)
+                trackedFile path bytes (File.GetLastWriteTimeUtc(fullPath))
+
+            try
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                let child = write "child.txt" "local"
+                let _, checkpoint = rootStatus configuration (Guid.NewGuid()) [| child |]
+                let merged, mergedRoot = rootStatus configuration (Guid.NewGuid()) [| child; write "parent.txt" "promoted" |]
+
+                let args =
+                    [|
+                        "diff"
+                        "checkpoint"
+                        "--owner-id"
+                        string configuration.OwnerId
+                        "--organization-id"
+                        string configuration.OrganizationId
+                        "--repository-id"
+                        string configuration.RepositoryId
+                        "--branch-id"
+                        string configuration.BranchId
+                    |]
+
+                let parsed = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args false)
+                Assert.That(parsed.Errors, Is.Empty)
+                Services.parseResult <- parsed
+                (Services.writeGraceStatusFile merged).GetAwaiter().GetResult()
+                Assert.That((Services.inspectGraceWatchStatus ()).Result.WatchIsRunning, Is.False)
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                Assert.That(File.Exists(ipc), Is.False)
+                write "after.txt" "after rebase" |> ignore
+
+                let trees = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+                for tree in Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [| checkpoint; mergedRoot |] do
+                    trees.Add(tree.DirectoryVersionId, tree)
+
+                let mutable savedId = DirectoryVersionId.Empty
+                let requests = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+                let reference =
+                    { Grace.Types.Reference.ReferenceDto.Default with
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Checkpoint
+                        DirectoryId = checkpoint.DirectoryVersionId
+                    }
+
+                /// Returns an in-process response without sending an SDK request.
+                let reply value = Task.FromResult(Ok(GraceReturnValue.Create value "checkpoint-diff"))
+
+                /// Derives additions from the two requested roots. Each file is directly under its root.
+                let compareTrees (request: Grace.Shared.Parameters.Diff.GetDiffParameters) =
+                    let first, second = request.DirectoryVersionId1, request.DirectoryVersionId2
+                    requests.Add(first, second)
+                    let earlier = trees[first].Files |> Seq.map (fun file -> file.RelativePath) |> Set.ofSeq
+                    let additions = List<FileSystemDifference>()
+
+                    for file in trees[second].Files do
+                        if not (earlier.Contains file.RelativePath) then
+                            additions.Add(FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File file.RelativePath)
+
+                    reply { Grace.Types.Diff.DiffDto.Default with HasDifferences = additions.Count > 0; Differences = additions }
+
+                let operations: Grace.CLI.Command.Diff.ReferenceDiffOperations =
+                    {
+                        UploadFiles = fun request -> reply request.FileVersions
+                        ReadSavedTree = fun _ _ _ _ -> Task.FromResult(Ok [| trees[merged.RootDirectoryId] |])
+                        SaveDirectories =
+                            fun request ->
+                                for tree in request.DirectoryVersions do
+                                    trees.Add(tree.DirectoryVersionId, tree)
+
+                                reply "saved"
+                        CreateSave =
+                            fun tree _ _ ->
+                                savedId <- tree.DirectoryVersionId
+                                reply "created"
+                        GetCheckpoints = fun _ -> reply [| reference |]
+                        GetDiff = compareTrees
+                    }
+
+                Console.SetOut output
+
+                let settings =
+                    Spectre.Console.AnsiConsoleSettings(
+                        Ansi = Spectre.Console.AnsiSupport.No,
+                        Out = Spectre.Console.AnsiConsoleOutput output,
+                        Enrichment = Spectre.Console.ProfileEnrichment(UseDefaultEnrichers = false)
+                    )
+
+                Spectre.Console.AnsiConsole.Console <- Spectre.Console.AnsiConsole.Create settings
+                let exitCode = (Grace.CLI.Command.Diff.runDiffToReferenceTypeWith operations parsed ReferenceType.Checkpoint).GetAwaiter().GetResult()
+                Assert.That(exitCode, Is.Zero)
+                Assert.That(savedId, Is.Not.EqualTo(merged.RootDirectoryId))
+                Assert.That(requests |> Seq.exactlyOne, Is.EqualTo((checkpoint.DirectoryVersionId, savedId)))
+
+                let rows =
+                    output.ToString().Split('\n')
+                    |> Array.map (fun row -> row.Trim())
+                    |> Array.filter (fun row -> row.StartsWith("Add "))
+
+                Assert.That(rows, Is.EquivalentTo([| "Add parent.txt"; "Add after.txt" |]))
+            finally
+                Spectre.Console.AnsiConsole.Console <- originalConsole
+                Console.SetOut originalOut
+                cleanWatchStatus ipc)
+
+    /// Watch can remove its file after Rebase has observed the lock and read the last status.
+    [<Test>]
+    let ``Rebase does not recreate status deleted after the final inspection`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, mergedRoot = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable deleted = false
+
+            // Snapshot creation looks up the merged root after the final inspection and before opening the file.
+            // Inserting the first key into an empty index needs no equality comparison.
+            let comparer =
+                { new IEqualityComparer<DirectoryVersionId> with
+                    member _.GetHashCode(id) = id.GetHashCode()
+
+                    member _.Equals(left, right) =
+                        if not deleted && File.Exists(ipc) then
+                            File.Delete(ipc)
+                            deleted <- true
+
+                        left = right
+                }
+
+            Assert.That(File.Exists(ipc), Is.False)
+            let index = GraceIndex(comparer)
+            index[merged.RootDirectoryId] <- mergedRoot
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+
+                Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None).GetAwaiter().GetResult()
+
+                Assert.That(deleted, Is.True, "The refresh never reached the merged root lookup.")
+                Assert.That(File.Exists(ipc), Is.False, "Rebase recreated the status after Watch deleted it.")
+            finally
+                cleanWatchStatus ipc)
+
+    /// A fresh status left by a killed Watch is not evidence that Watch still owns the working directory.
+    [<Test>]
+    let ``Rebase leaves an existing status untouched when the Watch lock is free or unknown`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+
+                let original = File.ReadAllBytes(ipc)
+
+                Assert.That(Services.inspectGraceWatchStatus().Result.IsLiveProcess, Is.True)
+
+                for observation in [ WatchSession.Free; WatchSession.Unknown ] do
+                    Services.setWatchLockOperationsForTests { Observe = (fun _ -> observation); TryTake = fun _ -> None }
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+
+                    Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
+            finally
+                SyntheticWatchLock.install ()
+                cleanWatchStatus ipc)
 
     /// Proves restart consumes only pending Watch completion facts and cannot rewrite already-verified working bytes.
     [<Test>]
@@ -237,7 +591,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
+                | Some(actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
                 | outcome -> Assert.Fail($"Expected resumed Watch completion, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
@@ -287,7 +641,6 @@ module WorkingDirectoryUpdateWatchTests =
                 [| targetRoot |]
                 (preparedContent path targetBytes)
                 eventCursor
-                "watch-after-local-completion"
                 acceptedRevision
                 CancellationToken.None
                 injection
@@ -296,8 +649,7 @@ module WorkingDirectoryUpdateWatchTests =
                 | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected pending Watch completion, got {outcome}.")
 
-            File.ReadAllBytes(workingPath)
-            |> should equal targetBytes
+            File.ReadAllBytes(workingPath) |> should equal targetBytes
 
             let pendingRevision =
                 LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -308,7 +660,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
+                | Some(actualCursor, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> actualCursor |> should equal eventCursor
                 | outcome -> Assert.Fail($"Expected resumed Watch terminal completion, got {outcome}.")
 
             LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -351,7 +703,6 @@ module WorkingDirectoryUpdateWatchTests =
                 [| targetRoot |]
                 (preparedContent path targetBytes)
                 eventCursor
-                "watch-before-local-commit"
                 acceptedRevision
                 CancellationToken.None
                 injection
@@ -360,8 +711,7 @@ module WorkingDirectoryUpdateWatchTests =
                 | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> ()
                 | outcome -> Assert.Fail($"Expected incomplete Watch local completion, got {outcome}.")
 
-            File.ReadAllBytes(workingPath)
-            |> should equal targetBytes
+            File.ReadAllBytes(workingPath) |> should equal targetBytes
 
             let target =
                 WorkingDirectoryUpdateContracts.Target.create
@@ -404,10 +754,7 @@ module WorkingDirectoryUpdateWatchTests =
             File.WriteAllBytes(workingPath, bytes)
             use workingFileLock = new FileStream(workingPath, FileMode.Open, FileAccess.Read, FileShare.Read)
 
-            [
-                "watch-cursor-same-root-1"
-                "watch-cursor-same-root-2"
-            ]
+            [ "watch-cursor-same-root-1"; "watch-cursor-same-root-2" ]
             |> List.iter (fun eventCursor ->
                 let acceptedRevision =
                     LocalStateDb.readLocalStatusRevisionReadOnly configuration.GraceStatusFile
@@ -418,7 +765,6 @@ module WorkingDirectoryUpdateWatchTests =
                     currentStatus
                     [| currentRoot |]
                     (preparedContent path bytes)
-                    eventCursor
                     eventCursor
                     acceptedRevision
                     CancellationToken.None
@@ -462,8 +808,7 @@ module WorkingDirectoryUpdateWatchTests =
 
             let markerPath = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
 
-            Directory.CreateDirectory(Path.GetDirectoryName(markerPath))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(markerPath)) |> ignore
 
             File.WriteAllText(markerPath, "malformed marker evidence")
             let workingPath = Path.Combine(root, path)
@@ -473,7 +818,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization CancellationToken.None Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure)) ->
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure)) ->
                     WorkingDirectoryUpdateContracts.Failure.reason failure
                     |> should contain "retained marker evidence"
                 | outcome -> Assert.Fail($"Expected malformed-marker Watch completion, got {outcome}.")
@@ -496,7 +841,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization cancellation.Token Grace.CLI.Command.WorkingDirectoryUpdate.Watch.none
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _) -> ()
                 | outcome -> Assert.Fail($"Expected canceled Watch completion, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)
@@ -527,7 +872,7 @@ module WorkingDirectoryUpdateWatchTests =
             Grace.CLI.Command.WorkingDirectoryUpdate.Watch.resumePendingFinalization cancellation.Token injection
             |> fun task -> task.GetAwaiter().GetResult()
             |> function
-                | Some (_, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
+                | Some(_, WorkingDirectoryUpdateContracts.Outcome.Updated _) -> ()
                 | outcome -> Assert.Fail($"Expected terminal Watch completion after cleanup began, got {outcome}.")
 
             File.Exists(WorkingDirectoryUpdateCoordination.Scope.markerPath scope)

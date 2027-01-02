@@ -119,16 +119,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.Full,
                 Required = false,
-                Description = "Include checks reserved for the full doctor profile.",
-                Arity = ArgumentArity.Zero,
-                DefaultValueFactory = (fun _ -> false)
-            )
-
-        let offline =
-            new Option<bool>(
-                OptionName.Offline,
-                Required = false,
-                Description = "Limit the scaffolded report to checks that can run without network access.",
+                Description = "Include additional server checks and compare the working tree with the local snapshot using the Repository Library catalog.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -137,16 +128,16 @@ module Doctor =
             new Option<bool>(
                 OptionName.ListChecks,
                 Required = false,
-                Description = "List the inert doctor check catalog without running diagnostics.",
+                Description = "List available checks without running them.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
 
         let check =
-            new Option<string []>(
+            new Option<string[]>(
                 OptionName.Check,
                 Required = false,
-                Description = "Filter the scaffolded doctor report by check ID or category. Repeat or separate values with commas.",
+                Description = "Select checks by ID or category. Repeat --check or separate values with commas.",
                 Arity = ArgumentArity.OneOrMore
             )
 
@@ -176,7 +167,6 @@ module Doctor =
                 Title = "CLI command catalog"
                 Description = "Verifies that the Grace CLI command catalog is available."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ConfigFileDiscoverCheckId
@@ -184,7 +174,6 @@ module Doctor =
                 Title = "Grace configuration discovery"
                 Description = "Finds .grace/graceconfig.json by walking upward from the current directory without creating it."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ConfigFileParseCheckId
@@ -192,7 +181,6 @@ module Doctor =
                 Title = "Grace configuration parse"
                 Description = "Reads .grace/graceconfig.json without rewriting or normalizing it."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ConfigRepositoryIdentityCheckId
@@ -200,7 +188,6 @@ module Doctor =
                 Title = "Repository identity"
                 Description = "Reports whether the repository configuration includes owner, organization, repository, and branch identity values."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ConfigServerUriCheckId
@@ -208,7 +195,6 @@ module Doctor =
                 Title = "Configured server URI"
                 Description = "Validates the server URI stored in .grace/graceconfig.json without probing the server."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ServerUriConsistencyCheckId
@@ -216,7 +202,6 @@ module Doctor =
                 Title = "Server URI consistency"
                 Description = "Compares the configured server URI with GRACE_SERVER_URI when both are present."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = UserConfigDiscoverCheckId
@@ -224,7 +209,6 @@ module Doctor =
                 Title = "User configuration discovery"
                 Description = "Checks whether ~/.grace/userconfig.json exists without creating it."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = UserConfigParseCheckId
@@ -232,7 +216,6 @@ module Doctor =
                 Title = "User configuration parse"
                 Description = "Reads ~/.grace/userconfig.json without creating or rewriting it."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = IgnoreEntriesParseCheckId
@@ -240,7 +223,6 @@ module Doctor =
                 Title = ".graceignore entries"
                 Description = "Reads .graceignore entries, ignoring comments and blank lines, without creating the file."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = AuthSourceDetectedCheckId
@@ -248,7 +230,6 @@ module Doctor =
                 Title = "Authentication source"
                 Description = "Classifies the likely local authentication source from environment configuration without acquiring credentials."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = AuthEnvTokenValidCheckId
@@ -256,7 +237,6 @@ module Doctor =
                 Title = "GRACE_TOKEN PAT shape"
                 Description = "Validates GRACE_TOKEN with the pure Grace PAT parser without printing or verifying the token."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = AuthTokenFileUnsupportedCheckId
@@ -264,7 +244,6 @@ module Doctor =
                 Title = "GRACE_TOKEN_FILE unsupported"
                 Description = "Reports unsupported token-file configuration and recommends GRACE_TOKEN."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = AuthOidcConfigurationCheckId
@@ -272,7 +251,6 @@ module Doctor =
                 Title = "OIDC environment configuration"
                 Description = "Checks OIDC M2M and CLI environment completeness without token requests or secure-store reads."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbFilePresentCheckId
@@ -280,7 +258,6 @@ module Doctor =
                 Title = "Local state database file"
                 Description = "Checks the configured .grace/grace-local.db path without creating directories or files."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbReadOnlyOpenCheckId
@@ -288,7 +265,6 @@ module Doctor =
                 Title = "Local state read-only open"
                 Description = "Opens the local state SQLite database in read-only mode without initialization, migration, or repair."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbSchemaVersionCheckId
@@ -296,7 +272,6 @@ module Doctor =
                 Title = "Local state schema version"
                 Description = "Reads the local state schema_version metadata without writing defaults."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbRequiredTablesCheckId
@@ -304,7 +279,6 @@ module Doctor =
                 Title = "Local state required tables"
                 Description = "Verifies required local state tables from sqlite_master without creating schema objects."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbRequiredIndexesCheckId
@@ -312,7 +286,6 @@ module Doctor =
                 Title = "Local state required indexes"
                 Description = "Verifies required local state indexes from sqlite_master without creating schema objects."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbIntegrityCheckId
@@ -320,7 +293,6 @@ module Doctor =
                 Title = "SQLite integrity check"
                 Description = "Runs SQLite integrity_check read-only and reports the result without repair."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbForeignKeyCheckId
@@ -328,7 +300,6 @@ module Doctor =
                 Title = "SQLite foreign-key check"
                 Description = "Runs SQLite foreign_key_check read-only and reports violations without mutation."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = StateDbWatchJournalCheckId
@@ -336,7 +307,6 @@ module Doctor =
                 Title = "Watch journal persisted shape"
                 Description = "Verifies Watch journal table shape and applied-through metadata without mutating local state."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = ObjectCacheIndexReadableCheckId
@@ -344,33 +314,13 @@ module Doctor =
                 Title = "Object-cache index readability"
                 Description = "Reads object-cache metadata tables from the local state database without repairing rows."
                 DefaultEnabled = true
-                SupportsOffline = true
             }
             {
                 Id = WorkingTreeScanCheckId
                 Category = "Working tree"
                 Title = "Working-tree drift scan"
-                Description =
-                    "Skipped by default; --full or an explicit working-tree.scan selection compares the working tree to a read-only local-state snapshot."
+                Description = "With --full or --check working-tree.scan, compares files to read-only local state. Requires the Repository Library catalog."
                 DefaultEnabled = true
-                SupportsOffline = true
-            }
-            {
-                Id = "identity.auth-session"
-                Category = "Identity"
-                Title = "Authentication session"
-                Description = "Reserved for a later authentication diagnostic. Scaffold only; no auth state is read in this slice."
-                DefaultEnabled = false
-                SupportsOffline = false
-            }
-            {
-                Id = "server.connectivity"
-                Category = "Server"
-                Title = "Grace server connectivity"
-                Description =
-                    "Reserved compatibility catalog entry. Use the specific server.healthz, server.lifecycle, or server.auth-principal checks for active probes."
-                DefaultEnabled = false
-                SupportsOffline = false
             }
             {
                 Id = ServerHealthzReachableCheckId
@@ -378,7 +328,6 @@ module Doctor =
                 Title = "Grace server /healthz reachability"
                 Description = "Resolves the effective Grace server URI and probes /healthz with a short timeout."
                 DefaultEnabled = false
-                SupportsOffline = false
             }
             {
                 Id = ServerLifecycleHeadersCheckId
@@ -386,7 +335,6 @@ module Doctor =
                 Title = "Grace server lifecycle headers"
                 Description = "Surfaces Grace SDK lifecycle response headers from the anonymous /healthz probe."
                 DefaultEnabled = false
-                SupportsOffline = false
             }
             {
                 Id = ServerAuthPrincipalAvailableCheckId
@@ -394,7 +342,6 @@ module Doctor =
                 Title = "Grace authenticated principal"
                 Description = "Optionally probes /authenticate/me only when a valid non-refreshing GRACE_TOKEN PAT is present."
                 DefaultEnabled = false
-                SupportsOffline = false
             }
         |]
 
@@ -404,12 +351,7 @@ module Doctor =
             Array.empty
         else
             values
-            |> Array.collect (fun value ->
-                value.Split(
-                    ',',
-                    StringSplitOptions.RemoveEmptyEntries
-                    ||| StringSplitOptions.TrimEntries
-                ))
+            |> Array.collect (fun value -> value.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries))
             |> Array.filter (String.IsNullOrWhiteSpace >> not)
             |> Array.distinctBy (fun value -> value.ToUpperInvariant())
 
@@ -419,17 +361,11 @@ module Doctor =
     /// Coordinates category matches token behavior for this CLI command path.
     let private categoryMatchesToken (category: string) (token: string) =
         category.Equals(token, StringComparison.OrdinalIgnoreCase)
-        || category
-            .Replace(" ", "-", StringComparison.OrdinalIgnoreCase)
-            .Equals(token, StringComparison.OrdinalIgnoreCase)
+        || category.Replace(" ", "-", StringComparison.OrdinalIgnoreCase).Equals(token, StringComparison.OrdinalIgnoreCase)
 
     /// Coordinates selected catalog entries behavior for this CLI command path.
-    let private selectedCatalogEntries full offline listOnly requestedTokens =
-        let profileEntries =
-            catalog
-            |> Array.filter (fun check ->
-                (full || listOnly || check.DefaultEnabled)
-                && (listOnly || not offline || check.SupportsOffline))
+    let private selectedCatalogEntries full listOnly requestedTokens =
+        let profileEntries = catalog |> Array.filter (fun check -> full || listOnly || check.DefaultEnabled)
 
         if Array.isEmpty requestedTokens then
             Ok(profileEntries)
@@ -457,17 +393,15 @@ module Doctor =
                 Ok(selected |> Seq.toArray)
 
     /// Validates checks from parsed options and returns a correlated GraceError when input is invalid.
-    let private validateChecks parseResult full offline listOnly requestedTokens =
-        match selectedCatalogEntries full offline listOnly requestedTokens with
+    let private validateChecks parseResult full listOnly requestedTokens =
+        match selectedCatalogEntries full listOnly requestedTokens with
         | Ok checks -> Ok checks
-        | Error (Unknown unknown) ->
+        | Error(Unknown unknown) ->
             let tokens = String.Join(", ", unknown)
             Error(GraceError.Create $"Unknown doctor check token: {tokens}." (getCorrelationId parseResult))
 
     /// Formats should render human report data for Spectre.Console output.
-    let private shouldRenderHumanReport parseResult =
-        not (parseResult |> json)
-        && (parseResult |> hasOutput)
+    let private shouldRenderHumanReport parseResult = not (parseResult |> json) && (parseResult |> hasOutput)
 
     /// Models the explicit access-assignment scope selected by mutually exclusive CLI options.
     type private ConfigurationInspectionState =
@@ -479,7 +413,6 @@ module Doctor =
     type private DoctorInspectionContext =
         {
             Full: bool
-            Offline: bool
             RequestedTokens: string array
             ConfigurationState: ConfigurationInspectionState
             UserConfiguration: UserConfiguration.UserConfigurationInspection
@@ -494,16 +427,10 @@ module Doctor =
         | EffectiveServerUriUnavailable of string
 
     and ServerProbeResponse =
-        {
-            StatusCode: HttpStatusCode
-            ReasonPhrase: string
-            LifecycleDiagnostics: ClientIdentity.LifecycleDiagnostics option
-            Body: string
-        }
+        { StatusCode: HttpStatusCode; ReasonPhrase: string; LifecycleDiagnostics: ClientIdentity.LifecycleDiagnostics option; Body: string }
 
     and ServerProbeInspection =
         | ServerProbeSucceeded of ServerProbeResponse
-        | ServerProbeSkipped of string
         | ServerProbeInvalidUri of string
         | ServerProbeTimedOut of string
         | ServerProbeTlsFailed of string
@@ -539,7 +466,7 @@ module Doctor =
             let pathText = relativePath.TrimStart('/')
             Ok(Uri($"{baseText}/{pathText}"))
 
-    /// Coordinates default server probe behavior for this CLI command path.
+    /// Sends a bounded read-only Doctor request without loading global configuration or starting interactive authentication.
     let private defaultServerProbe (request: ServerProbeRequest) =
         task {
             match buildProbeUri request.BaseUri request.RelativePath with
@@ -564,10 +491,7 @@ module Doctor =
                         ServerProbeSucceeded
                             {
                                 StatusCode = response.StatusCode
-                                ReasonPhrase =
-                                    response.ReasonPhrase
-                                    |> Option.ofObj
-                                    |> Option.defaultValue String.Empty
+                                ReasonPhrase = response.ReasonPhrase |> Option.ofObj |> Option.defaultValue String.Empty
                                 LifecycleDiagnostics = ClientIdentity.parseLifecycleDiagnostics response
                                 Body = body
                             }
@@ -576,15 +500,14 @@ module Doctor =
                     return ServerProbeTimedOut $"Timed out after {int request.Timeout.TotalMilliseconds} ms while probing {requestUri}."
                 | :? HttpRequestException as ex when
                     not (isNull ex.InnerException)
-                    && ex
-                        .InnerException
-                        .GetType()
-                        .Name.Contains("Authentication", StringComparison.OrdinalIgnoreCase)
+                    && ex.InnerException.GetType().Name.Contains("Authentication", StringComparison.OrdinalIgnoreCase)
                     ->
                     return ServerProbeTlsFailed $"TLS negotiation failed while probing {requestUri}: {ex.Message}"
                 | :? HttpRequestException as ex -> return ServerProbeConnectionFailed $"Could not connect to {requestUri}: {ex.Message}"
                 | ex -> return ServerProbeFailed $"Unexpected server probe failure for {requestUri}: {ex.Message}"
         }
+
+
 
     let mutable private serverProbeFactory: ServerProbeRequest -> Task<ServerProbeInspection> = defaultServerProbe
 
@@ -599,13 +522,9 @@ module Doctor =
         /// Tries to map resolve and returns a GraceError instead of throwing on unsupported input.
         let tryResolve source value =
             match Uri.TryCreate(value, UriKind.Absolute) with
-            | true, uri when
-                uri.Scheme = Uri.UriSchemeHttp
-                || uri.Scheme = Uri.UriSchemeHttps
-                ->
-                EffectiveServerUriResolved(uri, source)
-            | true, uri -> EffectiveServerUriUnavailable $"Effective server URI from {source} uses unsupported scheme '{uri.Scheme}'."
-            | false, _ -> EffectiveServerUriUnavailable $"Effective server URI from {source} is not an absolute URI: {value}."
+            | true, uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps -> EffectiveServerUriResolved(uri, source)
+            | true, _ -> EffectiveServerUriUnavailable $"The server address in {source} must use HTTP or HTTPS."
+            | false, _ -> EffectiveServerUriUnavailable $"The server address in {source} is not an absolute URI."
 
         match environmentServerUri with
         | Some value -> tryResolve Constants.EnvironmentVariables.GraceServerUri value
@@ -614,10 +533,10 @@ module Doctor =
             | ConfigurationLoaded inspection -> tryResolve Constants.GraceConfigFileName inspection.Configuration.ServerUri
             | ConfigurationMissing _ ->
                 EffectiveServerUriUnavailable
-                    $"No effective server URI was available because {Constants.GraceConfigFileName} was not found and {Constants.EnvironmentVariables.GraceServerUri} is not set."
+                    $"Doctor cannot locate Grace Server. {Constants.GraceConfigFileName} was not found and {Constants.EnvironmentVariables.GraceServerUri} is not set."
             | ConfigurationMalformed _ ->
                 EffectiveServerUriUnavailable
-                    $"No effective server URI was available because {ConfigFileParseCheckId} failed and {Constants.EnvironmentVariables.GraceServerUri} is not set."
+                    $"Doctor could not read or parse {Constants.GraceConfigFileName} and {Constants.EnvironmentVariables.GraceServerUri} is not set. Check file access and JSON syntax."
 
     /// Coordinates valid environment pat behavior for this CLI command path.
     let private validEnvironmentPat (authInspection: Auth.AuthInspection) =
@@ -632,7 +551,7 @@ module Doctor =
     let private probeServer relativePath bearerToken effectiveServerUri =
         match effectiveServerUri with
         | EffectiveServerUriUnavailable message -> Task.FromResult(ServerProbeInvalidUri message)
-        | EffectiveServerUriResolved (uri, _) ->
+        | EffectiveServerUriResolved(uri, _) ->
             {
                 BaseUri = uri
                 RelativePath = relativePath
@@ -642,17 +561,17 @@ module Doctor =
             |> serverProbeFactory
 
     /// Builds the doctor inspection context from CLI options, environment, and local Grace configuration.
-    let private createInspectionContext full offline requestedTokens =
+    let private createInspectionContext full requestedTokens =
         let configurationState =
             match Configuration.tryInspectCurrentDirectoryConfiguration () with
             | Ok inspection -> ConfigurationLoaded inspection
-            | Error (Configuration.ConfigurationFileNotFound message) -> ConfigurationMissing message
-            | Error (Configuration.ConfigurationFileMalformed (path, message)) -> ConfigurationMalformed(path, message)
+            | Error(Configuration.ConfigurationFileNotFound message) -> ConfigurationMissing message
+            | Error(Configuration.ConfigurationFileMalformed(path, message)) -> ConfigurationMalformed(path, message)
 
         let localStateDbPath =
             match configurationState with
             | ConfigurationLoaded inspection -> inspection.Configuration.GraceStatusFile
-            | ConfigurationMalformed (path, _) -> Path.Combine(Path.GetDirectoryName(path), Constants.GraceLocalStateDbFileName)
+            | ConfigurationMalformed(path, _) -> Path.Combine(Path.GetDirectoryName(path), Constants.GraceLocalStateDbFileName)
             | ConfigurationMissing _ -> Path.Combine(Environment.CurrentDirectory, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
 
         let environmentServerUri =
@@ -663,20 +582,13 @@ module Doctor =
 
         {
             Full = full
-            Offline = offline
             RequestedTokens = requestedTokens
             ConfigurationState = configurationState
             UserConfiguration = UserConfiguration.tryInspectUserConfiguration ()
             EnvironmentServerUri = environmentServerUri
             AuthInspection = Auth.inspectAuthEnvironment ()
             LocalStateInspection = lazy (LocalStateDb.inspectReadOnly localStateDbPath)
-            ServerHealthzInspection =
-                lazy
-                    (if offline then
-                         ServerProbeSkipped "Skipped because --offline is set; doctor did not perform any server network probe."
-                     else
-                         probeServer "healthz" None effectiveServerUri
-                         |> fun task -> task.GetAwaiter().GetResult())
+            ServerHealthzInspection = lazy ((probeServer "healthz" None effectiveServerUri).GetAwaiter().GetResult())
         }
 
     /// Coordinates check result behavior for this CLI command path.
@@ -725,9 +637,9 @@ module Doctor =
         | None -> ()
 
         match diagnostics.UpdateUrl, diagnostics.UpdateUrlIsHttps with
-        | Some updateUrl, Some true -> details.Add($"updateUrl={updateUrl}")
+        | Some _, Some true -> details.Add("HTTPS update address supplied")
         | Some _, Some false -> details.Add("updateUrl=<suppressed because server value was not HTTPS>")
-        | Some updateUrl, _ -> details.Add($"updateUrl={updateUrl}")
+        | Some _, _ -> details.Add("Update address supplied")
         | None, _ -> ()
 
         String.Join("; ", details)
@@ -750,21 +662,21 @@ module Doctor =
         response.LifecycleDiagnostics
         |> Option.filter lifecycleStatusNeedsUserAction
         |> Option.map (fun diagnostics ->
-            $"Reached /healthz with HTTP {(int response.StatusCode)} {response.ReasonPhrase}, and Grace SDK lifecycle headers reported client status requiring action: {lifecycleSummary diagnostics}. Update the Grace CLI/SDK or otherwise address the lifecycle status before retrying.")
+            $"Reached /healthz with HTTP {(int response.StatusCode)}, and Grace SDK lifecycle headers reported client status requiring action: {lifecycleSummary diagnostics}. Update the Grace CLI/SDK or otherwise address the lifecycle status before retrying.")
 
     /// Evaluates is successful http status against parsed options and command state.
     let private isSuccessfulHttpStatus (statusCode: HttpStatusCode) = int statusCode >= 200 && int statusCode <= 299
 
-    /// Coordinates probe failure summary behavior for this CLI command path.
+    /// Report the failed operation without including the request address or exception text.
     let private probeFailureSummary inspection =
         match inspection with
-        | ServerProbeSkipped message -> message
-        | ServerProbeInvalidUri message -> message
-        | ServerProbeTimedOut message -> message
-        | ServerProbeTlsFailed message -> message
-        | ServerProbeConnectionFailed message -> message
-        | ServerProbeFailed message -> message
-        | ServerProbeSucceeded response -> $"Server returned HTTP {(int response.StatusCode)} {response.ReasonPhrase}."
+        | ServerProbeInvalidUri message ->
+            $"{message} Set {Constants.EnvironmentVariables.GraceServerUri} or configure serverUri with an HTTP or HTTPS address."
+        | ServerProbeTimedOut _ -> "Timed out waiting for Grace Server. Check the connection and server availability."
+        | ServerProbeTlsFailed _ -> "TLS negotiation failed. Check the Grace Server certificate and HTTPS configuration."
+        | ServerProbeConnectionFailed _ -> "Could not connect to Grace Server. Check the server address and confirm the server is running."
+        | ServerProbeFailed _ -> "The Grace Server request failed. Check the server address and connection."
+        | ServerProbeSucceeded response -> $"Server returned HTTP {(int response.StatusCode)}."
 
     /// Coordinates local state unavailable summary behavior for this CLI command path.
     let private localStateUnavailableSummary checkId (inspection: LocalStateDb.ReadOnlyLocalStateInspection) =
@@ -779,7 +691,7 @@ module Doctor =
             | Some message -> $"Skipped because {StateDbReadOnlyOpenCheckId} could not open the database read-only: {message}"
             | None -> $"Skipped because {checkId} requires a read-only local state database inspection."
 
-    /// Sends or polls the working tree scan explicitly requested OIDC/auth request used by interactive CLI authentication.
+    /// Recognizes an explicit selection by check ID or category.
     let private workingTreeScanExplicitlyRequested (context: DoctorInspectionContext) =
         context.RequestedTokens
         |> Array.exists (fun token ->
@@ -795,8 +707,9 @@ module Doctor =
     let private workingTreeScanRemediation =
         "Run `grace maintenance scan` to inspect details or `grace maintenance update-index` when you intentionally want local state to match the current working tree."
 
-    /// Models the explicit access-assignment scope selected by mutually exclusive CLI options.
+    /// Distinguishes an unavailable scan from a completed comparison or a scan failure.
     type private WorkingTreeScanSummaryResult =
+        | LibraryCatalogUnavailable
         | WorkingTreeScanPrerequisiteSkipped of string
         | WorkingTreeScanFailed of string
         | WorkingTreeScanSummary of string
@@ -809,7 +722,7 @@ module Doctor =
     /// Coordinates reset working tree scanner for tests behavior for this CLI command path.
     let resetWorkingTreeScannerForTests () = workingTreeScanner <- Services.scanWorkingTreeForDifferencesReadOnly
 
-    /// Coordinates working tree scan summary behavior for this CLI command path.
+    /// Compares files only after both the read-only snapshot and the Repository's Library roots are available.
     let private workingTreeScanSummary (context: DoctorInspectionContext) =
         match context.ConfigurationState with
         | ConfigurationMissing _ ->
@@ -822,8 +735,7 @@ module Doctor =
                 WorkingTreeScanPrerequisiteSkipped(localStateUnavailableSummary WorkingTreeScanCheckId localStateInspection)
             elif localStateInspection.MissingRequiredTables.Length > 0 then
                 WorkingTreeScanPrerequisiteSkipped $"Skipped because {StateDbRequiredTablesCheckId} did not find all required local-state tables."
-            elif localStateInspection.SchemaVersion
-                 <> Some ExpectedLocalStateSchemaVersion then
+            elif localStateInspection.SchemaVersion <> Some ExpectedLocalStateSchemaVersion then
                 WorkingTreeScanPrerequisiteSkipped
                     $"Skipped because {StateDbSchemaVersionCheckId} did not find schema_version {ExpectedLocalStateSchemaVersion}."
             else
@@ -838,7 +750,7 @@ module Doctor =
                     |> fun task -> task.GetAwaiter().GetResult()
 
                 match snapshotResult with
-                | Error message -> WorkingTreeScanPrerequisiteSkipped $"Skipped because the read-only local-state snapshot could not be read: {message}"
+                | Error _ -> WorkingTreeScanPrerequisiteSkipped "Skipped because Doctor could not read the local-state snapshot."
                 | Ok snapshot ->
                     let hasRootDirectoryVersion =
                         snapshot.Index.Values
@@ -850,34 +762,43 @@ module Doctor =
                             + workingTreeScanRemediation
                         )
                     else
-                        let scanInput: Services.WorkingTreeScanInput =
-                            {
-                                RootDirectory = inspection.RootDirectory
-                                GraceDirectory = configuration.GraceDirectory
-                                GraceStatusFile = configuration.GraceStatusFile
-                                DirectoryIgnoreEntries =
-                                    inspection.Ignore.DirectoryEntries
-                                    |> Array.map (fun entry -> $"*{entry}")
-                                    |> Array.distinct
-                                FileIgnoreEntries = inspection.Ignore.FileEntries
-                                Libraries = Array.empty
-                            }
+                        let libraries =
+                            try
+                                Some((Services.requireWorkingTreeLibrariesFor configuration).GetAwaiter().GetResult())
+                            with _ ->
+                                None
 
-                        let scanResult =
-                            workingTreeScanner scanInput snapshot
-                            |> fun task -> task.GetAwaiter().GetResult()
+                        match libraries with
+                        | None -> LibraryCatalogUnavailable
+                        | Some roots ->
+                            let scanInput: Services.WorkingTreeScanInput =
+                                {
+                                    RootDirectory = inspection.RootDirectory
+                                    GraceDirectory = configuration.GraceDirectory
+                                    GraceStatusFile = configuration.GraceStatusFile
+                                    DirectoryIgnoreEntries =
+                                        inspection.Ignore.DirectoryEntries
+                                        |> Array.map (fun entry -> $"*{entry}")
+                                        |> Array.distinct
+                                    FileIgnoreEntries = inspection.Ignore.FileEntries
+                                    Libraries = roots
+                                }
 
-                        match scanResult with
-                        | Error message -> WorkingTreeScanFailed $"Working-tree scan failed without updating local state: {message}"
-                        | Ok differences when differences.Count = 0 ->
-                            WorkingTreeScanSummary "Working tree matches the read-only local-state snapshot. Doctor did not update the maintenance index."
-                        | Ok differences ->
-                            let added = countDifferences Add differences
-                            let changed = countDifferences Change differences
-                            let deleted = countDifferences Delete differences
+                            let scanResult =
+                                workingTreeScanner scanInput snapshot
+                                |> fun task -> task.GetAwaiter().GetResult()
 
-                            WorkingTreeScanSummary
-                                $"Working tree differs from the read-only local-state snapshot: {differences.Count} total, {added} added, {changed} changed, {deleted} deleted. {workingTreeScanRemediation}"
+                            match scanResult with
+                            | Error _ -> WorkingTreeScanFailed "Working-tree scan failed without updating local state. Check access to the working files."
+                            | Ok differences when differences.Count = 0 ->
+                                WorkingTreeScanSummary "Working tree matches the read-only local-state snapshot. Doctor did not update the maintenance index."
+                            | Ok differences ->
+                                let added = countDifferences Add differences
+                                let changed = countDifferences Change differences
+                                let deleted = countDifferences Delete differences
+
+                                WorkingTreeScanSummary
+                                    $"Working tree differs from the read-only local-state snapshot: {differences.Count} total, {added} added, {changed} changed, {deleted} deleted. {workingTreeScanRemediation}"
 
     /// Coordinates oidc summary behavior for this CLI command path.
     let private oidcSummary (auth: Auth.AuthInspection) =
@@ -953,31 +874,21 @@ module Doctor =
             else skipped check summary
         | ServerHealthzReachableCheckId ->
             match context.ServerHealthzInspection.Value with
-            | ServerProbeSkipped message -> skipped check message
             | ServerProbeSucceeded response when isSuccessfulHttpStatus response.StatusCode ->
-                ok $"Reached /healthz with HTTP {(int response.StatusCode)} {response.ReasonPhrase}; timeout was {DoctorServerProbeTimeoutMilliseconds} ms."
+                ok $"Reached /healthz with HTTP {(int response.StatusCode)}; timeout was {DoctorServerProbeTimeoutMilliseconds} ms."
             | ServerProbeSucceeded response ->
                 match healthzLifecycleRejectionSummary response with
                 | Some summary -> failed summary
-                | None ->
-                    failed
-                        $"Reached /healthz but the server returned HTTP {(int response.StatusCode)} {response.ReasonPhrase}; check server health and GRACE_SERVER_URI."
-            | ServerProbeTimedOut message -> failed $"{message} Check the effective server URI, network path, proxy settings, or server startup state."
-            | ServerProbeTlsFailed message -> failed $"{message} Verify the server certificate and HTTPS endpoint configuration."
-            | ServerProbeConnectionFailed message -> failed $"{message} Check that the Grace server is running and reachable."
-            | ServerProbeInvalidUri message ->
-                failed
-                    $"{message} Set {Constants.EnvironmentVariables.GraceServerUri} or {Constants.GraceConfigFileName} serverUri to an absolute http/https URI."
-            | ServerProbeFailed message -> failed message
+                | None -> failed $"Reached /healthz but the server returned HTTP {(int response.StatusCode)}; check server health and GRACE_SERVER_URI."
+            | failure -> failed (probeFailureSummary failure)
         | ServerLifecycleHeadersCheckId ->
             match context.ServerHealthzInspection.Value with
-            | ServerProbeSkipped message -> skipped check message
             | ServerProbeSucceeded response when not (isSuccessfulHttpStatus response.StatusCode) ->
                 match healthzLifecycleRejectionSummary response with
                 | Some summary -> failed summary
                 | None ->
                     failed
-                        $"Could not inspect lifecycle headers because /healthz returned HTTP {(int response.StatusCode)} {response.ReasonPhrase}; check server health and GRACE_SERVER_URI."
+                        $"Could not inspect lifecycle headers because /healthz returned HTTP {(int response.StatusCode)}; check server health and GRACE_SERVER_URI."
             | ServerProbeSucceeded response ->
                 match response.LifecycleDiagnostics with
                 | None -> ok "No Grace SDK lifecycle headers were returned by /healthz."
@@ -987,34 +898,25 @@ module Doctor =
                 | Some diagnostics -> ok $"Lifecycle headers were returned by /healthz: {lifecycleSummary diagnostics}."
             | failure -> failed $"Could not inspect lifecycle headers because /healthz did not produce a response: {probeFailureSummary failure}"
         | ServerAuthPrincipalAvailableCheckId ->
-            if context.Offline then
-                skipped check "Skipped because --offline is set; doctor did not perform the authenticated principal probe."
-            else
-                match validEnvironmentPat context.AuthInspection with
-                | None ->
-                    skipped
-                        check
-                        $"Skipped because no valid non-refreshing {Constants.EnvironmentVariables.GraceToken} PAT is available. Doctor did not use OIDC, token refresh, secure storage, browser, device-code, or SDK auth provider paths."
-                | Some token ->
-                    let effectiveServerUri = resolveEffectiveServerUri context.ConfigurationState context.EnvironmentServerUri
+            match validEnvironmentPat context.AuthInspection with
+            | None ->
+                skipped
+                    check
+                    $"Skipped because no valid non-refreshing {Constants.EnvironmentVariables.GraceToken} PAT is available. The principal check only uses an environment PAT."
+            | Some token ->
+                let effectiveServerUri = resolveEffectiveServerUri context.ConfigurationState context.EnvironmentServerUri
 
-                    match probeServer "authenticate/me" (Some token) effectiveServerUri
-                          |> fun task -> task.GetAwaiter().GetResult()
-                        with
-                    | ServerProbeSucceeded response when isSuccessfulHttpStatus response.StatusCode ->
-                        ok
-                            $"Authenticated principal endpoint /authenticate/me returned HTTP {(int response.StatusCode)} {response.ReasonPhrase} using the non-refreshing {Constants.EnvironmentVariables.GraceToken} PAT source."
-                    | ServerProbeSucceeded response ->
-                        failed
-                            $"Authenticated principal endpoint /authenticate/me returned HTTP {(int response.StatusCode)} {response.ReasonPhrase}; verify the PAT, claims, and server authentication configuration."
-                    | ServerProbeTimedOut message -> failed $"{message} Check the effective server URI, network path, proxy settings, or server startup state."
-                    | ServerProbeTlsFailed message -> failed $"{message} Verify the server certificate and HTTPS endpoint configuration."
-                    | ServerProbeConnectionFailed message -> failed $"{message} Check that the Grace server is running and reachable."
-                    | ServerProbeInvalidUri message ->
-                        failed
-                            $"{message} Set {Constants.EnvironmentVariables.GraceServerUri} or {Constants.GraceConfigFileName} serverUri to an absolute http/https URI."
-                    | ServerProbeSkipped message -> skipped check message
-                    | ServerProbeFailed message -> failed message
+                match
+                    probeServer "authenticate/me" (Some token) effectiveServerUri
+                    |> fun task -> task.GetAwaiter().GetResult()
+                with
+                | ServerProbeSucceeded response when isSuccessfulHttpStatus response.StatusCode ->
+                    ok
+                        $"Authenticated principal endpoint /authenticate/me returned HTTP {(int response.StatusCode)} using the non-refreshing {Constants.EnvironmentVariables.GraceToken} PAT source."
+                | ServerProbeSucceeded response ->
+                    failed
+                        $"Authenticated principal endpoint /authenticate/me returned HTTP {(int response.StatusCode)}; verify the PAT, claims, and server authentication configuration."
+                | failure -> failed (probeFailureSummary failure)
         | StateDbFilePresentCheckId ->
             let inspection = context.LocalStateInspection.Value
 
@@ -1036,11 +938,8 @@ module Doctor =
                 ok "Opened the local state database with SQLite read-only mode. No initialization, migration, WAL change, or repair was attempted."
             elif inspection.DbPathIsDirectory then
                 failed $"Could not open local state read-only because the DB path is a directory: {inspection.DbPath}."
-            elif inspection.ParentDirectoryExists
-                 && inspection.DbFileExists then
-                let openError =
-                    inspection.OpenError
-                    |> Option.defaultValue "unknown SQLite error"
+            elif inspection.ParentDirectoryExists && inspection.DbFileExists then
+                let openError = inspection.OpenError |> Option.defaultValue "unknown SQLite error"
 
                 failed $"Could not open local state read-only: {openError}"
             else
@@ -1080,10 +979,10 @@ module Doctor =
 
             if not inspection.OpenedReadOnly then
                 skipped check (localStateUnavailableSummary StateDbIntegrityCheckId inspection)
-            elif inspection.IntegrityCheckRows.Length = 1
-                 && inspection
-                     .IntegrityCheckRows[ 0 ]
-                     .Equals("ok", StringComparison.OrdinalIgnoreCase) then
+            elif
+                inspection.IntegrityCheckRows.Length = 1
+                && inspection.IntegrityCheckRows[0].Equals("ok", StringComparison.OrdinalIgnoreCase)
+            then
                 ok "SQLite integrity_check returned ok."
             else
                 failed $"SQLite integrity_check reported: {formatListOrNone inspection.IntegrityCheckRows}. Doctor did not repair or rewrite the database."
@@ -1121,22 +1020,20 @@ module Doctor =
                 match inspection.ObjectCacheReadable with
                 | Some true -> ok "Object-cache metadata tables are readable from the local state database without mutation."
                 | Some false ->
-                    let objectCacheError =
-                        inspection.ObjectCacheError
-                        |> Option.defaultValue "unknown SQLite error"
+                    let objectCacheError = inspection.ObjectCacheError |> Option.defaultValue "unknown SQLite error"
 
                     failed $"Object-cache metadata is not readable: {objectCacheError}. Doctor did not repair object-cache rows."
                 | None -> skipped check "Object-cache metadata readability was not attempted."
         | WorkingTreeScanCheckId ->
-            if
-                not context.Full
-                && not (workingTreeScanExplicitlyRequested context)
-            then
+            if not context.Full && not (workingTreeScanExplicitlyRequested context) then
                 skipped
                     check
                     $"Skipped in the default profile because working-tree drift scanning can hash repository files. Re-run with --full or --check {WorkingTreeScanCheckId}. {workingTreeScanRemediation}"
             else
                 match workingTreeScanSummary context with
+                | LibraryCatalogUnavailable ->
+                    failed
+                        "Doctor could not load the Library catalog for this Repository and did not scan the working tree. Check the server connection and Repository access, then retry with --check working-tree.scan."
                 | WorkingTreeScanPrerequisiteSkipped message -> skipped check message
                 | WorkingTreeScanFailed message -> failed message
                 | WorkingTreeScanSummary summary when summary.StartsWith("Working tree matches", StringComparison.Ordinal) -> ok summary
@@ -1144,13 +1041,13 @@ module Doctor =
         | ConfigFileDiscoverCheckId ->
             match context.ConfigurationState with
             | ConfigurationLoaded inspection -> ok $"Found {Constants.GraceConfigFileName} at {inspection.Path}; repository root {inspection.RootDirectory}."
-            | ConfigurationMissing message -> warning $"{message} No configuration file was created."
-            | ConfigurationMalformed (path, _) -> ok $"Found {Constants.GraceConfigFileName} at {path}, but parsing is reported by {ConfigFileParseCheckId}."
+            | ConfigurationMissing _ -> warning $"{Constants.GraceConfigFileName} was not found. Doctor did not create it."
+            | ConfigurationMalformed _ -> ok $"Found {Constants.GraceConfigFileName}. See {ConfigFileParseCheckId} for the read result."
         | ConfigFileParseCheckId ->
             match context.ConfigurationState with
             | ConfigurationLoaded inspection -> ok $"Parsed {inspection.Path} without rewriting it."
             | ConfigurationMissing _ -> skipped check $"Skipped because {ConfigFileDiscoverCheckId} did not find {Constants.GraceConfigFileName}."
-            | ConfigurationMalformed (_, message) -> failed $"Could not parse {Constants.GraceConfigFileName}: {message}"
+            | ConfigurationMalformed _ -> failed $"Could not parse {Constants.GraceConfigFileName}. Check file access and JSON syntax."
         | ConfigRepositoryIdentityCheckId ->
             match context.ConfigurationState with
             | ConfigurationLoaded inspection ->
@@ -1158,23 +1055,29 @@ module Doctor =
 
                 let missing =
                     [|
-                        if configuration.OwnerId = OwnerId.Empty then "ownerId"
+                        if configuration.OwnerId = OwnerId.Empty then
+                            "ownerId"
 
-                        if String.IsNullOrWhiteSpace(string configuration.OwnerName) then "ownerName"
+                        if String.IsNullOrWhiteSpace(string configuration.OwnerName) then
+                            "ownerName"
 
-                        if configuration.OrganizationId = OrganizationId.Empty then "organizationId"
+                        if configuration.OrganizationId = OrganizationId.Empty then
+                            "organizationId"
 
                         if String.IsNullOrWhiteSpace(string configuration.OrganizationName) then
                             "organizationName"
 
-                        if configuration.RepositoryId = RepositoryId.Empty then "repositoryId"
+                        if configuration.RepositoryId = RepositoryId.Empty then
+                            "repositoryId"
 
                         if String.IsNullOrWhiteSpace(string configuration.RepositoryName) then
                             "repositoryName"
 
-                        if configuration.BranchId = BranchId.Empty then "branchId"
+                        if configuration.BranchId = BranchId.Empty then
+                            "branchId"
 
-                        if String.IsNullOrWhiteSpace(string configuration.BranchName) then "branchName"
+                        if String.IsNullOrWhiteSpace(string configuration.BranchName) then
+                            "branchName"
                     |]
 
                 if Array.isEmpty missing then
@@ -1188,14 +1091,9 @@ module Doctor =
             match context.ConfigurationState with
             | ConfigurationLoaded inspection ->
                 match Uri.TryCreate(inspection.Configuration.ServerUri, UriKind.Absolute) with
-                | true, uri when
-                    uri.Scheme = Uri.UriSchemeHttp
-                    || uri.Scheme = Uri.UriSchemeHttps
-                    ->
-                    let normalizedUri = uri.AbsoluteUri.TrimEnd('/')
-                    ok $"Configured server URI is {normalizedUri}."
-                | true, uri -> warning $"Configured server URI uses unsupported scheme '{uri.Scheme}'."
-                | false, _ -> failed $"Configured server URI is not an absolute URI: {inspection.Configuration.ServerUri}."
+                | true, uri when uri.Scheme = Uri.UriSchemeHttp || uri.Scheme = Uri.UriSchemeHttps -> ok "The configured server address uses HTTP or HTTPS."
+                | true, _ -> warning "The configured server address must use HTTP or HTTPS."
+                | false, _ -> failed "The configured server address is not an absolute URI."
             | ConfigurationMissing _ -> skipped check $"Skipped because {ConfigFileDiscoverCheckId} did not find {Constants.GraceConfigFileName}."
             | ConfigurationMalformed _ -> skipped check $"Skipped because {ConfigFileParseCheckId} failed."
         | ServerUriConsistencyCheckId ->
@@ -1209,8 +1107,8 @@ module Doctor =
                     if configuredValue.Equals(environmentValue, StringComparison.OrdinalIgnoreCase) then
                         ok $"Configured server URI and {Constants.EnvironmentVariables.GraceServerUri} match."
                     else
-                        warning $"Configured server URI '{configuredValue}' differs from {Constants.EnvironmentVariables.GraceServerUri} '{environmentValue}'."
-                | _, (false, _) -> warning $"{Constants.EnvironmentVariables.GraceServerUri} is not an absolute URI: {environmentServerUri}."
+                        warning $"The configured server URI differs from {Constants.EnvironmentVariables.GraceServerUri}."
+                | _, (false, _) -> warning $"{Constants.EnvironmentVariables.GraceServerUri} is not an absolute URI."
                 | (false, _), _ -> skipped check $"Skipped because {ConfigServerUriCheckId} did not produce a valid configured URI."
             | ConfigurationLoaded _, None ->
                 ok $"{Constants.EnvironmentVariables.GraceServerUri} is not set; configuration server URI is the active local value."
@@ -1220,13 +1118,13 @@ module Doctor =
             if context.UserConfiguration.Exists then
                 ok $"Found user configuration at {context.UserConfiguration.Path}."
             else
-                warning $"User configuration file was not found at {context.UserConfiguration.Path}; no file was created."
+                warning "userconfig.json was not found. Doctor did not create it."
         | UserConfigParseCheckId ->
             if not context.UserConfiguration.Exists then
                 skipped check $"Skipped because {UserConfigDiscoverCheckId} did not find userconfig.json."
             else
                 match context.UserConfiguration.ErrorMessage with
-                | Some message -> failed $"Could not parse user configuration: {message}"
+                | Some _ -> failed "Could not parse user configuration: check access to userconfig.json and its JSON syntax."
                 | None -> ok $"Parsed user configuration at {context.UserConfiguration.Path} without rewriting it."
         | IgnoreEntriesParseCheckId ->
             match context.ConfigurationState with
@@ -1234,11 +1132,11 @@ module Doctor =
                 let ignore = inspection.Ignore
 
                 match ignore.ErrorMessage with
-                | Some message -> failed $"Could not parse {Constants.GraceIgnoreFileName}: {message}"
+                | Some _ -> failed $"Could not parse {Constants.GraceIgnoreFileName}. Check file access and ignore patterns."
                 | None when ignore.Exists ->
                     ok
                         $".graceignore has {ignore.Entries.Length} active entries: {ignore.FileEntries.Length} file patterns and {ignore.DirectoryEntries.Length} directory patterns."
-                | None -> warning $".graceignore was not found at {ignore.Path}; no file was created."
+                | None -> warning ".graceignore was not found. Doctor did not create it."
             | ConfigurationMissing _ -> skipped check $"Skipped because {ConfigFileDiscoverCheckId} did not find {Constants.GraceConfigFileName}."
             | ConfigurationMalformed _ -> skipped check $"Skipped because {ConfigFileParseCheckId} failed."
         | _ -> skipped check "No diagnostic implementation is registered for this check."
@@ -1280,22 +1178,35 @@ module Doctor =
     let diagnosticExitCode strict (report: LocalOutputDto.DoctorReportDto) =
         if report.Status.Equals("Failed", StringComparison.OrdinalIgnoreCase) then
             1
-        elif
-            strict
-            && report.Status.Equals("Warning", StringComparison.OrdinalIgnoreCase)
-        then
+        elif strict && report.Status.Equals("Warning", StringComparison.OrdinalIgnoreCase) then
             1
         else
             0
 
     /// Builds a doctor report that includes token inspection results alongside environment checks.
-    let private createReportForChecksWithTokens full offline listOnly requestedTokens (checks: LocalOutputDto.DoctorCheckDto array) =
+    let private createReportForChecksWithTokens full listOnly requestedTokens (checks: LocalOutputDto.DoctorCheckDto array) =
         let results =
             if listOnly then
                 checks |> Array.map listOnlyResultForCheck
             else
-                let context = createInspectionContext full offline requestedTokens
-                checks |> Array.map (resultForCheck context)
+                let context = createInspectionContext full requestedTokens
+                // An explicit local selection still requires a connection. Reuse the same probe for lifecycle checks.
+                match context.ServerHealthzInspection.Value with
+                | ServerProbeSucceeded response when isSuccessfulHttpStatus response.StatusCode -> checks |> Array.map (resultForCheck context)
+                | _ ->
+                    let serverChecks =
+                        checks
+                        |> Array.filter (fun check ->
+                            check.Id = ServerHealthzReachableCheckId
+                            || check.Id = ServerLifecycleHeadersCheckId)
+
+                    let required =
+                        if serverChecks.Length = 0 then
+                            catalog |> Array.filter (fun check -> check.Id = ServerHealthzReachableCheckId)
+                        else
+                            serverChecks
+
+                    required |> Array.map (resultForCheck context)
 
         let summary = summarize results
         let status = reportStatus summary
@@ -1306,7 +1217,6 @@ module Doctor =
                 Status = status
                 ExitCode = 0
                 Full = full
-                Offline = offline
                 Strict = false
                 ListOnly = listOnly
                 RequestedChecks = Array.empty
@@ -1318,8 +1228,7 @@ module Doctor =
         { report with ExitCode = diagnosticExitCode false report }
 
     /// Builds a doctor report from the collected environment and configuration checks.
-    let createReportForChecks full offline listOnly (checks: LocalOutputDto.DoctorCheckDto array) =
-        createReportForChecksWithTokens full offline listOnly Array.empty checks
+    let createReportForChecks full listOnly (checks: LocalOutputDto.DoctorCheckDto array) = createReportForChecksWithTokens full listOnly Array.empty checks
 
     /// Coordinates with status behavior for this CLI command path.
     let withStatus status (report: LocalOutputDto.DoctorReportDto) =
@@ -1336,8 +1245,8 @@ module Doctor =
         { updated with ExitCode = diagnosticExitCode updated.Strict updated }
 
     /// Builds the final doctor report shown to the user or emitted as machine-readable output.
-    let private createReport full offline strict listOnly requestedTokens checks =
-        let report = createReportForChecksWithTokens full offline listOnly requestedTokens checks
+    let private createReport full strict listOnly requestedTokens checks =
+        let report = createReportForChecksWithTokens full listOnly requestedTokens checks
 
         let report = { report with Strict = strict; RequestedChecks = requestedTokens }
 
@@ -1369,7 +1278,6 @@ module Doctor =
                 Title = "Exact local-state repair"
                 Description = "Completes recorded Reference finalization or rebuilds local status from an unchanged exact server root and event boundary."
                 DefaultEnabled = false
-                SupportsOffline = false
             }
 
         let result: LocalOutputDto.DoctorCheckResultDto =
@@ -1391,7 +1299,6 @@ module Doctor =
                 Status = status
                 ExitCode = exitCode
                 Full = false
-                Offline = false
                 Strict = false
                 ListOnly = false
                 RequestedChecks = [| check.Id |]
@@ -1419,11 +1326,20 @@ module Doctor =
                 "Ok"
                 $"Pending Reference finalization for Branch {WorkingDirectoryUpdateContracts.Target.branchId target} was already terminal; working-tree content was unchanged."
                 0
-        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete (_, failure)
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete(_, failure)
         | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete failure
-        | WorkingDirectoryUpdateContracts.Outcome.Rejected failure ->
-            WorkingDirectoryUpdateContracts.Failure.reason failure
-            |> invalidOp
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected failure -> WorkingDirectoryUpdateContracts.Failure.reason failure |> invalidOp
+
+    /// Reports whether a running Watch for this repository and Branch must stop a local-state repair.
+    let internal watchBlocksRepair (operationalConfiguration: Grace.CLI.Services.OperationalConfigurationSnapshot) =
+        task {
+            let! inspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+
+            return
+                Grace.CLI.Services.watchBlocksLocalStateChange
+                    operationalConfiguration.RootDirectory
+                    (inspection.IsFresh && inspection.HasCurrentRepositoryIdentity)
+        }
 
     /// Applies Doctor's existing repair admission checks before attempting lease-held Reference completion.
     let private tryRepairPendingReferenceFinalization (cancellationToken: CancellationToken) =
@@ -1439,10 +1355,9 @@ module Doctor =
                 invalidOp "This filtered working directory is read-only. Doctor cannot repair local state."
 
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1454,10 +1369,9 @@ module Doctor =
         let index = GraceIndex()
 
         for directoryVersionDto in directoryVersions do
-            let directoryVersion = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion(DateTime.UtcNow)
+            let directoryVersion = Grace.CLI.Services.confirmedLocalDirectoryVersion directoryVersionDto.DirectoryVersion DateTime.UtcNow
 
-            index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion)
-            |> ignore
+            index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion) |> ignore
 
         let mutable root = LocalDirectoryVersion.Default
 
@@ -1505,10 +1419,9 @@ module Doctor =
             let current = Current()
             afterRepairCachedConfiguration ()
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             let requireCurrentConfiguration () = Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1629,10 +1542,7 @@ module Doctor =
 
             let! firstDifferences = Grace.CLI.Services.scanForDifferences exactStatus
 
-            if
-                not (Grace.CLI.Services.wasLastScanForDifferencesSuccessful ())
-                || firstDifferences.Count <> 0
-            then
+            if firstDifferences.Count <> 0 then
                 invalidOp "Working-tree bytes or paths do not match the exact server closure."
 
             cancellationToken.ThrowIfCancellationRequested()
@@ -1640,16 +1550,21 @@ module Doctor =
             requireCurrentConfiguration ()
             let! finalDifferences = Grace.CLI.Services.scanForDifferences exactStatus
 
-            if
-                not (Grace.CLI.Services.wasLastScanForDifferencesSuccessful ())
-                || finalDifferences.Count <> 0
-            then
+            if finalDifferences.Count <> 0 then
                 invalidOp "Working-tree bytes changed before local-state repair could commit."
 
-            let! finalWatchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            // Both scans above read every file, because the server's DirectoryVersions carry no local write times. Record the times only now.
+            let writeTimes = Dictionary<RelativePath, DateTime>()
 
-            if finalWatchInspection.IsFresh
-               && finalWatchInspection.HasCurrentRepositoryIdentity then
+            for directoryVersion in retained.Index.Values do
+                for file in directoryVersion.Files do
+                    writeTimes[file.RelativePath] <- file.LastWriteTimeUtc
+
+            Grace.CLI.Services.recordVerifiedWriteTimes writeTimes exactStatus
+
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
+
+            if watchIsActive then
                 invalidOp "Grace Watch started before local-state repair could commit."
 
             match repairBaseline with
@@ -1681,10 +1596,7 @@ module Doctor =
         /// Runs the asynchronous invoke action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
-                if
-                    (parseResult |> verbose)
-                    && not (parseResult |> hasSelect)
-                then
+                if (parseResult |> verbose) && not (parseResult |> hasSelect) then
                     printParseResult parseResult
 
                 if parseResult.GetValue(Options.repairLocalState) then
@@ -1698,31 +1610,26 @@ module Doctor =
 
                         let renderResult = renderOutput parseResult (Ok(GraceReturnValue.Create report (getCorrelationId parseResult)))
 
-                        if renderResult = 0
-                           && shouldRenderHumanReport parseResult then
+                        if renderResult = 0 && shouldRenderHumanReport parseResult then
                             renderHumanReport report
 
                         return if renderResult <> 0 then renderResult else report.ExitCode
-                    with
-                    | ex -> return renderOutput parseResult (Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
+                    with ex ->
+                        return renderOutput parseResult (Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
                 else
                     let full = parseResult.GetValue(Options.full)
-                    let offline = parseResult.GetValue(Options.offline)
                     let strict = parseResult.GetValue(Options.strict)
                     let listChecks = parseResult.GetValue(Options.listChecks)
 
-                    let requestedTokens =
-                        parseResult.GetValue(Options.check)
-                        |> tokenizeChecks
+                    let requestedTokens = parseResult.GetValue(Options.check) |> tokenizeChecks
 
-                    match validateChecks parseResult full offline listChecks requestedTokens with
+                    match validateChecks parseResult full listChecks requestedTokens with
                     | Error error -> return renderOutput parseResult (Error error)
                     | Ok checks ->
-                        let report = createReport full offline strict listChecks requestedTokens checks
+                        let report = createReport full strict listChecks requestedTokens checks
                         let renderResult = renderOutput parseResult (Ok(GraceReturnValue.Create report (getCorrelationId parseResult)))
 
-                        if renderResult = 0
-                           && shouldRenderHumanReport parseResult then
+                        if renderResult = 0 && shouldRenderHumanReport parseResult then
                             renderHumanReport report
 
                         return if renderResult <> 0 then renderResult else diagnosticExitCode strict report
@@ -1730,9 +1637,12 @@ module Doctor =
 
     let Build =
         let doctorCommand =
-            new Command("doctor", Description = "Inspect the local Grace environment with inert scaffolded diagnostics.")
+            new Command(
+                "doctor",
+                Description =
+                    "Check your Grace Server connection, configuration, authentication settings, local database, and object cache index. Diagnostics require a reachable Grace Server."
+            )
             |> addOption Options.full
-            |> addOption Options.offline
             |> addOption Options.listChecks
             |> addOption Options.check
             |> addOption Options.strict

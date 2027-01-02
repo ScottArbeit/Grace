@@ -21,11 +21,36 @@ whose port the launch profile sets. To send them elsewhere, set `grace__otlp_end
   - `Local` (default): runs Azurite, the Cosmos emulator, and Redis locally and connects to Azure Service Bus.
   - `Azure`: uses real Azure resources from config, user secrets, or environment.
 
+## User secrets
+
+`Grace.Server` loads .NET user secrets only when `ASPNETCORE_ENVIRONMENT` is `Development`. They override appsettings, and
+environment variables override them, even when the variable is blank. Write a key with `:` where the environment variable
+name has `__`. For example, `grace__azure_storage__diff_container_name` becomes `grace:azure_storage:diff_container_name`.
+
+`Grace.Server` reads these documented settings only from environment variables, so it ignores them in user secrets and appsettings:
+
+- Azure Storage: `grace__azure_storage__connectionstring`, `grace__azure_storage__account_name`,
+  `grace__azure_storage__endpoint_suffix`, and `grace__azure_storage__key`
+- Cosmos DB: `grace__azurecosmosdb__endpoint`, and `grace__azurecosmosdb__connectionstring` for main storage and for
+  choosing between the connection string and the Azure identity
+- Pub-sub: `grace__pubsub__system` and every `grace__azure_service_bus__*` setting
+- `grace__authz__bootstrap__system_admin_users` and `grace__authz__bootstrap__system_admin_groups`
+- `grace__log_directory`
+- `GRACE_TESTING`
+
+`Grace.Aspire.AppHost` uses the same user secrets file. In a run it starts, it can read some of these settings from that
+file and pass them to `Grace.Server` as environment variables. A `Grace.Server` you start directly gets only the
+variables you set.
+
 ## Azure Service Bus for Local Aspire
 
 For DebugLocal, set `grace__azure_service_bus__connectionstring` to a development SAS policy with Send and Listen. Set `grace__azure_service_bus__topic` and
 `grace__azure_service_bus__subscription` to an existing development topic and subscription. The defaults are
 `graceeventstream` and `grace-server`.
+
+Webhook retries stay in server memory by default. After [verifying the storage lifecycle policy](../../infra/README.md#deployment-hold-for-existing-storage-accounts),
+set both webhook retry settings below to use Service Bus. Startup rejects a partial pair or reuse of the Grace event Topic.
+Fixed-port DebugLocal and DebugAzure forward explicit settings. Isolated DebugLocal runs clear both settings.
 
 For `Grace.Server.Tests` and `scripts/validate.ps1 -Full`, supply
 `GRACE_TEST_SERVICEBUS_CONNECTION_STRING` from a Standard test namespace. Use a namespace-scoped SAS policy with
@@ -40,7 +65,12 @@ pattern.
 - `GRACE_TESTING`: enables test mode in Aspire and local TestAuth paths.
 - `GRACE_TEST_SERVER_CLEANUP`: whether `Grace.Server.Tests` deletes its shared test Repositories, Organization, and
   Owner when the run ends. `1`, `true`, or `yes` turns this on, and any other value turns it off. If it is unset or
-  blank, a plain `dotnet test` deletes them and `scripts/validate.ps1 -Full` doesn't.
+  blank, `scripts/dotnet-test.ps1` deletes them and `scripts/validate.ps1 -Full` doesn't.
+- `GRACE_TEST_TEMPORARY_DIRECTORY`: the temporary directory that `scripts/dotnet-test.ps1` chose for a test run. Only
+  that script sets it. `Grace.CLI.Tests` and `Grace.Server.Tests` don't start from `dotnet test` without it, or when
+  `TMP`, `TEMP`, or `TMPDIR` differs from it.
+- `GRACE_TEST_CLEANUP_ID`: names the records that `scripts/dotnet-test.ps1` reads to report whether a test run removed its
+  user directories. Only that script sets it.
 - `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
   per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
   and read the port back from this file, so no other process can take the port between choosing it and binding it.
@@ -276,7 +306,8 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_storage__endpoint_suffix`: Storage endpoint suffix override.
 - `grace__azure_storage__key`: Storage account key.
 - `grace__azure_storage__directoryversion_container_name`: Directory version container name.
-- `grace__azure_storage__diff_container_name`: Diff container name.
+- `grace__azure_storage__diff_container_name`: Diff container name (default `diffs`). `Grace.Server` creates the container
+  when it saves the first diff.
 - `grace__azure_storage__zipfile_container_name`: Zip container name.
 
 ### Cosmos DB (Azure)
@@ -292,8 +323,11 @@ These capture failure classification, retryability, cleanup notes, and runtime m
 - `grace__azure_service_bus__namespace`: Service Bus namespace.
 - `grace__azure_service_bus__topic`: Service Bus topic name.
 - `grace__azure_service_bus__subscription`: Service Bus subscription name.
+- `grace__azure_service_bus__webhook_retry_topic` selects the dedicated retry Topic, for example `gracewebhookretries`.
+- `grace__azure_service_bus__webhook_retry_subscription` selects its only Subscription, for example `grace-server`.
+  All Grace Server instances share that Subscription.
 
-Every `GraceEvent` goes to the topic as one JSON message, so other subscriptions on it receive the same events. A
+Every `GraceEvent` goes to the event Topic as one JSON message, so other subscriptions on it receive the same events. A
 `directoryVersionEvent` whose event is `created` carries only `DirectoryVersionId`, `OwnerId`, `OrganizationId`, and
 `RepositoryId`, along with the event metadata. A subscriber that needs the DirectoryVersion's files or child
 DirectoryVersions gets them from the Grace API with those IDs.
@@ -309,6 +343,11 @@ still accepts the older, complete messages.
 
 - `grace__operations__sql__connectionstring` selects the persistent SQL Server 2025 development database on Workstation
   for DebugLocal, including isolated launches. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `grace__operations__sql__local_only=true` runs DebugLocal, including isolated launches, without Operations SQL. Set it
+  or the connection string, not both. The server still counts current storage, but it keeps no storage history, so that
+  history is Unknown and never zero. The server logs this once. Changes made in this mode stay missing from the history
+  if you add a database later. DebugAzure ignores this setting, and a deployed server refuses to start with it. Both
+  still require SQL.
 - `GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING` selects the separate SQL Server 2025 test database on Workstation.
   Local hosted tests require this setting in the test process and never fall back to the development database.
   Both local databases have the `ops` schema and `ops.RepositoryStorageChange` table provisioned in advance.
@@ -369,7 +408,10 @@ counter/workflow snapshots remain responsible for correctness.
 
 ### Pub/Sub Routing
 
-- `grace__pubsub__system`: Pub/sub provider selector (for example, `AzureServiceBus`).
+- `grace__pubsub__system`: Pub/sub provider selector. Set it to `AzureServiceBus` for a working server. If it is unset,
+  blank, or not a provider name Grace recognizes, `Grace.Server` still starts and logs
+  `Grace pub-sub: provider UnknownPubSubProvider.` Event publishing is then off, and ordinary Repository work, such as
+  creating a Repository or saving changes, doesn't work.
 
 ### Auth (OIDC / Auth0)
 
@@ -468,11 +510,3 @@ export grace__text_content__max_characters="65536"
 
 - `grace__debug_environment`: debug environment marker (for example, `Local`, `Azure`).
 - `grace__log_directory`: Grace server log directory.
-
-### Future / Placeholders
-
-- `grace__aws_sqs__queue_url`
-- `grace__aws_sqs__region`
-- `grace__gcp__projectid`
-- `grace__gcp__topic`
-- `grace__gcp__subscription`

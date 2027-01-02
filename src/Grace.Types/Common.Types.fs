@@ -233,11 +233,7 @@ module Common =
         static member GetKnownTypes() = GetKnownTypes<OwnerType>()
 
         /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
-        static member Names =
-            [|
-                nameof OwnerType.Public
-                nameof OwnerType.Private
-            |]
+        static member Names = [| nameof OwnerType.Public; nameof OwnerType.Private |]
 
     /// Represents organization type.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -252,11 +248,7 @@ module Common =
         static member GetKnownTypes() = GetKnownTypes<OrganizationType>()
 
         /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
-        static member Names =
-            [|
-                nameof OrganizationType.Public
-                nameof OrganizationType.Private
-            |]
+        static member Names = [| nameof OrganizationType.Public; nameof OrganizationType.Private |]
 
     /// Represents search visibility.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -271,11 +263,7 @@ module Common =
         static member GetKnownTypes() = GetKnownTypes<SearchVisibility>()
 
         /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
-        static member Names =
-            [|
-                nameof SearchVisibility.Visible
-                nameof SearchVisibility.NotVisible
-            |]
+        static member Names = [| nameof SearchVisibility.Visible; nameof SearchVisibility.NotVisible |]
 
     /// Defines the different types of references that can exist in a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -420,13 +408,8 @@ module Common =
 
         /// Builds the contract value from required caller inputs and generated defaults used by this surface.
         static member Create
-            (
-                manifestAddress: ManifestAddress,
-                chunkingSuiteId: ChunkingSuiteId,
-                fileContentHash: FileContentHash,
-                size: int64,
-                blocks: ContentBlock list
-            ) =
+            (manifestAddress: ManifestAddress, chunkingSuiteId: ChunkingSuiteId, fileContentHash: FileContentHash, size: int64, blocks: ContentBlock list)
+            =
             FileManifest.Create(manifestAddress, chunkingSuiteId, fileContentHash, size, StoragePoolId "default", blocks)
 
         /// Builds the contract value from required caller inputs and generated defaults used by this surface.
@@ -489,6 +472,11 @@ module Common =
         static member FileManifest manifest =
             { Class = "FileContentReference"; ReferenceType = FileContentReferenceType.FileManifest; Manifest = Some manifest }
 
+    /// Checks the recorded digest's format. Verifying the file bytes requires a separate content check.
+    let private requireFileBlake3Hash (blake3Hash: Blake3Hash) =
+        if isNull blake3Hash || not (Blake3FullHashRegex.IsMatch blake3Hash) then
+            invalidArg (nameof blake3Hash) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
     /// A FileVersion represents a version of a file in a repository with unique contents, and therefore with unique
     /// SHA-256 and BLAKE3 hashes. It is immutable.
     ///
@@ -523,7 +511,7 @@ module Common =
         [<Key(7)>]
         member val ContentReference: FileContentReference = FileContentReference.WholeFileContent with get, set
 
-        /// Builds a content-addressed value carrying both BLAKE3 and SHA-256 hashes for compatibility checks.
+        /// Requires a full lowercase BLAKE3 hash and preserves the supplied SHA-256 metadata.
         static member CreateWithHashes
             //(repositoryId: RepositoryId)
             (relativePath: RelativePath)
@@ -533,6 +521,7 @@ module Common =
             (isBinary: bool)
             (size: int64)
             =
+            requireFileBlake3Hash blake3Hash
             let fileVersion = FileVersion()
             fileVersion.Class <- "FileVersion"
             //fileVersion.RepositoryId <- repositoryId
@@ -616,9 +605,12 @@ module Common =
             UploadedToObjectStorage: bool
             [<Key(7)>]
             LastWriteTimeUtc: DateTime
+            /// Bound to the saved DirectoryVersion and file identity. Absent for new or unconfirmed files.
+            [<Key(9); JsonIgnore>]
+            SavedContentReference: string option
         }
 
-        /// Builds a content-addressed value carrying both BLAKE3 and SHA-256 hashes for compatibility checks.
+        /// Requires a full lowercase BLAKE3 hash and preserves the supplied SHA-256 metadata.
         static member CreateWithHashes
             //(repositoryId: RepositoryId)
             (relativePath: RelativePath)
@@ -630,6 +622,8 @@ module Common =
             (uploadedToObjectStorage: bool)
             (lastWriteTimeUtc: DateTime)
             =
+            requireFileBlake3Hash blake3Hash
+
             {
                 Class = "LocalFileVersion"
                 //RepositoryId = repositoryId
@@ -641,6 +635,7 @@ module Common =
                 CreatedAt = createdAt
                 UploadedToObjectStorage = uploadedToObjectStorage
                 LastWriteTimeUtc = lastWriteTimeUtc
+                SavedContentReference = None
             }
 
         /// Converts a LocalFileVersion to a FileVersion. NOTE: at this point, we don't know the BlobUri.
@@ -748,10 +743,7 @@ module Common =
                 this.Sha256Hash
                 this.Blake3Hash
                 this.Directories
-                (this
-                    .Files
-                    .Select(fun f -> f.ToLocalFileVersion lastWriteTimeUtc)
-                    .ToList())
+                (this.Files.Select(fun f -> f.ToLocalFileVersion lastWriteTimeUtc).ToList())
                 this.Size
                 lastWriteTimeUtc
 
@@ -875,6 +867,13 @@ module Common =
             directoryVersion.LastWriteTimeUtc <- lastWriteTimeUtc
             directoryVersion
 
+        /// Keep the previous tree intact while the scan edits the new tree's mutable lists.
+        member this.CopyForUpdate() =
+            let copy = this.MemberwiseClone() :?> LocalDirectoryVersion
+            copy.Directories <- List<DirectoryVersionId>(this.Directories)
+            copy.Files <- List<LocalFileVersion>(this.Files)
+            copy
+
         /// Converts a LocalDirectoryVersion to a DirectoryVersion.
         [<IgnoreMember>]
         member this.ToDirectoryVersion =
@@ -887,10 +886,7 @@ module Common =
                 this.Sha256Hash
                 this.Blake3Hash
                 this.Directories
-                (this
-                    .Files
-                    .Select(fun f -> f.ToFileVersion)
-                    .ToList())
+                (this.Files.Select(fun f -> f.ToFileVersion).ToList())
                 this.Size
 
         /// Compares the domain identity fields that define whether two values refer to the same Grace object.
@@ -945,11 +941,7 @@ module Common =
         static member GetKnownTypes() = GetKnownTypes<RepositoryType>()
 
         /// Every case name, in declaration order, so CLI option validation doesn't reflect over the union at startup.
-        static member Names =
-            [|
-                nameof RepositoryType.Private
-                nameof RepositoryType.Public
-            |]
+        static member Names = [| nameof RepositoryType.Private; nameof RepositoryType.Public |]
 
     /// Specifies the current operational status of a repository.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -1069,8 +1061,8 @@ module Common =
             //logToConsole $"In GraceReturnValue.enhance: Enhancing GraceReturnValue with key: {key}, value: {value}."
 
             match String.IsNullOrEmpty(key), isNull (value) with
-            | false, false -> this.Properties[ key ] <- value
-            | false, true -> this.Properties[ key ] <- null
+            | false, false -> this.Properties[key] <- value
+            | false, true -> this.Properties[key] <- null
             | true, _ -> ()
 
             this
@@ -1080,8 +1072,7 @@ module Common =
             // logToConsole $"In GraceReturnValue.enhance: isNull(dict): {isNull (dict)}."
             // logToConsole $"In GraceReturnValue.enhance: Enhancing GraceReturnValue with {dict.Count} properties."
 
-            dict
-            |> Seq.iter (fun kvp -> this.enhance (kvp.Key, kvp.Value) |> ignore)
+            dict |> Seq.iter (fun kvp -> this.enhance (kvp.Key, kvp.Value) |> ignore)
 
             this
 
@@ -1145,16 +1136,15 @@ module Common =
         /// Adds a key-value pair to GraceError's Properties dictionary.
         member this.enhance(key: string, value: obj) =
             match String.IsNullOrEmpty(key), isNull (value) with
-            | false, false -> this.Properties[ key ] <- $"{value}"
-            | false, true -> this.Properties[ key ] <- null
+            | false, false -> this.Properties[key] <- $"{value}"
+            | false, true -> this.Properties[key] <- null
             | true, _ -> ()
 
             this
 
         /// Adds a set of key-value pairs from a Dictionary to GraceError's Properties dictionary.
         member this.enhance(dict: IReadOnlyDictionary<string, obj>) =
-            dict
-            |> Seq.iter (fun kvp -> this.Properties[ kvp.Key ] <- $"{kvp.Value}")
+            dict |> Seq.iter (fun kvp -> this.Properties[kvp.Key] <- $"{kvp.Value}")
 
             this
 
@@ -1167,9 +1157,13 @@ module Common =
                     this.Properties
                     |> Seq.fold (fun (state: StringBuilder) kvp -> state.AppendLine($"  {kvp.Key}: {kvp.Value}; ")) sb
 
-                if sb.Length >= 2 then sb.Remove(sb.Length - 2, 2) |> ignore
+                if sb.Length >= 2 then
+                    sb.Remove(sb.Length - 2, 2) |> ignore
 
-                let message = if this.Exception.IsDefault() then this.Error else (serialize this.Exception)
+                let message =
+                    if this.Exception.IsDefault() then this.Error
+                    elif String.IsNullOrEmpty(this.Error) then serialize this.Exception
+                    else $"{this.Error}{Environment.NewLine}{serialize this.Exception}"
 
                 $"Error: {message}{Environment.NewLine}EventTime: {formatInstantExtended this.EventTime}{Environment.NewLine}CorrelationId: {this.CorrelationId}{Environment.NewLine}Properties:{Environment.NewLine}{errorText.ToString()}{Environment.NewLine}"
             finally
@@ -1275,9 +1269,9 @@ module Common =
             FileSha2: Sha256Hash
             CreatedAt2: Instant
             IsBinary: bool
-            InlineDiff: List<DiffPiece []>
-            SideBySideOld: List<DiffPiece []>
-            SideBySideNew: List<DiffPiece []>
+            InlineDiff: List<DiffPiece[]>
+            SideBySideOld: List<DiffPiece[]>
+            SideBySideNew: List<DiffPiece[]>
         }
 
         /// Builds the contract value from required caller inputs and generated defaults used by this surface.
@@ -1288,9 +1282,9 @@ module Common =
             (fileSha2: Sha256Hash)
             (createdAt2: Instant)
             (isBinary: bool)
-            (inlineDiff: List<DiffPiece []>)
-            (sideBySideOld: List<DiffPiece []>)
-            (sideBySideNew: List<DiffPiece []>)
+            (inlineDiff: List<DiffPiece[]>)
+            (sideBySideOld: List<DiffPiece[]>)
+            (sideBySideNew: List<DiffPiece[]>)
             =
             {
                 RelativePath = relativePath
@@ -1303,18 +1297,6 @@ module Common =
                 SideBySideOld = sideBySideOld
                 SideBySideNew = sideBySideNew
             }
-
-    /// Represents promotion type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type PromotionType =
-        | SingleStep
-        | Complex
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<PromotionType>()
-
-        /// Returns the display representation for this value.
-        override this.ToString() = getDiscriminatedUnionFullName this
 
     /// Defines how promotions are handled for a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -1473,13 +1455,7 @@ module Common =
     /// Settings for Azure Service Bus pub-sub integration.
     [<GenerateSerializer>]
     type AzureServiceBusPubSubSettings =
-        {
-            ConnectionString: string
-            FullyQualifiedNamespace: string
-            TopicName: string
-            SubscriptionName: string
-            UseManagedIdentity: bool
-        }
+        { ConnectionString: string; FullyQualifiedNamespace: string; TopicName: string; SubscriptionName: string; UseManagedIdentity: bool }
 
     /// Settings for Grace pub-sub integration.
     [<GenerateSerializer>]

@@ -154,14 +154,56 @@ type CommonTypesTests() =
 
             Assert.That(actualIsBinary, Is.EqualTo(expectedIsBinary), caseName)
 
+    /// Both factories require a recorded full lowercase digest, even when SHA-256 is present.
+    [<Test>]
+    member _.FileVersionFactoriesRejectInvalidBlake3() =
+        let sha = String.replicate 64 "1"
+        let valid = String.replicate 64 "a"
+
+        for hash in
+            [
+                null
+                ""
+                " "
+                valid[..62]
+                valid + "0"
+                valid.ToUpperInvariant()
+                valid[..62] + "g"
+                valid + "\n"
+            ] do
+            Assert.Throws<ArgumentException>(fun () -> FileVersion.CreateWithHashes "a" sha hash "" false 1L |> ignore)
+            |> ignore
+
+            Assert.Throws<ArgumentException>(fun () ->
+                LocalFileVersion.CreateWithHashes "a" sha hash false 1L NodaTime.Instant.MinValue true DateTime.UnixEpoch
+                |> ignore)
+            |> ignore
+
+    /// Mutable and deserialized values can bypass construction. Refuse them before conversion or storage lookup.
+    [<Test>]
+    member _.FileVersionRejectsInvalidRecordedBlake3BeforeUse() =
+        let file = FileVersion.CreateWithHashes "a" (String.replicate 64 "1") (String.replicate 64 "a") "" false 1L
+        let local = file.ToLocalFileVersion DateTime.UnixEpoch
+        let invalid = { local with Blake3Hash = null }
+        file.Blake3Hash <- "bad"
+
+        Assert.Throws<ArgumentException>(fun () -> StorageKeys.wholeFileContentObjectKey file |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentException>(fun () -> file.ToLocalFileVersion DateTime.UnixEpoch |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentException>(fun () -> invalid.ToFileVersion |> ignore)
+        |> ignore
+
     /// Verifies that file version create defaults content reference to whole file content.
     [<Test>]
     member _.FileVersionCreateDefaultsContentReferenceToWholeFileContent() =
-        let fileVersion = FileVersion.CreateWithHashes "src/app.fs" "abc123" "def456" "https://example.test/blob" false 123L
+        let fileVersion = FileVersion.CreateWithHashes "src/app.fs" "abc123" (String.replicate 64 "d") "https://example.test/blob" false 123L
 
         Assert.That(fileVersion.ContentReference, Is.EqualTo(FileContentReference.WholeFileContent))
         Assert.That(fileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "abc123"))
-        Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "def456"))
+        Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash(String.replicate 64 "d")))
 
     /// Verifies that file version json without content reference defaults to whole file content.
     [<Test>]
@@ -334,25 +376,9 @@ type CommonTypesTests() =
         let directoryBytes = MessagePackSerializer.Serialize(directoryVersion, Constants.messagePackSerializerOptions)
         let localBytes = MessagePackSerializer.Serialize(localDirectoryVersion, Constants.messagePackSerializerOptions)
 
-        Assert.That(
-            MessagePackSerializer
-                .Deserialize<DirectoryVersion>(
-                    directoryBytes,
-                    Constants.messagePackSerializerOptions
-                )
-                .Size,
-            Is.EqualTo(0L)
-        )
+        Assert.That(MessagePackSerializer.Deserialize<DirectoryVersion>(directoryBytes, Constants.messagePackSerializerOptions).Size, Is.EqualTo(0L))
 
-        Assert.That(
-            MessagePackSerializer
-                .Deserialize<LocalDirectoryVersion>(
-                    localBytes,
-                    Constants.messagePackSerializerOptions
-                )
-                .Size,
-            Is.EqualTo(0L)
-        )
+        Assert.That(MessagePackSerializer.Deserialize<LocalDirectoryVersion>(localBytes, Constants.messagePackSerializerOptions).Size, Is.EqualTo(0L))
 
     /// Verifies that DirectoryVersionDto.RecursiveSize keeps 0 and the -1 "not computed" value across the shared JSON
     /// options. The shared serializer writes an F# record's fields even when they hold 0, so RecursiveSize is always
@@ -369,11 +395,11 @@ type CommonTypesTests() =
 
         let node = JsonNode.Parse(json).AsObject()
 
-        Assert.That(node[ "RecursiveSize" ].GetValue<int64>(), Is.EqualTo(recursiveSize), json)
+        Assert.That(node["RecursiveSize"].GetValue<int64>(), Is.EqualTo(recursiveSize), json)
         node.Remove("RecursiveSize") |> ignore
 
-        Assert.Throws<JsonException> (fun () ->
-            deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto> (node.ToJsonString())
+        Assert.Throws<JsonException>(fun () ->
+            deserialize<Grace.Types.DirectoryVersion.DirectoryVersionDto>(node.ToJsonString())
             |> ignore)
         |> ignore
 
@@ -381,21 +407,21 @@ type CommonTypesTests() =
     [<Test>]
     member _.FileVersionManifestContentReferenceRoundTripsThroughJsonAndMessagePack() =
         let manifest =
-            FileManifest.Create(
-                ManifestAddress "manifest-blake3-abc123",
-                4096L,
-                [
-                    ContentBlock.Create(ContentBlockAddress "block-blake3-def456", 0L, 4096L)
-                ]
-            )
+            FileManifest.Create(ManifestAddress "manifest-blake3-abc123", 4096L, [ ContentBlock.Create(ContentBlockAddress "block-blake3-def456", 0L, 4096L) ])
 
         let fileVersion =
-            FileVersion.CreateWithHashes "src/large.bin" (Sha256Hash "sha256-abc123") (Blake3Hash "blake3-def456") "https://example.test/blob" true 4096L
+            FileVersion.CreateWithHashes
+                "src/large.bin"
+                (Sha256Hash "sha256-abc123")
+                (Blake3Hash(String.replicate 64 "d"))
+                "https://example.test/blob"
+                true
+                4096L
 
         fileVersion.CreatedAt <- NodaTime.Instant.FromUtc(2025, 1, 1, 0, 0)
         fileVersion.ContentReference <- FileContentReference.FileManifest manifest
 
-        let jsonRoundTrip = deserialize<FileVersion> (serialize fileVersion)
+        let jsonRoundTrip = deserialize<FileVersion>(serialize fileVersion)
         let messagePackBytes = MessagePackSerializer.Serialize(fileVersion, Constants.messagePackSerializerOptions)
         let messagePackRoundTrip = MessagePackSerializer.Deserialize<FileVersion>(messagePackBytes, Constants.messagePackSerializerOptions)
 
@@ -419,9 +445,9 @@ type CommonTypesTests() =
     /// Verifies that file version equality and hash code include blake3 hash.
     [<Test>]
     member _.FileVersionEqualityAndHashCodeIncludeBlake3Hash() =
-        let left = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash "left-blake3") "blob" false 123L
+        let left = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash(String.replicate 64 "a")) "blob" false 123L
 
-        let right = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash "right-blake3") "blob" false 123L
+        let right = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash(String.replicate 64 "b")) "blob" false 123L
         let createdAt = NodaTime.Instant.FromUtc(2025, 1, 1, 0, 0)
 
         left.CreatedAt <- createdAt
@@ -437,13 +463,21 @@ type CommonTypesTests() =
         let lastWriteTimeUtc = DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc)
 
         let localFileVersion =
-            LocalFileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256-abc123") (Blake3Hash "blake3-def456") false 123L createdAt true lastWriteTimeUtc
+            LocalFileVersion.CreateWithHashes
+                "src/app.fs"
+                (Sha256Hash "sha256-abc123")
+                (Blake3Hash(String.replicate 64 "d"))
+                false
+                123L
+                createdAt
+                true
+                lastWriteTimeUtc
 
         let fileVersion = localFileVersion.ToFileVersion
         let localRoundTrip = fileVersion.ToLocalFileVersion lastWriteTimeUtc
 
         Assert.That(localFileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "sha256-abc123"))
-        Assert.That(localFileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "blake3-def456"))
+        Assert.That(localFileVersion.Blake3Hash, Is.EqualTo(Blake3Hash(String.replicate 64 "d")))
         Assert.That(fileVersion.Sha256Hash, Is.EqualTo(localFileVersion.Sha256Hash))
         Assert.That(fileVersion.Blake3Hash, Is.EqualTo(localFileVersion.Blake3Hash))
         Assert.That(localRoundTrip.Sha256Hash, Is.EqualTo(localFileVersion.Sha256Hash))
@@ -479,16 +513,69 @@ type CommonTypesTests() =
         Assert.That(directoryRoundTrip.Sha256Hash, Is.EqualTo(directoryVersion.Sha256Hash))
         Assert.That(directoryRoundTrip.Blake3Hash, Is.EqualTo(directoryVersion.Blake3Hash))
 
-/// Keeps each union's written-out `Names` in step with its real cases, so CLI option validation stays correct without
-/// reflecting over unions at startup.
+/// Checks the error text shown before the event metadata.
+[<Parallelizable(ParallelScope.All)>]
+module GraceErrorDisplayTests =
+    /// Keeps the operation and the exception, including its cause.
+    [<Test>]
+    let ``Error text includes the operation and both exception messages`` () =
+        let ex = Exception("Read failed", Exception("File missing"))
+        let error = GraceError.CreateWithException ex "Loading manifest" "example"
+        let text = error.ToString()
+        Assert.That(text, Does.StartWith("Error: Loading manifest"))
+        Assert.That(text, Does.Contain("Read failed"))
+        Assert.That(text, Does.Contain("File missing"))
+
+    /// An empty operation leaves the exception next to the error label.
+    [<Test>]
+    let ``An empty operation adds no blank line`` () =
+        let error = GraceError.CreateWithException (Exception("Read failed")) String.Empty "example"
+        Assert.That(error.ToString(), Does.StartWith($"Error: {serialize error.Exception}{Environment.NewLine}EventTime:"))
+
+    /// A plain error goes straight from the operation to the event metadata.
+    [<Test>]
+    let ``An error without an exception keeps its original message`` () =
+        let error = GraceError.Create "Loading manifest" "example"
+        Assert.That(error.ToString(), Does.StartWith($"Error: Loading manifest{Environment.NewLine}EventTime:"))
+
+/// Checks how an exception and its cause appear together.
+module ExceptionResponseDisplayTests =
+    /// Both representations of absence keep the outer text and the original line endings.
+    [<Test>]
+    let ``Absent inner exceptions have no label and retain the stored value`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed"))
+        let expected = $"Exception: {response.``exception``}{Environment.NewLine}{Environment.NewLine}"
+        Assert.That(response.ToString(), Is.EqualTo expected)
+        Assert.That(({ response with innerException = null }).ToString(), Is.EqualTo expected)
+        use json = JsonDocument.Parse(serialize response)
+        Assert.That(json.RootElement.GetProperty("innerException").GetString(), Is.EqualTo "null")
+
+    /// A real exception whose message is the word null still has a cause to display.
+    [<Test>]
+    let ``Present inner exceptions keep their complete text`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed", Exception("null")))
+
+        let expected =
+            $"Exception: {response.``exception``}{Environment.NewLine}{Environment.NewLine}Inner exception: {response.innerException}{Environment.NewLine}"
+
+        Assert.That(response.ToString(), Is.EqualTo expected)
+        Assert.That(response.innerException, Does.StartWith "Message: null")
+
+    /// The inner exception belongs under its own label, after the outer message.
+    [<Test>]
+    let ``Exception text identifies the inner exception`` () =
+        let response = ExceptionResponse.Create(Exception("Read failed", Exception("File missing")))
+        let text = response.ToString()
+        Assert.That(text, Does.StartWith("Exception: Message: Read failed"))
+        Assert.That(text, Does.Contain("Inner exception: Message: File missing"))
+
+/// Checks the case names used for CLI option validation and the names formatted from union values.
 [<Parallelizable(ParallelScope.All)>]
 module UnionCaseNamesTests =
     open Microsoft.FSharp.Reflection
 
     /// Reads a union's case names by reflection, the source of truth `Names` must match.
-    let private reflectedCaseNames (unionType: Type) =
-        FSharpType.GetUnionCases unionType
-        |> Array.map (fun case -> case.Name)
+    let private reflectedCaseNames (unionType: Type) = FSharpType.GetUnionCases unionType |> Array.map (fun case -> case.Name)
 
     let private unions: obj array list =
         [
@@ -501,42 +588,15 @@ module UnionCaseNamesTests =
                 Grace.Types.Authorization.Operation.Names
             |]
             [| typeof<OwnerType>; OwnerType.Names |]
-            [|
-                typeof<OrganizationType>
-                OrganizationType.Names
-            |]
-            [|
-                typeof<SearchVisibility>
-                SearchVisibility.Names
-            |]
-            [|
-                typeof<ReferenceType>
-                ReferenceType.Names
-            |]
-            [|
-                typeof<RepositoryType>
-                RepositoryType.Names
-            |]
-            [|
-                typeof<RepositoryStatus>
-                RepositoryStatus.Names
-            |]
-            [|
-                typeof<BranchPromotionMode>
-                BranchPromotionMode.Names
-            |]
-            [|
-                typeof<ConflictResolutionPolicy>
-                ConflictResolutionPolicy.Names
-            |]
-            [|
-                typeof<ReminderTypes>
-                ReminderTypes.Names
-            |]
-            [|
-                typeof<ServerApiVersions>
-                ServerApiVersions.Names
-            |]
+            [| typeof<OrganizationType>; OrganizationType.Names |]
+            [| typeof<SearchVisibility>; SearchVisibility.Names |]
+            [| typeof<ReferenceType>; ReferenceType.Names |]
+            [| typeof<RepositoryType>; RepositoryType.Names |]
+            [| typeof<RepositoryStatus>; RepositoryStatus.Names |]
+            [| typeof<BranchPromotionMode>; BranchPromotionMode.Names |]
+            [| typeof<ConflictResolutionPolicy>; ConflictResolutionPolicy.Names |]
+            [| typeof<ReminderTypes>; ReminderTypes.Names |]
+            [| typeof<ServerApiVersions>; ServerApiVersions.Names |]
             [|
                 typeof<Grace.Types.WorkItem.WorkItemStatus>
                 Grace.Types.WorkItem.WorkItemStatus.Names
@@ -547,6 +607,22 @@ module UnionCaseNamesTests =
     [<TestCaseSource(nameof unions)>]
     let ``union Names match reflected case names`` (unionType: Type) (names: string array) =
         Assert.That(names, Is.EqualTo(reflectedCaseNames unionType), unionType.FullName)
+
+    /// None is represented by null, but Some can also carry a null field. Result is a struct union.
+    [<Test>]
+    let ``union names distinguish missing and null values and keep generic arity`` () =
+        Assert.That(getDiscriminatedUnionFullName (None: string option), Is.EqualTo "FSharpOption`1.None")
+        Assert.That(getDiscriminatedUnionCaseName (Some(null: string)), Is.EqualTo "Some")
+        Assert.That(getDiscriminatedUnionFullName (Error "missing": Result<int, string>), Is.EqualTo "FSharpResult`2.Error")
+
+    /// The helpers reflect on the declared type. Boxing a union hides that type, and a null ReferenceType has no case.
+    [<Test>]
+    let ``boxed unions and null references keep their reflection errors`` () =
+        Assert.Throws<ArgumentException>(fun () -> getDiscriminatedUnionCaseName (box ReferenceType.Commit) |> ignore)
+        |> ignore
+
+        Assert.Throws<Reflection.TargetException>(fun () -> getDiscriminatedUnionFullName Unchecked.defaultof<ReferenceType> |> ignore)
+        |> ignore
 
 /// Covers turning a `/repository/setConflictResolutionPolicy` request into the policy a Repository stores (Issue #1694).
 ///

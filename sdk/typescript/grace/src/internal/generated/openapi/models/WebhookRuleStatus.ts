@@ -18,9 +18,9 @@
  * @export
  */
 export const WebhookRuleStatus = {
-    Enabled: 'Enabled',
-    Disabled: 'Disabled',
-    Deleted: 'Deleted'
+    Enabled: 'enabled',
+    Disabled: 'disabled',
+    Deleted: 'deleted'
 } as const;
 export type WebhookRuleStatus = typeof WebhookRuleStatus[keyof typeof WebhookRuleStatus];
 

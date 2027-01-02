@@ -23,11 +23,9 @@ type ServicesReferenceOrderingTests() =
 
     let repositoryId = Guid.Parse("11111111-1237-4444-8888-111111111111")
     let branchId = Guid.Parse("22222222-1237-4444-8888-222222222222")
+    let promotionId = Guid.Parse("77777777-1237-4444-8888-777777777777")
 
-    let createdAt =
-        Instant
-            .FromUtc(2026, 12, 4, 10, 15, 5)
-            .PlusNanoseconds(123_456_700L)
+    let createdAt = Instant.FromUtc(2026, 12, 4, 10, 15, 5).PlusNanoseconds(123_456_700L)
 
     /// Builds one stored Reference event with the metadata Orleans persists beside it.
     let referenceEvent (event: ReferenceEventType) (timestamp: Instant) =
@@ -44,7 +42,7 @@ type ServicesReferenceOrderingTests() =
         }
 
     /// Serializes Reference state exactly as the Cosmos grain storage client does, so query paths are checked against the stored shape.
-    let storedReferenceDocument () =
+    let storedReferenceDocument referenceType (basedOn: ReferenceId option) =
         let created =
             ReferenceEventType.Created(
                 Guid.Parse("33333333-1237-4444-8888-333333333333"),
@@ -55,21 +53,25 @@ type ServicesReferenceOrderingTests() =
                 Guid.Parse("66666666-1237-4444-8888-666666666666"),
                 Sha256Hash "abcdef0123456789",
                 Blake3Hash "0123456789abcdef",
-                ReferenceType.Save,
+                referenceType,
                 ReferenceText "stored shape",
-                [
-                    ReferenceLinkType.BasedOn(Guid.Parse("77777777-1237-4444-8888-777777777777"))
-                ],
+                [ ReferenceLinkType.BasedOn promotionId ],
                 System.Text.Json.Serialization.Skippable.Skip
             )
 
         let linkAdded = ReferenceEventType.LinkAdded(ReferenceLinkType.BasedOn(Guid.Parse("88888888-1237-4444-8888-888888888888")))
 
+        let first = referenceEvent created createdAt
+
+        // Both Rebases link to a Promotion. Only an explicit Rebase also records BasedOn in the event metadata.
+        basedOn
+        |> Option.iter (fun id -> first.Metadata.Properties["BasedOn"] <- string id)
+
         let state = ReferenceEventValue()
 
         state.State <-
             [|
-                referenceEvent created createdAt
+                first
                 referenceEvent linkAdded (createdAt.Plus(Duration.FromSeconds(30L)))
             |]
 
@@ -92,8 +94,7 @@ type ServicesReferenceOrderingTests() =
                     | true, child when indexed.Success ->
                         let index = int indexed.Groups[2].Value
 
-                        if child.ValueKind = JsonValueKind.Array
-                           && child.GetArrayLength() > index then
+                        if child.ValueKind = JsonValueKind.Array && child.GetArrayLength() > index then
                             Some(child[index])
                         else
                             None
@@ -118,20 +119,12 @@ type ServicesReferenceOrderingTests() =
             let finish = if i + 1 < starts.Length then starts[i + 1] else source.Length
             let block = source.Substring(start, finish - start)
 
-            let textStart =
-                block.IndexOf("\"\"\"", StringComparison.Ordinal)
-                + 3
+            let textStart = block.IndexOf("\"\"\"", StringComparison.Ordinal) + 3
 
             let textEnd = block.IndexOf("\"\"\"", textStart, StringComparison.Ordinal)
 
             // Only the .WithParameter chain that closes this QueryDefinition says which grain type it reads.
-            let parameterChain =
-                Regex
-                    .Match(
-                        block.Substring(textEnd + 3),
-                        @"^\s*\)(?:\s*\.WithParameter\([^\r\n]*)+"
-                    )
-                    .Value
+            let parameterChain = Regex.Match(block.Substring(textEnd + 3), @"^\s*\)(?:\s*\.WithParameter\([^\r\n]*)+").Value
 
             // Module-level functions in Services are indented four spaces; nested lets such as queryDefinition are deeper.
             let functionName =
@@ -146,29 +139,38 @@ type ServicesReferenceOrderingTests() =
     let storedTimestamp (instant: Instant) =
         let document = JsonSerializer.SerializeToElement(referenceEvent ReferenceEventType.PhysicalDeleted instant, Constants.JsonSerializerOptions)
 
-        document
-            .GetProperty("Metadata")
-            .GetProperty("Timestamp")
-            .GetString()
+        document.GetProperty("Metadata").GetProperty("Timestamp").GetString()
 
-    /// Verifies every newest-first Reference query sorts by a property the stored Reference document has, holding the Created event's timestamp.
+    /// Checks the unordered existence and whole-set reads separately from readers that need the newest Reference first.
     [<Test>]
     member _.NewestFirstReferenceQueriesOrderByTheStoredCreatedEventTimestamp() =
-        let document = storedReferenceDocument ()
+        let document = storedReferenceDocument ReferenceType.Save None
+
+        // Cosmos can stop at any qualifying Reference because the caller needs only a yes or no.
+        let existenceQueries, historyQueries =
+            referenceQueries ()
+            |> Array.partition (fun query -> query.FunctionName = "repositoryHasContent")
+
+        let existence = Array.exactlyOne existenceQueries
+        Assert.That(existence.QueryText, Does.Match(@"(?i)^\s*SELECT\s+TOP\s+1\s+VALUE\s+1\s+FROM\b"))
+        Assert.That(existence.QueryText, Does.Not.Match(@"(?i)\b(ORDER\s+BY|OFFSET|LIMIT)\b"))
 
         // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
         let unorderedReaders =
-            set [ "getReferencesCreatedAtOrAfter"
-                  "getReferencesByDirectoryVersionId"
-                  "getReferencesByRootHashPrefix"
-                  "getReferenceHistories" ]
+            set
+                [
+                    "getReferencesCreatedAtOrAfter"
+                    "getReferencesByDirectoryVersionId"
+                    "getReferencesByRootHashPrefix"
+                    "getReferenceHistories"
+                ]
 
         // The DirectoryVersion visibility walk asks only whether any row is a confirmed path, so it reads rows in any order
         // and stops at the first one confirmed. It must never limit rows, or a path past the limit would read as missing.
         let anyRowReaders = set [ "scanReferencesOnDirectoryVersions" ]
 
         for query in
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query -> anyRowReaders.Contains query.FunctionName) do
             Assert.That(
                 Regex.IsMatch(query.QueryText, @"\b(TOP|OFFSET|LIMIT)\b", RegexOptions.IgnoreCase),
@@ -178,21 +180,17 @@ type ServicesReferenceOrderingTests() =
 
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query ->
                 not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal))
                 && not (unorderedReaders.Contains query.FunctionName)
                 && not (anyRowReaders.Contains query.FunctionName))
 
         let unorderedQueries =
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query -> unorderedReaders.Contains query.FunctionName)
 
-        Assert.That(
-            unorderedQueries
-            |> Array.map (fun query -> query.FunctionName),
-            Is.EquivalentTo(unorderedReaders)
-        )
+        Assert.That(unorderedQueries |> Array.map (fun query -> query.FunctionName), Is.EquivalentTo(unorderedReaders))
 
         for query in unorderedQueries do
             Assert.That(
@@ -211,6 +209,10 @@ type ServicesReferenceOrderingTests() =
             Assert.That(start.Success, Is.True, $"Services defines {name}.")
             let next = Regex.Match(servicesSource.Substring(start.Index + 1), @"\n    (?:let|///)\s")
             servicesSource.Substring(start.Index, (if next.Success then next.Index + 1 else servicesSource.Length - start.Index))
+
+        // The existence reader returns an integer, so the ReferenceEventValue iterator checks do not cover it.
+        let contentReader = functionBody existence.FunctionName
+        Assert.That(contentReader, Does.Contain("requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId"))
 
         let sharedReader = functionBody "queryReferences"
         let loops = Regex.Matches(sharedReader, @"while\s+([^\r\n]+?)\s+do\b")
@@ -236,25 +238,18 @@ type ServicesReferenceOrderingTests() =
 
         let createdEvent = document.GetProperty("State")[0]
 
-        let expectedTimestamp =
-            createdEvent
-                .GetProperty("Metadata")
-                .GetProperty("Timestamp")
-                .GetString()
+        let expectedTimestamp = createdEvent.GetProperty("Metadata").GetProperty("Timestamp").GetString()
 
         // The Issue #1237 audit covered these readers; a new Reference reader must be audited for its ordering intent too.
         Assert.That(
-            queries
-            |> Array.map (fun query -> query.FunctionName),
+            queries |> Array.map (fun query -> query.FunctionName),
             Is.EquivalentTo(
                 [|
-                    "getReferencesBySha256Hash"
                     "getReferences"
                     "getReferencesByType"
-                    "getLatestReference"
                     "getLatestReferenceByReferenceTypes"
                     "getLatestReferenceOfEachTypeInOneQuery"
-                    "getLatestReferenceByType"
+                    "readLatestReference"
                     // #638 moved getLatestPromotion's query here; getLatestPromotion supplies its authority predicate.
                     "getLatestPromotionByPredicate"
                     "findLatestPromotion"
@@ -269,7 +264,7 @@ type ServicesReferenceOrderingTests() =
         Assert.That(pagedPromotionReader, Does.Not.Match(@"\bTOP\b"), "The paged Promotion reader never caps its rows.")
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for query in queries do
                     let orderBy = Regex.Match(query.QueryText, @"ORDER BY\s+(c\.\S+)\s+(ASC|DESC)")
 
@@ -295,31 +290,46 @@ type ServicesReferenceOrderingTests() =
     /// Verifies the partition, grain, and filter paths each Reference query uses still exist in the stored Reference document.
     [<Test>]
     member _.ReferenceQueriesKeepPartitionScopeAndFilterOnStoredProperties() =
-        let document = storedReferenceDocument ()
+        let document = storedReferenceDocument ReferenceType.Save None
+        let automaticRebase = storedReferenceDocument ReferenceType.Rebase None
+        let explicitRebase = storedReferenceDocument ReferenceType.Rebase (Some promotionId)
+        let basedOnPath = "c.State[0].Metadata.Properties.BasedOn"
         let queries = referenceQueries ()
 
-        // The DirectoryVersion visibility walk reads References by root across Branches; it confirms every row through its
-        // own Branch and Reference before the row counts.
-        let crossBranchReaders = set [ "scanReferencesOnDirectoryVersions" ]
-
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for query in queries do
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey = @partitionKey"), $"{query.FunctionName} must stay in the Repository.")
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey2 = @grainType"), $"{query.FunctionName} must stay on Reference documents.")
 
-                    if not (crossBranchReaders.Contains query.FunctionName) then
+                    match query.FunctionName with
+                    | "repositoryHasContent" ->
+                        Assert.That(query.QueryText, Does.Not.Match(@"(?i)BranchId"))
+                        Assert.That(query.QueryText, Does.Contain("STRINGEQUALS(c.State[0].Event.created.ReferenceType, @rebase, true)"))
+                        Assert.That(query.QueryText, Does.Contain($"NOT IS_DEFINED({basedOnPath})"))
+                        Assert.That((tryResolve automaticRebase basedOnPath).IsNone, Is.True)
+
+                        let storedId =
+                            tryResolve explicitRebase basedOnPath
+                            |> Option.map (fun value -> value.GetGuid())
+
+                        Assert.That(storedId, Is.EqualTo(Some promotionId))
+                    // The visibility walk checks each match against its own Branch and Reference.
+                    | "scanReferencesOnDirectoryVersions" -> ()
+                    | _ ->
                         Assert.That(
                             query.QueryText,
                             Does.Contain("STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)"),
                             $"{query.FunctionName} must stay on one branch."
                         )
 
+                    let stored = if query.FunctionName = "repositoryHasContent" then explicitRebase else document
+
                     for path in
                         Regex.Matches(query.QueryText, @"c\.State\[0\][\w\.\[\]]*")
                         |> Seq.map (fun m -> m.Value)
                         |> Seq.distinct do
-                        Assert.That((tryResolve document path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))
+                        Assert.That((tryResolve stored path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))
         )
 
     /// Verifies the visibility facts the DirectoryVersion walk's grant-free filter reads exist where it reads them in a
@@ -369,7 +379,7 @@ type ServicesReferenceOrderingTests() =
         let servicesSource = File.ReadAllText(Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs")))
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(servicesSource, Does.Contain("let properties = \"c.State[0].Metadata.Properties\""))
 
                 for name, expected in
@@ -386,12 +396,7 @@ type ServicesReferenceOrderingTests() =
 
                 Assert.That(servicesSource, Does.Contain("IS_DEFINED(e.Event.revealed)"))
 
-                Assert.That(
-                    (tryResolve document "c.State[1].Event.revealed")
-                        .IsSome,
-                    Is.True,
-                    "A stored reveal is the Event property 'revealed'."
-                ))
+                Assert.That((tryResolve document "c.State[1].Event.revealed").IsSome, Is.True, "A stored reveal is the Event property 'revealed'."))
         )
 
     /// Verifies Reference reads are routed to the repository's partition and otherwise keep the shared query options.
@@ -408,20 +413,12 @@ type ServicesReferenceOrderingTests() =
         let options = routeToRepositoryPartition shared repositoryId
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(options.PartitionKey.HasValue, Is.True, "Reference reads name their partition.")
 
                 Assert.That(
                     options.PartitionKey.Value,
-                    Is.EqualTo(
-                        Microsoft
-                            .Azure
-                            .Cosmos
-                            .PartitionKeyBuilder()
-                            .Add(string repositoryId)
-                            .Add(Grace.Actors.Constants.StateName.Reference)
-                            .Build()
-                    )
+                    Is.EqualTo(Microsoft.Azure.Cosmos.PartitionKeyBuilder().Add(string repositoryId).Add(Grace.Actors.Constants.StateName.Reference).Build())
                 )
 
                 Assert.That(options.MaxItemCount, Is.EqualTo(shared.MaxItemCount), "Routing never changes page size.")
@@ -447,12 +444,7 @@ type ServicesReferenceOrderingTests() =
             |> Seq.toArray
 
         Assert.That(
-            Regex
-                .Matches(
-                    servicesSource,
-                    @"GetItemQueryIterator<ReferenceEventValue>\("
-                )
-                .Count,
+            Regex.Matches(servicesSource, @"GetItemQueryIterator<ReferenceEventValue>\(").Count,
             Is.EqualTo(requestOptionsArguments.Length),
             "Every Reference iterator names its options."
         )
@@ -478,7 +470,7 @@ type ServicesReferenceOrderingTests() =
         let second = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(storedTimestamp second, Is.EqualTo("2026-12-04T10:15:05Z"))
                 Assert.That(storedTimestamp (second.PlusNanoseconds(100_000_000L)), Is.EqualTo("2026-12-04T10:15:05.1Z"))
                 Assert.That(storedTimestamp (second.PlusNanoseconds(120_000_000L)), Is.EqualTo("2026-12-04T10:15:05.12Z"))
@@ -492,7 +484,7 @@ type ServicesReferenceOrderingTests() =
         let second = Instant.FromUtc(2026, 12, 4, 10, 15, 5)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for instant in
                     [
                         second
@@ -524,20 +516,10 @@ type ServicesReferenceOrderingTests() =
             queries
             |> Array.filter (fun query -> query.QueryText.Contains(boundaryClause, StringComparison.Ordinal))
 
-        Assert.That(
-            boundaryQueries
-            |> Array.map (fun query -> query.FunctionName),
-            Is.EquivalentTo(
-                [|
-                    "getReferencesBySha256Hash"
-                    "getReferences"
-                    "getReferencesByType"
-                |]
-            )
-        )
+        Assert.That(boundaryQueries |> Array.map (fun query -> query.FunctionName), Is.EquivalentTo([| "getReferences"; "getReferencesByType" |]))
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for boundaryQuery in boundaryQueries do
                     let topQuery =
                         queries
@@ -549,7 +531,11 @@ type ServicesReferenceOrderingTests() =
                     let topWhere = topText.Substring(topText.IndexOf("WHERE ", StringComparison.Ordinal))
                     let topWhere = topWhere.Substring(0, topWhere.IndexOf(" ORDER BY ", StringComparison.Ordinal))
 
-                    Assert.That(normalize boundaryQuery.QueryText, Is.EqualTo($"SELECT c.State FROM c {topWhere} {boundaryClause}"), boundaryQuery.FunctionName))
+                    Assert.That(
+                        normalize boundaryQuery.QueryText,
+                        Is.EqualTo($"SELECT c.State FROM c {topWhere} {boundaryClause}"),
+                        boundaryQuery.FunctionName
+                    ))
         )
 
 /// Covers the production selection that turns stored-timestamp-text order into newest-by-recorded-time results.
@@ -580,11 +566,7 @@ type ServicesReferenceSelectionTests() =
                     }
             }
 
-        JsonSerializer
-            .SerializeToElement(referenceEvent, Constants.JsonSerializerOptions)
-            .GetProperty("Metadata")
-            .GetProperty("Timestamp")
-            .GetString()
+        JsonSerializer.SerializeToElement(referenceEvent, Constants.JsonSerializerOptions).GetProperty("Metadata").GetProperty("Timestamp").GetString()
 
     /// Simulates Cosmos ORDER BY c.State[0].Metadata.Timestamp DESC, assuming Cosmos compares strings ordinally (unverified here).
     let storedTextNewestFirst (references: ReferenceDto seq) =
@@ -616,17 +598,12 @@ type ServicesReferenceSelectionTests() =
         task {
             let reads = List<string>()
 
-            let top =
-                store
-                |> storedTextNewestFirst
-                |> Array.truncate (max maxCount 0)
+            let top = store |> storedTextNewestFirst |> Array.truncate (max maxCount 0)
 
             // Boundary rows are served oldest text first, so the helper cannot depend on their order.
             let boundary (prefix: string) =
                 store
-                |> Array.filter (fun referenceDto ->
-                    (storedTimestamp referenceDto.CreatedAt)
-                        .StartsWith(prefix, StringComparison.Ordinal))
+                |> Array.filter (fun referenceDto -> (storedTimestamp referenceDto.CreatedAt).StartsWith(prefix, StringComparison.Ordinal))
                 |> storedTextNewestFirst
                 |> Array.rev
 
@@ -651,9 +628,7 @@ type ServicesReferenceSelectionTests() =
             | 0 -> compare left.ReferenceId right.ReferenceId
             | order -> order)
 
-    let ids (references: ReferenceDto array) =
-        references
-        |> Array.map (fun referenceDto -> referenceDto.ReferenceId)
+    let ids (references: ReferenceDto array) = references |> Array.map (fun referenceDto -> referenceDto.ReferenceId)
 
     /// Runs the latest-reader search over a simulated store ordered by stored text DESC.
     let latestRead (pageSize: int) (store: ReferenceDto array) (qualifies: ReferenceDto -> bool) =
@@ -711,13 +686,7 @@ type ServicesReferenceSelectionTests() =
                         reference 2 (at 200_000_000L)
                         reference 3 (at 120_000_000L)
                     |]
-                    "different seconds",
-                    2,
-                    [|
-                        reference 1 previousSecond
-                        reference 2 second
-                        reference 3 nextSecond
-                    |]
+                    "different seconds", 2, [| reference 1 previousSecond; reference 2 second; reference 3 nextSecond |]
                 ]
 
             for name, maxCount, store in cases do
@@ -739,11 +708,7 @@ type ServicesReferenceSelectionTests() =
     [<Test>]
     member _.BoundedSelectionSkipsTheBoundaryReadWhenTheTopReadIsNotFull() =
         task {
-            let store =
-                [|
-                    reference 1 second
-                    reference 2 (at 100_000_000L)
-                |]
+            let store = [| reference 1 second; reference 2 (at 100_000_000L) |]
 
             let! empty, emptyReads = boundedRead 2 Array.empty 2 (fun _ -> true)
             let! partial, partialReads = boundedRead 2 store 3 (fun _ -> true)
@@ -751,7 +716,7 @@ type ServicesReferenceSelectionTests() =
             let! negative, negativeReads = boundedRead 2 store -1 (fun _ -> true)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(empty, Is.Empty)
                     Assert.That(emptyReads, Is.EqualTo([| "top" |]))
                     Assert.That(ids partial, Is.EqualTo(ids (expectedBounded store 3 (fun _ -> true))))
@@ -784,24 +749,14 @@ type ServicesReferenceSelectionTests() =
             let! selected, reads = boundedRead 2 store 2 (fun _ -> true)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(ids selected, Is.EqualTo(ids (expectedBounded store 2 (fun _ -> true))))
 
-                    Assert.That(
-                        ids selected,
-                        Is.EqualTo(
-                            ids [| reference 8 (at 900_000_001L)
-                                   reference 1 nextSecond |]
-                        )
-                    )
+                    Assert.That(ids selected, Is.EqualTo(ids [| reference 8 (at 900_000_001L); reference 1 nextSecond |]))
 
                     Assert.That(reads |> Array.filter (fun read -> read = "top"), Has.Length.EqualTo(1))
 
-                    Assert.That(
-                        reads
-                        |> Array.filter (fun read -> read = "boundary 2026-12-04T10:15:05"),
-                        Has.Length.EqualTo(4)
-                    ))
+                    Assert.That(reads |> Array.filter (fun read -> read = "boundary 2026-12-04T10:15:05"), Has.Length.EqualTo(4)))
             )
         }
 
@@ -819,26 +774,15 @@ type ServicesReferenceSelectionTests() =
                     pageSource reads "boundary" [ [| deletedNewer; older |] ])
 
             let! keptAll =
-                selectNewestReferencesAsync
-                    2
-                    (fun _ -> true)
-                    (pageSource reads "top" [ [| older; newer |] ])
-                    (fun _ -> pageSource reads "boundary" [ [| newer; older |] ])
+                selectNewestReferencesAsync 2 (fun _ -> true) (pageSource reads "top" [ [| older; newer |] ]) (fun _ ->
+                    pageSource reads "boundary" [ [| newer; older |] ])
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     // The deleted Reference still occupies one of the two newest slots, as it does in the SHA-256 reader today.
                     Assert.That(ids selected, Is.EqualTo([| older.ReferenceId |]))
 
-                    Assert.That(
-                        ids keptAll,
-                        Is.EqualTo(
-                            [|
-                                older.ReferenceId
-                                newer.ReferenceId
-                            |]
-                        )
-                    ))
+                    Assert.That(ids keptAll, Is.EqualTo([| older.ReferenceId; newer.ReferenceId |])))
             )
         }
 
@@ -854,11 +798,8 @@ type ServicesReferenceSelectionTests() =
             let logicallyDeleted = { boundarySave with DeletedAt = Some(at 900_000_000L) }
 
             let select (boundaryRows: ReferenceDto array) =
-                selectNewestReferencesAsync
-                    2
-                    (fun _ -> true)
-                    (pageSource reads "top" [ [| newestSave; boundarySave |] ])
-                    (fun _ -> pageSource reads "boundary" [ boundaryRows ])
+                selectNewestReferencesAsync 2 (fun _ -> true) (pageSource reads "top" [ [| newestSave; boundarySave |] ]) (fun _ ->
+                    pageSource reads "boundary" [ boundaryRows ])
 
             // The boundary Save was physically deleted after the top read, so the boundary read finds nothing.
             let! physicallyDeleted = select Array.empty
@@ -868,36 +809,12 @@ type ServicesReferenceSelectionTests() =
             let! updated = select [| logicallyDeleted |]
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        ids physicallyDeleted,
-                        Is.EqualTo(
-                            [|
-                                boundarySave.ReferenceId
-                                newestSave.ReferenceId
-                            |]
-                        )
-                    )
+                Action(fun () ->
+                    Assert.That(ids physicallyDeleted, Is.EqualTo([| boundarySave.ReferenceId; newestSave.ReferenceId |]))
 
-                    Assert.That(
-                        ids replaced,
-                        Is.EqualTo(
-                            [|
-                                createdBetweenReads.ReferenceId
-                                newestSave.ReferenceId
-                            |]
-                        )
-                    )
+                    Assert.That(ids replaced, Is.EqualTo([| createdBetweenReads.ReferenceId; newestSave.ReferenceId |]))
 
-                    Assert.That(
-                        ids updated,
-                        Is.EqualTo(
-                            [|
-                                boundarySave.ReferenceId
-                                newestSave.ReferenceId
-                            |]
-                        )
-                    )
+                    Assert.That(ids updated, Is.EqualTo([| boundarySave.ReferenceId; newestSave.ReferenceId |]))
 
                     Assert.That(updated[0].DeletedAt, Is.EqualTo(logicallyDeleted.DeletedAt)))
             )
@@ -915,51 +832,21 @@ type ServicesReferenceSelectionTests() =
             let select (top: ReferenceDto array) (boundary: ReferenceDto array) =
                 selectNewestReferencesAsync 2 (fun _ -> true) (pageSource reads "top" [ top ]) (fun _ -> pageSource reads "boundary" [ boundary ])
 
-            let! first =
-                select [| newest; tiedLow |] [|
-                    tiedLow
-                    tiedHigh
-                    newest
-                |]
+            let! first = select [| newest; tiedLow |] [| tiedLow; tiedHigh; newest |]
 
-            let! swapped =
-                select [| newest; tiedHigh |] [|
-                    newest
-                    tiedHigh
-                    tiedLow
-                |]
+            let! swapped = select [| newest; tiedHigh |] [| newest; tiedHigh; tiedLow |]
 
             let! all =
-                selectNewestReferencesAsync
-                    5
-                    (fun _ -> true)
-                    (pageSource reads "top" [ [| newest; tiedHigh; tiedLow |] ])
-                    (fun _ -> pageSource reads "unused" [])
+                selectNewestReferencesAsync 5 (fun _ -> true) (pageSource reads "top" [ [| newest; tiedHigh; tiedLow |] ]) (fun _ ->
+                    pageSource reads "unused" [])
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        ids first,
-                        Is.EqualTo(
-                            [|
-                                tiedHigh.ReferenceId
-                                newest.ReferenceId
-                            |]
-                        )
-                    )
+                Action(fun () ->
+                    Assert.That(ids first, Is.EqualTo([| tiedHigh.ReferenceId; newest.ReferenceId |]))
 
                     Assert.That(ids swapped, Is.EqualTo(ids first))
 
-                    Assert.That(
-                        ids all,
-                        Is.EqualTo(
-                            [|
-                                tiedLow.ReferenceId
-                                tiedHigh.ReferenceId
-                                newest.ReferenceId
-                            |]
-                        )
-                    )
+                    Assert.That(ids all, Is.EqualTo([| tiedLow.ReferenceId; tiedHigh.ReferenceId; newest.ReferenceId |]))
 
                     Assert.That(reads, Does.Not.Contain("unused")))
             )
@@ -1015,12 +902,10 @@ type ServicesReferenceSelectionTests() =
             let! fromTiedReversed, _ = latestRead 1 (Array.rev tied) isNotDeletedReference
             let! fromEmpty, emptyReads = latestRead 2 Array.empty isNotDeletedReference
 
-            let referenceId (referenceDto: ReferenceDto option) =
-                referenceDto
-                |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
+            let referenceId (referenceDto: ReferenceDto option) = referenceDto |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(referenceId fromWholeSecond, Is.EqualTo(Some (reference 3 second).ReferenceId))
                     Assert.That(referenceId fromTrimmed, Is.EqualTo(Some (reference 2 second).ReferenceId))
                     Assert.That(referenceId fromNewestDeleted, Is.EqualTo(Some (reference 3 second).ReferenceId))
@@ -1054,12 +939,8 @@ type ServicesReferenceSelectionTests() =
             let! newest, pagesRead = latestRead 2 store isNotDeletedReference
 
             Assert.Multiple(
-                Action (fun () ->
-                    Assert.That(
-                        newest
-                        |> Option.map (fun referenceDto -> referenceDto.ReferenceId),
-                        Is.EqualTo(Some (reference 7 second).ReferenceId)
-                    )
+                Action(fun () ->
+                    Assert.That(newest |> Option.map (fun referenceDto -> referenceDto.ReferenceId), Is.EqualTo(Some (reference 7 second).ReferenceId))
                     // Seven boundary-second rows span pages 1 to 4; page 4 also holds the first older row, so page 5 is never read.
                     Assert.That(pagesRead, Is.EqualTo(4)))
             )
@@ -1111,19 +992,14 @@ type ServicesReferenceSelectionTests() =
                         reads.Count
                 }
 
-            let! all, allPages =
-                read [| ReferenceType.Commit
-                        ReferenceType.Checkpoint
-                        ReferenceType.Save |]
+            let! all, allPages = read [| ReferenceType.Commit; ReferenceType.Checkpoint; ReferenceType.Save |]
 
-            let! withMissingTag, missingPages =
-                read [| ReferenceType.Save
-                        ReferenceType.Tag |]
+            let! withMissingTag, missingPages = read [| ReferenceType.Save; ReferenceType.Tag |]
 
             let! none, nonePages = read Array.empty
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
                         all,
                         Is.EqualTo(
@@ -1138,14 +1014,7 @@ type ServicesReferenceSelectionTests() =
                     // The Checkpoint settles at the older-second row on page 4, which is the last page read.
                     Assert.That(allPages, Is.EqualTo(4))
 
-                    Assert.That(
-                        withMissingTag,
-                        Is.EqualTo(
-                            [|
-                                ReferenceType.Save, newestSave.ReferenceId
-                            |]
-                        )
-                    )
+                    Assert.That(withMissingTag, Is.EqualTo([| ReferenceType.Save, newestSave.ReferenceId |]))
 
                     Assert.That(missingPages, Is.EqualTo(4))
                     Assert.That(none, Is.Empty)

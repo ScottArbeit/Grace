@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 /// Branch, reference, and promotion-set audience values implemented by Grace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ResourceVisibility {
-    #[serde(rename = "Private")]
+    #[serde(rename = "private")]
     Private,
-    #[serde(rename = "Public")]
+    #[serde(rename = "public")]
     Public,
 
 }
@@ -25,8 +25,8 @@ pub enum ResourceVisibility {
 impl std::fmt::Display for ResourceVisibility {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Private => write!(f, "Private"),
-            Self::Public => write!(f, "Public"),
+            Self::Private => write!(f, "private"),
+            Self::Public => write!(f, "public"),
         }
     }
 }

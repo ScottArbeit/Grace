@@ -10,6 +10,9 @@ param tags object
 @description('Whether to use consumption-based serverless request units.')
 param serverless bool
 
+@description('Enable seven days of continuous backups. Otherwise leave the account policy unspecified.')
+param continuousBackup bool = false
+
 @description('Provisioned database throughput. Ignored by the serverless profile.')
 @minValue(400)
 param provisionedThroughput int = 400
@@ -34,6 +37,14 @@ resource account 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' = {
   tags: tags
   kind: 'GlobalDocumentDB'
   properties: {
+    ...(continuousBackup ? {
+      backupPolicy: {
+        type: 'Continuous'
+        continuousModeProperties: {
+          tier: 'Continuous7Days'
+        }
+      }
+    } : {})
     capabilities: serverless ? [
       {
         name: 'EnableServerless'
@@ -82,6 +93,19 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
     resource: {
       id: containerName
       indexingPolicy: {
+        // The Reminder sweep uses this order for pages and its reverse for the upper bound.
+        compositeIndexes: [
+          [
+            {
+              path: '/_ts'
+              order: 'ascending'
+            }
+            {
+              path: '/id'
+              order: 'ascending'
+            }
+          ]
+        ]
         automatic: true
         // No query looks inside a DirectoryVersion's Files. Indexing them raised the cost of creating one with 100 files from 25 to 144 RU.
         // Before adding a query that filters or sorts on Files, put this path back in the index.
@@ -110,6 +134,72 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
   }
 }
 
+// Grace Server does not create these containers, so the lab provisions the same layouts as the AppHost.
+var libraryContainers = [
+  {
+    name: 'grace-library-control'
+    paths: [
+      '/PartitionKey'
+    ]
+  }
+  {
+    name: 'grace-library-changes'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-current'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-receipts'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+  {
+    name: 'grace-library-baselines'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+]
+
+resource libraryContainerResources 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = [
+  for libraryContainer in libraryContainers: {
+    parent: database
+    name: libraryContainer.name
+    properties: {
+      resource: {
+        id: libraryContainer.name
+        indexingPolicy: {
+          automatic: true
+          indexingMode: 'consistent'
+          includedPaths: [
+            {
+              path: '/*'
+            }
+          ]
+        }
+        partitionKey: {
+          kind: length(libraryContainer.paths) == 1 ? 'Hash' : 'MultiHash'
+          paths: libraryContainer.paths
+          version: 2
+        }
+      }
+    }
+  }
+]
+
 resource developerAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
   parent: account
   name: guid(account.id, developerPrincipalId, cosmosDataContributorRoleDefinitionId)
@@ -130,7 +220,6 @@ resource graceServerAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignm
   }
 }
 
-output accountName string = account.name
 output endpoint string = account.properties.documentEndpoint
 output databaseName string = database.name
 output containerName string = container.name

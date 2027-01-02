@@ -22,6 +22,11 @@ param registryServer string
 @description('Immutable Grace Server image reference, including its sha256 digest.')
 param image string
 
+@description('Stable base64 Library token secret containing at least 32 random bytes.')
+@secure()
+@minLength(44)
+param libraryTokenSecret string
+
 @description('Auth0 issuer URL used to validate Grace CLI access tokens.')
 param oidcAuthority string
 
@@ -79,6 +84,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
     environmentId: environmentId
     configuration: {
       activeRevisionsMode: 'Single'
+      secrets: [
+        {
+          name: 'library-token-secret'
+          value: libraryTokenSecret
+        }
+      ]
       ingress: {
         allowInsecure: false
         external: true
@@ -100,12 +111,12 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           env: [
             { name: 'ASPNETCORE_HTTP_PORTS', value: '5000' }
             { name: 'AZURE_CLIENT_ID', value: identityClientId }
-            { name: 'grace__debug_environment', value: 'Azure' }
             { name: 'grace__log_directory', value: '/tmp/grace-logs' }
             { name: 'grace__auth__oidc__authority', value: oidcAuthority }
             { name: 'grace__auth__oidc__audience', value: oidcAudience }
             { name: 'grace__auth__oidc__cli_client_id', value: oidcCliClientId }
             { name: 'grace__authz__bootstrap__system_admin_users', value: bootstrapSystemAdminUsers }
+            { name: 'grace__libraries__token_secret', secretRef: 'library-token-secret' }
             { name: 'grace__pubsub__system', value: 'AzureServiceBus' }
             { name: 'grace__orleans__clusterid', value: 'production' }
             { name: 'grace__orleans__serviceid', value: 'grace-prod' }

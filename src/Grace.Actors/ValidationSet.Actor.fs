@@ -8,6 +8,7 @@ open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open Grace.Types.Events
 open Grace.Types.Common
 open Grace.Types.Validation
@@ -81,10 +82,6 @@ module ValidationSet =
                         )
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this ValidationSet actor state.
-            member this.GetRepositoryId correlationId = validationSet.RepositoryId |> returnTask
-
         interface IValidationSetActor with
             /// Reports whether this ValidationSet actor has persisted state.
             member this.Exists correlationId =
@@ -122,6 +119,18 @@ module ValidationSet =
                                 <> ValidationSetId.Empty
                                 ->
                                 return Error(GraceError.Create "ValidationSet already exists." eventMetadata.CorrelationId)
+                            // An event saved before Create has no ValidationSetId, and it stops every read of the Repository's ValidationSets.
+                            | ValidationSetCommand.Update _
+                            | ValidationSetCommand.DeleteLogical _ when validationSet.ValidationSetId = ValidationSetId.Empty ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
+                                            eventMetadata.CorrelationId
+                                    )
+                            // The caller may have read its copy before DeleteLogical.
+                            | ValidationSetCommand.Update _ when validationSet.DeletedAt.IsSome ->
+                                return Error(GraceError.Create "The ValidationSet was deleted." eventMetadata.CorrelationId)
                             | _ -> return Ok validationSetCommand
                     }
 

@@ -28,7 +28,7 @@ open System.Threading.Tasks
 module LibrarySynchronizationWindowsServerTests =
 
     /// Captures one external Grace CLI process result without hiding its diagnostics.
-    type private ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
+    type internal ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
 
     /// Forwards real SDK requests through Kestrel with the fixture principal and bounded failure injection.
     type private AuthenticatedProxy(serverBaseAddress: string, principalId: string) =
@@ -36,6 +36,7 @@ module LibrarySynchronizationWindowsServerTests =
         let requestTrace = ConcurrentQueue<string>()
         let mutable recoveryObserver: (string -> string -> HttpStatusCode -> string -> bool) option = None
         let mutable dropNextAcceptedSubmit = 0
+        let mutable refuseSubmissions = 0
         let mutable droppedAcceptedSubmitCount = 0
         let mutable submitRequestCount = 0
         let mutable manifestUploadCount = 0
@@ -65,9 +66,7 @@ module LibrarySynchronizationWindowsServerTests =
         /// Keeps signed read paths unchanged while replacing only test authentication and selected responses.
         let forwardAsync (context: Microsoft.AspNetCore.Http.HttpContext) =
             task {
-                let relative =
-                    context.Request.Path.ToString()
-                    + context.Request.QueryString.ToString()
+                let relative = context.Request.Path.ToString() + context.Request.QueryString.ToString()
 
                 let tracePath =
                     if context.Request.Method = "GET" then
@@ -78,8 +77,7 @@ module LibrarySynchronizationWindowsServerTests =
                 requestTrace.Enqueue($"{DateTime.UtcNow:O} start {context.Request.Method} {tracePath}")
                 use forward = new HttpRequestMessage(HttpMethod(context.Request.Method), Uri(Uri(serverBaseAddress), relative))
 
-                if context.Request.Method <> "GET"
-                   && context.Request.Method <> "HEAD" then
+                if context.Request.Method <> "GET" && context.Request.Method <> "HEAD" then
                     use buffer = new MemoryStream()
                     do! context.Request.Body.CopyToAsync(buffer)
                     forward.Content <- new ByteArrayContent(buffer.ToArray())
@@ -97,17 +95,17 @@ module LibrarySynchronizationWindowsServerTests =
                             forward.Content.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray())
                             |> ignore
 
-                forward.Headers.Remove("x-grace-user-id")
-                |> ignore
+                forward.Headers.Remove("x-grace-user-id") |> ignore
 
                 forward.Headers.TryAddWithoutValidation("x-grace-user-id", principalId)
                 |> ignore
 
                 let path = context.Request.Path.Value
 
-                if singleItemBootstrapPages
-                   && (path = "/libraries/bootstrap/start"
-                       || path = "/libraries/bootstrap/continue") then
+                if
+                    singleItemBootstrapPages
+                    && (path = "/libraries/bootstrap/start" || path = "/libraries/bootstrap/continue")
+                then
                     let! json = forward.Content.ReadAsStringAsync()
 
                     if path = "/libraries/bootstrap/start" then
@@ -120,8 +118,7 @@ module LibrarySynchronizationWindowsServerTests =
                         forward.Content <- createJsonContent request
 
                 if path = "/libraries/changes/submit" then
-                    Interlocked.Increment(&submitRequestCount)
-                    |> ignore
+                    Interlocked.Increment(&submitRequestCount) |> ignore
 
                     let callback =
                         lock manifestCallbackLock (fun () ->
@@ -158,12 +155,16 @@ module LibrarySynchronizationWindowsServerTests =
                             replacementCursor <- None
                             next)
 
-                    replacement
-                    |> Option.iter (fun cursor -> request.AfterCursor <- cursor)
+                    replacement |> Option.iter (fun cursor -> request.AfterCursor <- cursor)
 
                     forward.Content <- createJsonContent request
 
-                use! response = client.SendAsync(forward)
+                use! response =
+                    if path = "/libraries/changes/submit" && Volatile.Read(&refuseSubmissions) = 1 then
+                        Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError))
+                    else
+                        client.SendAsync(forward)
+
                 requestTrace.Enqueue($"{DateTime.UtcNow:O} response {int response.StatusCode} {tracePath}")
                 let! receivedBytes = response.Content.ReadAsByteArrayAsync()
                 let mutable bytes = receivedBytes
@@ -171,17 +172,13 @@ module LibrarySynchronizationWindowsServerTests =
                 let! dropResponse =
                     task {
                         match recoveryObserver with
-                        | Some observe when
-                            path = "/libraries/content/prepare"
-                            || path = "/libraries/changes/submit"
-                            ->
+                        | Some observe when path = "/libraries/content/prepare" || path = "/libraries/changes/submit" ->
                             let! request = forward.Content.ReadAsStringAsync()
                             return observe path request response.StatusCode (System.Text.Encoding.UTF8.GetString receivedBytes)
                         | _ -> return false
                     }
 
-                if response.IsSuccessStatusCode
-                   && path = "/libraries/bootstrap/start" then
+                if response.IsSuccessStatusCode && path = "/libraries/bootstrap/start" then
                     let callback =
                         lock manifestCallbackLock (fun () ->
                             let next = afterNextBootstrap in
@@ -195,15 +192,16 @@ module LibrarySynchronizationWindowsServerTests =
                 if path = "/libraries/changes/get" then
                     Volatile.Write(&lastChangesStatus, int response.StatusCode)
 
-                if response.IsSuccessStatusCode
-                   && path = "/libraries/changes/get"
-                   && Interlocked.CompareExchange(&injectGap, 0, 1) = 1 then
-                    let envelope = deserialize<GraceReturnValue<LibraryChangePageDto>> (System.Text.Encoding.UTF8.GetString(bytes))
+                if
+                    response.IsSuccessStatusCode
+                    && path = "/libraries/changes/get"
+                    && Interlocked.CompareExchange(&injectGap, 0, 1) = 1
+                then
+                    let envelope = deserialize<GraceReturnValue<LibraryChangePageDto>>(System.Text.Encoding.UTF8.GetString(bytes))
                     let empty = { envelope.ReturnValue with Changes = [||]; LastCursor = requestedCursor; HasMore = true }
                     bytes <- System.Text.Encoding.UTF8.GetBytes(serialize { envelope with ReturnValue = empty })
 
-                if response.IsSuccessStatusCode
-                   && path = "/libraries/content/read" then
+                if response.IsSuccessStatusCode && path = "/libraries/content/read" then
                     let callback =
                         lock manifestCallbackLock (fun () ->
                             let next = afterNextContentRead
@@ -212,10 +210,8 @@ module LibrarySynchronizationWindowsServerTests =
 
                     callback |> Option.iter (fun action -> action ())
 
-                if response.IsSuccessStatusCode
-                   && path = "/storage/finalizeManifestUpload" then
-                    Interlocked.Increment(&manifestUploadCount)
-                    |> ignore
+                if response.IsSuccessStatusCode && path = "/storage/finalizeManifestUpload" then
+                    Interlocked.Increment(&manifestUploadCount) |> ignore
 
                     let callback =
                         lock manifestCallbackLock (fun () ->
@@ -225,11 +221,12 @@ module LibrarySynchronizationWindowsServerTests =
 
                     callback |> Option.iter (fun action -> action ())
 
-                if response.IsSuccessStatusCode
-                   && path = "/libraries/changes/submit"
-                   && Interlocked.CompareExchange(&dropNextAcceptedSubmit, 0, 1) = 1 then
-                    Interlocked.Increment(&droppedAcceptedSubmitCount)
-                    |> ignore
+                if
+                    response.IsSuccessStatusCode
+                    && path = "/libraries/changes/submit"
+                    && Interlocked.CompareExchange(&dropNextAcceptedSubmit, 0, 1) = 1
+                then
+                    Interlocked.Increment(&droppedAcceptedSubmitCount) |> ignore
 
                     context.Response.StatusCode <- 502
                 elif dropResponse then
@@ -239,11 +236,11 @@ module LibrarySynchronizationWindowsServerTests =
 
                     for header in response.Headers do
                         if not (header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) then
-                            context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
+                            context.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
 
                     for header in response.Content.Headers do
                         if not (header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) then
-                            context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
+                            context.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
 
                     context.Response.ContentLength <- Nullable(int64 bytes.Length)
                     do! context.Response.Body.WriteAsync(bytes)
@@ -258,13 +255,14 @@ module LibrarySynchronizationWindowsServerTests =
         /// Observe Prepare and Submit after the server replies. Return true to withhold that response from the CLI.
         member _.ObserveRecovery(observer) = recoveryObserver <- Some observer
 
+        /// Simulates the former server error before any part of the submitted change commits.
+        member _.RefuseSubmissions(enabled) = Volatile.Write(&refuseSubmissions, if enabled then 1 else 0)
+
         /// Supplies the isolated CLI process endpoint.
         member _.BaseAddress = prefix
 
         /// Drops one real accepted response without changing the server operation.
-        member _.DropNextAcceptedSubmitResponse() =
-            Interlocked.Exchange(&dropNextAcceptedSubmit, 1)
-            |> ignore
+        member _.DropNextAcceptedSubmitResponse() = Interlocked.Exchange(&dropNextAcceptedSubmit, 1) |> ignore
 
         /// Counts the deliberately lost accepted response.
         member _.DroppedAcceptedSubmitCount = Volatile.Read(&droppedAcceptedSubmitCount)
@@ -298,16 +296,11 @@ module LibrarySynchronizationWindowsServerTests =
 
         interface IDisposable with
             member _.Dispose() =
-                requestTrace.ToArray()
-                |> Array.iter Console.WriteLine
+                requestTrace.ToArray() |> Array.iter Console.WriteLine
 
                 app.StopAsync().GetAwaiter().GetResult()
 
-                app
-                    .DisposeAsync()
-                    .AsTask()
-                    .GetAwaiter()
-                    .GetResult()
+                app.DisposeAsync().AsTask().GetAwaiter().GetResult()
 
                 client.Dispose()
 
@@ -317,9 +310,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            return
-                (deserialize<GraceReturnValue<'T>> body)
-                    .ReturnValue
+            return (deserialize<GraceReturnValue<'T>> body).ReturnValue
         }
 
     /// Creates an isolated repository with the given id and grants the shared Aspire principal repository administration.
@@ -464,8 +455,7 @@ module LibrarySynchronizationWindowsServerTests =
     let private configureWorkingCopy root repositoryId serverUri =
         let graceDirectory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
 
-        Directory.CreateDirectory(Path.Combine(root, "Library"))
-        |> ignore
+        Directory.CreateDirectory(Path.Combine(root, "Library")) |> ignore
 
         let configuration = GraceConfiguration()
         configuration.OwnerId <- Guid.Parse ownerId
@@ -489,18 +479,14 @@ module LibrarySynchronizationWindowsServerTests =
             startInfo.UseShellExecute <- false
 
             token
-            |> Option.iter (fun value ->
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceToken
-                ] <- value)
+            |> Option.iter (fun value -> startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- value)
 
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceServerUri
-            ] <- serverUri
+            startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- serverUri
 
             for name, value in environment do
-                startInfo.Environment[ name ] <- value
+                startInfo.Environment[name] <- value
 
+            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
 
             for argument in arguments do
@@ -508,7 +494,8 @@ module LibrarySynchronizationWindowsServerTests =
 
             use cliProcess = new Process(StartInfo = startInfo)
 
-            if not (cliProcess.Start()) then invalidOp "Grace CLI process did not start."
+            if not (cliProcess.Start()) then
+                invalidOp "Grace CLI process did not start."
 
             let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
             let standardError = cliProcess.StandardError.ReadToEndAsync()
@@ -516,8 +503,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             try
                 do! cliProcess.WaitForExitAsync(timeout.Token)
-            with
-            | :? OperationCanceledException ->
+            with :? OperationCanceledException ->
                 cliProcess.Kill(entireProcessTree = true)
                 invalidOp $"Grace CLI timed out: {String.Join(' ', arguments)}"
 
@@ -527,7 +513,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Runs one real CLI process from the selected working copy and preserves bounded failure output.
-    let private runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
+    let internal runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
 
     /// Runs the fixture-authenticated CLI without changing the parent test process authentication.
     let private runGraceAsync workingDirectory serverUri arguments = runGraceWithTokenAsync None workingDirectory serverUri arguments
@@ -544,6 +530,85 @@ module LibrarySynchronizationWindowsServerTests =
             )
 
             return result.StandardOutput
+        }
+
+    /// Switches to the hosted initial Promotion and compares it from a fresh CLI process after a local Library edit.
+    [<Test>]
+    let ``hosted Switch and Diff preserve local Library files`` () =
+        task {
+            let! repository, branch = ReferenceLibraryAnchorServerTests.createLibraryRepositoryAsync ()
+            let reference = branch.LatestPromotion
+            Assert.That(reference.ReferenceId, Is.Not.EqualTo Guid.Empty)
+            use proxy = new AuthenticatedProxy(graceServerBaseAddress, testUserId)
+            // Switch requires a complete predecessor tree. The initial Promotion has no tracked files to materialize.
+            let getTree = DirectoryVersion.GetParameters()
+            LibraryHttp.scope repository getTree
+            getTree.DirectoryVersionId <- string reference.DirectoryId
+            getTree.CorrelationId <- generateCorrelationId ()
+            let! tree, _ = LibraryHttp.post<Grace.Types.DirectoryVersion.DirectoryVersionDto array> "/directory/GetDirectoryVersionsRecursive" getTree
+
+            let status =
+                Branch.validatedSelectedTreeStatus GraceStatus.Default tree
+                |> Result.defaultWith invalidOp
+
+            Assert.That(status.RootDirectoryId, Is.EqualTo reference.DirectoryId)
+            Assert.That(status.Index.Count, Is.EqualTo 1)
+            Assert.That(status.Index[status.RootDirectoryId].Files, Is.Empty)
+
+            for selector, value in
+                [
+                    "--reference-id", string reference.ReferenceId
+                    "--sha256-hash", string reference.Sha256Hash
+                    "--blake3-hash", string reference.Blake3Hash
+                    "--to-branch-name", string branch.BranchName
+                    "--to-branch-id", string branch.BranchId
+                ] do
+                TestContext.Progress.WriteLine(selector)
+                // Each selector starts with its own working copy and completion history.
+                let root = Directory.CreateTempSubdirectory("grace-switch-library-").FullName
+                let directory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+                let configuration = GraceConfiguration()
+                configuration.OwnerId <- Guid.Parse ownerId
+                configuration.OrganizationId <- Guid.Parse organizationId
+                configuration.RepositoryId <- Guid.Parse repository
+                configuration.BranchId <- branch.BranchId
+                configuration.BranchName <- branch.BranchName
+                configuration.ServerUri <- proxy.BaseAddress
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) configuration
+
+                let! _ = Grace.CLI.LocalStateDb.replaceStatusSnapshot (Path.Combine(directory.FullName, Constants.GraceLocalStateDbFileName)) status
+                let library = Directory.CreateDirectory(Path.Combine(root, "Library"))
+                let file = Path.Combine(library.FullName, "private.bin")
+
+                /// Record the filesystem's timestamp precision and check both contents and modification time.
+                let writeAndCapture (bytes: byte array) =
+                    File.WriteAllBytes(file, bytes)
+                    File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-1.0))
+                    let timestamp = File.GetLastWriteTimeUtc file
+
+                    fun () ->
+                        Assert.That(File.ReadAllBytes file, Is.EqualTo bytes)
+                        Assert.That(File.GetLastWriteTimeUtc file, Is.EqualTo timestamp)
+
+                let run = requireGraceSuccessAsync root proxy.BaseAddress
+                let beforeSwitch = writeAndCapture [| 0uy; 255uy |]
+                let! _ = run [| "branch"; "switch"; selector; value |]
+                beforeSwitch ()
+                let beforeDiff = writeAndCapture [| 17uy |]
+
+                let! output =
+                    run
+                        [|
+                            "diff"
+                            "directoryid"
+                            "--directory-version-id-1"
+                            string reference.DirectoryId
+                        |]
+
+                beforeDiff ()
+                Assert.That(output, Does.Contain "No differences found.")
+                Assert.That(output, Does.Not.Contain "private.bin")
         }
 
     /// Counts durable WDU completions to prove Library synchronization did not create a fourth caller.
@@ -565,14 +630,7 @@ module LibrarySynchronizationWindowsServerTests =
         command.ExecuteScalar()
 
     /// Supplies the public local synchronization verb with machine-readable output.
-    let private syncCommand verb =
-        [|
-            "library"
-            "sync"
-            verb
-            "--output"
-            "Json"
-        |]
+    let private syncCommand verb = [| "library"; "sync"; verb; "--output"; "Json" |]
 
     /// Locates the existing shared local database for assertions against a disposable copy.
     let private localDb root = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
@@ -598,6 +656,25 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(uploads))
             Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submits))
+        }
+
+    /// Renames one item over HTTP, as another copy or a tool would.
+    let private renameOverHttpAsync (repositoryId: Guid) (item: LibraryItemDto) (name: string) =
+        task {
+            let request = Parameters.Library.SubmitLibraryChangeParameters()
+            request.OwnerId <- ownerId
+            request.OrganizationId <- organizationId
+            request.RepositoryId <- repositoryId.ToString("D")
+            request.OperationId <- Guid.NewGuid()
+            request.ChangeKind <- ChangeKind.Rename
+            request.ItemKind <- item.ItemKind
+            request.ItemId <- Nullable item.ItemId
+            request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
+            request.DestinationName <- name
+            request.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
+            let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
+            Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
         }
 
     /// Orders a real file rename or deletion ahead of a saved edit in the other working copy.
@@ -758,14 +835,13 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(connected.ExitCode, Is.Zero, connected.StandardOutput + connected.StandardError)
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library")) |> ignore
 
             return branch, initialRoot, token.Token
         }
 
     /// Starts `grace watch` in a working copy with real credentials and collects its output lines.
-    let private startWatch (copyA: string) (token: string) =
+    let internal startWatch (copyA: string) (token: string) =
         let startInfo = ProcessStartInfo("dotnet")
         startInfo.WorkingDirectory <- copyA
         startInfo.UseShellExecute <- false
@@ -773,13 +849,11 @@ module LibrarySynchronizationWindowsServerTests =
         startInfo.RedirectStandardOutput <- true
         startInfo.RedirectStandardError <- true
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.GraceServerUri
-        ] <- graceServerBaseAddress
+        startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
 
-        startInfo.Environment[
-            Constants.EnvironmentVariables.GraceToken
-        ] <- token
+        startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
+
+        Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
         startInfo.ArgumentList.Add(
             Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))
@@ -790,8 +864,15 @@ module LibrarySynchronizationWindowsServerTests =
         startInfo.ArgumentList.Add("Verbose")
         let watch = new Process(StartInfo = startInfo)
         let output = ConcurrentQueue<string>()
-        watch.OutputDataReceived.Add(fun line -> if not (isNull line.Data) then output.Enqueue(line.Data))
-        watch.ErrorDataReceived.Add(fun line -> if not (isNull line.Data) then output.Enqueue(line.Data))
+
+        watch.OutputDataReceived.Add(fun line ->
+            if not (isNull line.Data) then
+                output.Enqueue(line.Data))
+
+        watch.ErrorDataReceived.Add(fun line ->
+            if not (isNull line.Data) then
+                output.Enqueue(line.Data))
+
         Assert.That(watch.Start(), Is.True)
         watch.BeginOutputReadLine()
         watch.BeginErrorReadLine()
@@ -810,6 +891,545 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(watch.HasExited, Is.False, String.Join(Environment.NewLine, output))
             Assert.That(condition (), Is.True, String.Join(Environment.NewLine, output))
         }
+
+    /// Creates a child with its own Commit and a newer Promotion on its parent.
+    let private prepareRebaseAsync repositoryId =
+        task {
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId main $"Parent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId parent
+            let! common = BranchServerTestHelpers.uploadTextFileAsync repositoryId "base.txt" "base"
+            let! initial = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common ]
+            let! baseId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" parent initial
+            let! updated = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId updated $"Child{Guid.NewGuid():N}"
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(baseId))
+
+            for route in [ "/branch/enableSave"; "/branch/enableCheckpoint"; "/branch/enableCommit" ] do
+                do! BranchServerTestHelpers.enableBranchFeatureAsync repositoryId child route (generateCorrelationId ())
+
+            let! local = BranchServerTestHelpers.uploadTextFileAsync repositoryId "child.txt" "local"
+            let! childRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common; local ]
+            let! commit = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" child childRoot
+            let! promoted = BranchServerTestHelpers.uploadTextFileAsync repositoryId "parent.txt" "promoted"
+            let! parentRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common; promoted ]
+            let! promotion = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" updated parentRoot
+            return child, commit, promotion
+        }
+
+    /// Reads the exact root named by the new Reference, even when Watch has since created another Save.
+    let private checkPostRebaseRootAsync repositoryId childContent (reference: Grace.Types.Reference.ReferenceDto) =
+        task {
+            let request =
+                Parameters.DirectoryVersion.GetParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    DirectoryVersionId = string reference.DirectoryId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/directory/get", createJsonContent request)
+            let! result = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto> response
+            let root = result.DirectoryVersion
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(reference.DirectoryId))
+
+            let expected =
+                [|
+                    "base.txt", "base"
+                    "child.txt", childContent
+                    "parent.txt", "promoted"
+                    "after.txt", "after rebase"
+                |]
+                |> Array.map (fun (path, content) ->
+                    let bytes = System.Text.Encoding.UTF8.GetBytes(content)
+                    path, BranchServerTestHelpers.sha256Hex bytes, BranchServerTestHelpers.blake3Hex bytes)
+
+            let actual =
+                root.Files
+                |> Seq.map (fun file -> string file.RelativePath, string file.Sha256Hash, string file.Blake3Hash)
+                |> Seq.toArray
+
+            Assert.That(actual, Is.EquivalentTo(expected))
+        }
+
+    /// Runs each command first after its own Rebase so Diff's implicit Save cannot supply another case's edit.
+    [<TestCase("save", false); TestCase("checkpoint", false); TestCase("commit", false); TestCase("diff", false); TestCase("commit", true)>]
+    let ``first command after Rebase includes the new file`` (command: string, withWatch: bool) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! child, commit, promotion = prepareRebaseAsync repositoryId
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+            let root = Directory.CreateTempSubdirectory("grace-post-rebase-").FullName
+            let ipc = Grace.CLI.Services.IpcFileNameForRootDirectory root
+            let mutable running: (Process * ConcurrentQueue<string>) option = None
+
+            /// Uses the shared disposable-profile child launcher for every command.
+            let run args =
+                task {
+                    let! result = runGraceWithTokenAsync (Some token) root graceServerBaseAddress args
+                    Assert.That(result.ExitCode, Is.Zero, result.StandardOutput + result.StandardError)
+                    return result.StandardOutput
+                }
+
+            /// Check Watch's mode and work queue along with the root it reports.
+            let hasCleanRoot matchesRoot =
+                try
+                    let status = deserialize<Grace.CLI.Services.GraceWatchStatus>(File.ReadAllText ipc)
+
+                    status.BranchId = child.BranchId
+                    && matchesRoot status
+                    && status.Mode = Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental
+                    && status.IsWorkingTreeClean
+                    && not status.HasPendingWatchWork
+                with
+                | :? IOException
+                | :? System.Text.Json.JsonException -> false
+
+            try
+                let! _ =
+                    run
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string commit
+                        |]
+
+                let! _ = run [| "branch"; "checkpoint"; "-m"; "before rebase" |]
+                let! before = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(before.LatestCheckpoint.ReferenceId, Is.Not.EqualTo(Guid.Empty))
+
+                if withWatch then
+                    let watch, output = startWatch root token
+                    running <- Some(watch, output)
+
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = before.LatestCheckpoint.DirectoryId))
+
+                let elapsed = Stopwatch.StartNew()
+                let! _ = run [| "branch"; "rebase" |]
+                let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo(promotion))
+                Assert.That(File.ReadAllText(Path.Combine(root, "parent.txt")), Is.EqualTo("promoted"))
+
+                match running with
+                | None -> Assert.That(File.Exists(ipc), Is.False)
+                | Some(watch, output) ->
+                    Assert.That(rebased.LatestSave.DirectoryId, Is.Not.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = rebased.LatestSave.DirectoryId))
+
+                File.WriteAllText(Path.Combine(root, "after.txt"), "after rebase")
+
+                if command = "diff" then
+                    let! output = run [| "diff"; "checkpoint"; "--output"; "Json" |]
+                    use document = System.Text.Json.JsonDocument.Parse(output)
+
+                    let diff =
+                        document.RootElement.GetProperty("ReturnValue").GetRawText()
+                        |> deserialize<Grace.Types.Diff.DiffDto>
+
+                    // The server echoes request order in Properties. The cached Diff uses the actor key's GUID order.
+                    let requestedRoot name =
+                        let property =
+                            document.RootElement.GetProperty("Properties").EnumerateArray()
+                            |> Seq.filter (fun item -> item.GetProperty("Key").GetString() = name)
+                            |> Seq.exactlyOne
+
+                        property.GetProperty("Value").GetGuid()
+
+                    let checkpointRoot = requestedRoot "DirectoryVersionId1"
+                    let savedRoot = requestedRoot "DirectoryVersionId2"
+                    Assert.That(checkpointRoot, Is.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    Assert.That(savedRoot, Is.Not.EqualTo(Guid.Empty))
+                    Assert.That(savedRoot, Is.Not.EqualTo(checkpointRoot))
+                    Assert.That(savedRoot, Is.Not.EqualTo(rebased.LatestSave.DirectoryId))
+                    Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo([| checkpointRoot; savedRoot |]))
+
+                    let additions =
+                        diff.Differences
+                        |> Seq.filter (fun change ->
+                            change.DifferenceType = DifferenceType.Add
+                            && change.FileSystemEntryType = FileSystemEntryType.File)
+                        |> Seq.map (fun change -> string change.RelativePath)
+                        |> Seq.toArray
+
+                    Assert.That(additions, Is.EquivalentTo([| "parent.txt"; "after.txt" |]))
+                else
+                    let id = Guid.NewGuid()
+                    let! _ = run [| "branch"; command; "-m"; "after rebase"; "--reference-id"; string id |]
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId id
+                    Assert.That(reference.ReferenceId, Is.EqualTo(id))
+
+                    let expectedType =
+                        match command with
+                        | "save" -> ReferenceType.Save
+                        | "checkpoint" -> ReferenceType.Checkpoint
+                        | "commit" -> ReferenceType.Commit
+                        | _ -> invalidArg (nameof command) command
+
+                    Assert.That(reference.ReferenceType, Is.EqualTo(expectedType))
+                    do! checkPostRebaseRootAsync repositoryId "local" reference
+
+                    match running with
+                    | None -> ()
+                    | Some(watch, output) ->
+                        // A concurrent Watch Save can name a different DirectoryVersion for the same files.
+                        do!
+                            waitWhileWatchRuns watch output (fun () ->
+                                hasCleanRoot (fun status ->
+                                    status.RootDirectorySha256Hash = reference.Sha256Hash
+                                    && status.RootDirectoryBlake3Hash = reference.Blake3Hash))
+
+                if not withWatch then
+                    Assert.That(File.Exists(ipc), Is.False, $"The {command} command left a Watch status file.")
+
+                Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromMinutes(5.0)))
+
+                running
+                |> Option.iter (fun (watch, _) -> Assert.That(watch.HasExited, Is.False))
+            finally
+                running
+                |> Option.iter (fun (watch, _) ->
+                    use owned = watch
+
+                    if not owned.HasExited then
+                        owned.Kill(true)
+
+                    owned.WaitForExit())
+
+                Directory.Delete(root, true)
+        }
+
+    /// Hold Watch's lock and leave its upload queue undrained while the CLI rebases the same working copy.
+    [<Test>]
+    let ``Rebase refreshes the root while Watch has a pending edit and Commit includes both edits`` () =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! child, commit, promotion = prepareRebaseAsync repositoryId
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+            let originalDirectory = Environment.CurrentDirectory
+            let originalParseResult = Grace.CLI.Services.parseResult
+            let root = Directory.CreateTempSubdirectory("grace-watch-pending-").FullName
+            let path = Path.Combine(root, "child.txt")
+            let edited = "child edit waiting for Watch"
+
+            /// Use a separate CLI process so only Watch owns the lock and the pending queue.
+            let run args =
+                task {
+                    let! result = runGraceWithTokenAsync (Some token) root graceServerBaseAddress args
+                    Assert.That(result.ExitCode, Is.Zero, result.StandardOutput + result.StandardError)
+                }
+
+            /// Check the queued path and the state visible to other commands without draining or republishing it.
+            let assertPending (expectedRoot: DirectoryVersionId) =
+                task {
+                    let work = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
+                    Assert.That(work.FilesToProcess, Does.Contain(path))
+                    let! inspection = Grace.CLI.Services.inspectGraceWatchStatus ()
+                    Assert.That(inspection.WatchIsRunning, Is.True)
+                    Assert.That(inspection.EffectiveMode, Is.EqualTo(Some Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental))
+
+                    let status =
+                        inspection.Status
+                        |> Option.defaultWith (fun () -> failwith "Missing Watch status.")
+
+                    Assert.That(status.BranchId, Is.EqualTo(child.BranchId))
+                    Assert.That(status.RootDirectoryId, Is.EqualTo(expectedRoot))
+                    Assert.That(status.HasPendingWatchWork, Is.True)
+                    Assert.That(status.IsWorkingTreeClean, Is.False)
+                }
+
+            try
+                do!
+                    run
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string commit
+                        |]
+
+                Environment.CurrentDirectory <- root
+                resetConfiguration ()
+                Assert.That((Current()).BranchId, Is.EqualTo(child.BranchId))
+                Grace.CLI.Services.parseResult <- Grace.CLI.GraceCommand.fullRootCommand.Value.Parse([| "watch" |])
+                Watch.clearPendingWatchWorkForTests ()
+                Watch.resetWatchIgnoreSnapshotForWatchTests ()
+                let! claim = Grace.CLI.Services.claimGraceWatchInterprocessFile ()
+                Assert.That(claim.Claimed, Is.True)
+
+                try
+                    match Watch.tryActivateWatchIgnoreSnapshotForWatchTests () with
+                    | Error error -> failwith $"{error}"
+                    | Ok() -> ()
+
+                    let! initial = Grace.CLI.Services.readGraceStatusFile ()
+                    Watch.setGraceStatusForWatchTests initial
+                    Watch.updateGraceStatusDirectoryIds initial
+                    File.WriteAllText(path, edited)
+                    let! scan = Watch.tryScanForDifferencesWithWatchIgnoreSnapshotForWatchTests initial
+                    let differences = scan |> Result.defaultWith (fun error -> failwith $"{error}")
+
+                    for difference in differences do
+                        Watch.queueStartupDifferenceForWatch difference
+
+                    Watch.publishPendingWatchWorkTransitionIfNeededForWatchTests ()
+                    do! assertPending initial.RootDirectoryId
+                    let elapsed = Stopwatch.StartNew()
+                    do! run [| "branch"; "rebase" |]
+                    let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                    Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo(promotion))
+                    Assert.That(rebased.LatestSave.DirectoryId, Is.Not.EqualTo(initial.RootDirectoryId))
+                    do! assertPending rebased.LatestSave.DirectoryId
+                    Assert.That(File.ReadAllText(path), Is.EqualTo(edited))
+                    File.WriteAllText(Path.Combine(root, "after.txt"), "after rebase")
+                    let id = Guid.NewGuid()
+
+                    do!
+                        run
+                            [|
+                                "branch"
+                                "commit"
+                                "-m"
+                                "while Watch has work"
+                                "--reference-id"
+                                string id
+                            |]
+
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId id
+                    Assert.That(reference.ReferenceId, Is.EqualTo(id))
+                    Assert.That(reference.ReferenceType, Is.EqualTo(ReferenceType.Commit))
+                    do! checkPostRebaseRootAsync repositoryId edited reference
+                    do! assertPending rebased.LatestSave.DirectoryId
+                    Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromMinutes(5.0)))
+                finally
+                    Grace.CLI.Services.releaseGraceWatchLock ()
+                    Watch.clearPendingWatchWorkForTests ()
+                    Watch.resetWatchIgnoreSnapshotForWatchTests ()
+            finally
+                Grace.CLI.Services.parseResult <- originalParseResult
+                Environment.CurrentDirectory <- originalDirectory
+                resetConfiguration ()
+                // Release the pooled handle from readGraceStatusFile before Windows deletes the working copy.
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+        }
+
+    /// Reads the complete tree from the Save's root, independently of Watch's working copy and object cache.
+    let private savedFilesAsync (repositoryId: Guid) (rootId: DirectoryVersionId) =
+        task {
+            let request = Parameters.DirectoryVersion.GetParameters()
+            request.OwnerId <- ownerId
+            request.OrganizationId <- organizationId
+            request.RepositoryId <- string repositoryId
+            request.DirectoryVersionId <- string rootId
+            request.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/directory/getDirectoryVersionsRecursive", createJsonContent request)
+            let! tree = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto array> response
+
+            return
+                tree
+                |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
+                |> Seq.map (fun file -> string file.RelativePath, string file.Blake3Hash)
+                |> Seq.sort
+                |> Seq.toArray
+        }
+
+    /// Watches a single bulk addition, checks the resulting Save, then proves Watch still accepts another change.
+    [<Test>]
+    let ``live Watch saves all 200 long paths and continues after shortening the message`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! repositoryId = createRepositoryAsync ()
+            let root = Path.Combine(Path.GetTempPath(), $"bulk-{Guid.NewGuid():N}")
+            let copy = Path.Combine(root, "copy")
+            let! branch, initialRoot, token = connectWatchedCopyAsync repositoryId copy
+
+            // Move a complete subtree into the watched copy so a timer tick cannot split the writes into small batches.
+            let staging = Directory.CreateDirectory(Path.Combine(root, "staging"))
+            let padding = String('x', 87)
+
+            let expected =
+                [|
+                    for index in 1..200 do
+                        let name = $"{index:D3}-{padding}.txt"
+                        let bytes = System.Text.Encoding.UTF8.GetBytes($"contents of file {index}")
+                        File.WriteAllBytes(Path.Combine(staging.FullName, name), bytes)
+                        yield $"bulk/{name}", BranchServerTestHelpers.blake3Hex bytes
+                |]
+
+            let clock = Stopwatch.StartNew()
+
+            /// Capture only this test's identifiers and paths in the NUnit result, including on assertion failure.
+            let record (message: string) = TestContext.Out.WriteLine($"{clock.ElapsedMilliseconds}ms {message}")
+
+            /// Read the connected copy without initializing or updating Watch's SQLite database.
+            let readBoundary () =
+                let settings = SqliteConnectionStringBuilder(DataSource = localDb copy, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1)
+                use connection = new SqliteConnection(settings.ConnectionString)
+                connection.Open()
+                use command = connection.CreateCommand()
+
+                command.CommandText <-
+                    "SELECT event_cursor, root_directory_version_id FROM remote_reference_boundaries WHERE repository_id = $repo AND branch_id = $branch"
+
+                command.Parameters.AddWithValue("$repo", string repositoryId) |> ignore
+                command.Parameters.AddWithValue("$branch", string branch.BranchId) |> ignore
+                use reader = command.ExecuteReader()
+                if reader.Read() then Some(reader.GetString(0), reader.GetString(1)) else None
+
+            let initialCursor, initialDirectory =
+                readBoundary ()
+                |> Option.defaultWith (fun () -> failwith "Connect did not persist a replay cursor.")
+
+            record $"Connected cursor={initialCursor} root={initialDirectory}"
+            let paths = Array.append (Array.map fst expected) [| "next.txt" |]
+            let mutable previous = None
+
+            /// Sample only generated paths. A cursor read and a filesystem scan are separate observations.
+            let observeCopy () =
+                let boundary =
+                    try
+                        readBoundary ()
+                    with :? SqliteException as ex ->
+                        record $"Cursor read unavailable code={ex.SqliteErrorCode}"
+                        None
+
+                let present = paths |> Array.filter (fun path -> File.Exists(Path.Combine(copy, path)))
+                let snapshot = boundary, Directory.Exists(Path.Combine(copy, "bulk")), present
+
+                if previous <> Some snapshot then
+                    let _, bulkExists, _ = snapshot
+                    let names = if present.Length = paths.Length then "all" else String.concat "," present
+                    record $"Copy cursor/root={boundary} bulk={bulkExists} count={present.Length} paths={names}"
+                    previous <- Some snapshot
+
+            /// Recover server order from Connect's cursor, including Saves missed by LatestSave polling.
+            let recordReplay () =
+                task {
+                    let request = Parameters.Branch.ReplayReferenceEventsParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- string repositoryId
+                    request.BranchId <- string branch.BranchId
+                    request.CursorRepositoryId <- request.RepositoryId
+                    request.CursorBranchId <- request.BranchId
+                    request.EventCursor <- initialCursor
+                    request.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/branch/replayReferenceEvents", createJsonContent request)
+
+                    if response.StatusCode <> HttpStatusCode.OK then
+                        record $"Replay unavailable HTTP {int response.StatusCode}"
+                    else
+                        let! body = response.Content.ReadAsStringAsync()
+                        let replay = (deserialize<GraceReturnValue<Grace.Types.Reference.ReferenceReplayDto>> body).ReturnValue
+
+                        for entry in replay.Events do
+                            record $"Server cursor={entry.EventCursor} reference={entry.Reference.ReferenceId} root={entry.Reference.DirectoryId}"
+
+                        record $"Scanned through {replay.ScannedThroughCursor}"
+                }
+
+            let watch, output = startWatch copy token
+            use _watchProcess = watch
+
+            /// Ignore earlier Saves while waiting for one Reference that reaches every expected file.
+            let waitForSave previousRoot (files: (string * string) array) =
+                task {
+                    let timer = Stopwatch.StartNew()
+                    let mutable observedRoot = previousRoot
+                    let mutable observed = Array.empty<string * string>
+                    let mutable found = None
+
+                    while found.IsNone && not watch.HasExited && timer.Elapsed < TimeSpan.FromMinutes(5.0) do
+                        observeCopy ()
+                        let! current = BranchServerTestHelpers.getBranchAsync (string repositoryId) (string branch.BranchId)
+                        let save = current.LatestSave
+
+                        if save.DirectoryId <> observedRoot then
+                            observedRoot <- save.DirectoryId
+                            let! actual = savedFilesAsync repositoryId observedRoot
+                            observed <- actual
+
+                            let names =
+                                actual
+                                |> Array.map fst
+                                |> Array.filter (fun path -> Array.contains path paths)
+                                |> String.concat ","
+
+                            record $"Save reference={save.ReferenceId} root={observedRoot} count={actual.Length} paths={names}"
+
+                            if actual = files then
+                                found <- Some save
+
+                        if found.IsNone then
+                            do! Task.Delay(1000)
+
+                    observeCopy ()
+                    // Avoid delaying the follow-up edit with a server round trip. Keep the original failure if replay is unavailable.
+                    if found.IsNone || previousRoot <> initialRoot.DirectoryVersionId then
+                        try
+                            do! recordReplay ()
+                        with ex ->
+                            record $"Replay unavailable: {ex.GetType().Name}"
+
+                    Assert.That(watch.HasExited, Is.False, "Watch exited while waiting for the Save.")
+                    Assert.That(observed, Is.EqualTo(files), $"Unexpected paths or BLAKE3 hashes at root {observedRoot}.")
+                    return Option.get found
+                }
+
+            try
+                do! waitWhileWatchRuns watch output (fun () -> output |> Seq.exists (fun line -> line.Contains("Starting timer.")))
+                Directory.Move(staging.FullName, Path.Combine(copy, "bulk"))
+                let! bulk = waitForSave initialRoot.DirectoryVersionId expected
+                let message = string bulk.ReferenceText
+                Assert.That(message.Length, Is.LessThanOrEqualTo(4096))
+                let lines = message.Split(Environment.NewLine)
+                let listed = lines.Length - 1
+                Assert.That(listed, Is.InRange(1, expected.Length - 1))
+                let additions = expected |> Array.map (fun (path, _) -> $"Add {path}")
+                Assert.That(lines[0 .. listed - 1], Is.Unique)
+                Assert.That(lines[0 .. listed - 1], Is.SubsetOf(additions))
+                Assert.That(lines[listed], Is.EqualTo($"and {expected.Length - listed} more files"))
+
+                let probe = System.Text.Encoding.UTF8.GetBytes("after the bulk Save")
+                File.WriteAllBytes(Path.Combine(copy, "next.txt"), probe)
+                record $"Verified bulk Save {bulk.ReferenceId} and message, wrote next.txt"
+                let finalFiles = Array.append expected [| "next.txt", BranchServerTestHelpers.blake3Hex probe |]
+                let! next = waitForSave bulk.DirectoryId finalFiles
+                Assert.That(next.ReferenceId, Is.Not.EqualTo(bulk.ReferenceId))
+
+                TestContext.Progress.WriteLine(
+                    $"Verified 200 files at Save {bulk.ReferenceId}, root {bulk.DirectoryId}, and follow-up Save {next.ReferenceId}."
+                )
+            finally
+                if not watch.HasExited then
+                    watch.Kill(true)
+
+                Assert.That(watch.WaitForExit(10000), Is.True, "Watch did not exit after termination.")
+        }
+
 
     /// Exercises a running Watch process with real authentication while CLI pause/resume races its periodic work.
     [<Test>]
@@ -841,34 +1461,19 @@ module LibrarySynchronizationWindowsServerTests =
             let waitUntil condition = waitWhileWatchRuns watch output condition
 
             try
-                do!
-                    waitUntil (fun () ->
-                        output
-                        |> Seq.exists (fun line -> line.Contains("Starting timer.")))
+                do! waitUntil (fun () -> output |> Seq.exists (fun line -> line.Contains("Starting timer.")))
 
                 File.WriteAllText(pathA, "positive Watch capture")
 
                 do!
                     waitUntil (fun () ->
                         Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
-                        |> Array.exists (fun item ->
-                            item.Namespace
-                            |> Option.exists (fun ns -> ns.Name = "local.txt")))
+                        |> Array.exists (fun item -> item.Namespace |> Option.exists (fun ns -> ns.Name = "local.txt")))
 
                 let! paused = requireWatched (syncCommand "pause")
                 Assert.That(paused, Does.Contain("\"Paused\": true"))
 
-                let! human =
-                    requireGraceSuccessAsync
-                        copyA
-                        proxy.BaseAddress
-                        [|
-                            "library"
-                            "sync"
-                            "pause"
-                            "--output"
-                            "Normal"
-                        |]
+                let! human = requireGraceSuccessAsync copyA proxy.BaseAddress [| "library"; "sync"; "pause"; "--output"; "Normal" |]
 
                 Assert.That(human, Does.Contain("Enabled=True, Paused=True, State="))
                 let frozen = Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
@@ -944,7 +1549,9 @@ module LibrarySynchronizationWindowsServerTests =
                     "Library content entered version-control Save history."
                 )
             finally
-                if not watch.HasExited then watch.Kill(true)
+                if not watch.HasExited then
+                    watch.Kill(true)
+
                 watch.WaitForExit()
                 output |> Seq.iter TestContext.Progress.WriteLine
         }
@@ -985,30 +1592,23 @@ module LibrarySynchronizationWindowsServerTests =
                 // Watch's first Library sync stops on the two spellings. Watch records it and keeps running.
                 do!
                     waitWhileWatchRuns watch output (fun () ->
-                        (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId)
-                            .LastFailure
+                        (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId).LastFailure
                         |> Option.exists (fun failure -> failure.Path = Some $"Library/{decomposed}"))
 
-                do!
-                    waitWhileWatchRuns watch output (fun () ->
-                        output
-                        |> Seq.exists (fun line -> line.Contains("Library sync failed")))
+                do! waitWhileWatchRuns watch output (fun () -> output |> Seq.exists (fun line -> line.Contains("Library sync failed")))
 
                 // Version-controlled work saved after the failure still produces a save reference.
                 File.WriteAllText(Path.Combine(copyA, "notes.txt"), "version-controlled work after the Library failure")
                 let timer = Stopwatch.StartNew()
                 let mutable saved = false
 
-                while not saved
-                      && not watch.HasExited
-                      && timer.Elapsed < TimeSpan.FromSeconds(60.0) do
+                while not saved && not watch.HasExited && timer.Elapsed < TimeSpan.FromSeconds(60.0) do
                     let! current = BranchServerTestHelpers.getBranchAsync (string repositoryId) (string branch.BranchId)
 
-                    saved <-
-                        current.LatestSave.DirectoryId
-                        <> initialRoot.DirectoryVersionId
+                    saved <- current.LatestSave.DirectoryId <> initialRoot.DirectoryVersionId
 
-                    if not saved then do! Task.Delay(250)
+                    if not saved then
+                        do! Task.Delay(250)
 
                 Assert.That(watch.HasExited, Is.False, String.Join(Environment.NewLine, output))
 
@@ -1027,10 +1627,7 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(status.StandardOutput, Does.Contain("\"State\": \"blocked\""))
                 Assert.That(status.StandardOutput, Does.Contain("holds two spellings of one name"))
 
-                let failure =
-                    (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId)
-                        .LastFailure
-                        .Value
+                let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId).LastFailure.Value
 
                 Assert.That(failure.Path, Is.EqualTo(Some $"Library/{decomposed}"))
                 Assert.That(failure.NextStep, Is.EqualTo(LibrarySynchronization.twoSpellingsNextStep))
@@ -1040,7 +1637,9 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(File.ReadAllText(Path.Combine(decomposedA, "b.txt")), Is.EqualTo("decomposed folder"))
                 Assert.That(watch.HasExited, Is.False, String.Join(Environment.NewLine, output))
             finally
-                if not watch.HasExited then watch.Kill(true)
+                if not watch.HasExited then
+                    watch.Kill(true)
+
                 watch.WaitForExit()
                 output |> Seq.iter TestContext.Progress.WriteLine
         }
@@ -1063,9 +1662,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! blocked = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "status")
             Assert.That(blocked, Does.Contain("\"State\": \"blocked\""))
 
-            let failure =
-                (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId)
-                    .LastFailure
+            let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId).LastFailure
 
             Assert.That(failure.IsSome, Is.True, blocked)
             Assert.That(failure.Value.Path, Is.EqualTo(Some "Library/status.txt"))
@@ -1205,20 +1802,13 @@ module LibrarySynchronizationWindowsServerTests =
                 let! blocked = runGraceAsync copyA proxy.BaseAddress (syncCommand "resume")
                 Assert.That(blocked.ExitCode, Is.Not.Zero)
 
-                Assert.That(
-                    (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                        .Value
-                        .Paused,
-                    Is.False
-                )
+                Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.Paused, Is.False)
 
                 Assert.That(proxy.ManifestUploadCount, Is.Zero)
                 Assert.That(proxy.SubmitRequestCount, Is.Zero)
 
                 Assert.That(
-                    (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                        .Value
-                        .AppliedCursor,
+                    (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor,
                     Is.EqualTo(before.Value.AppliedCursor)
                 )
 
@@ -1275,8 +1865,7 @@ module LibrarySynchronizationWindowsServerTests =
             use proxy = proxy
             let parent = if scenario = "nested" then "Library/nested" else "Library"
 
-            Directory.CreateDirectory(Path.Combine(copyA, parent))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, parent)) |> ignore
 
             let pathA = Path.Combine(copyA, parent, "ordinary.txt")
             let pathB = Path.Combine(copyB, parent, "ordinary.txt")
@@ -1289,15 +1878,9 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
                 |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
-            let beforeState =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
+            let beforeState = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value
 
-            let catalog =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .Catalog
-                    .Version
+            let catalog = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.Catalog.Version
 
             let beforeUploads = proxy.ManifestUploadCount
 
@@ -1311,14 +1894,12 @@ module LibrarySynchronizationWindowsServerTests =
                 proxy.DropNextAcceptedSubmitResponse()
 
             // The source moved or went away on the server, so the rerun's sync brings that in and it finds nothing to rename.
-            let moved =
-                scenario = "competing-rename"
-                || scenario = "deleted"
+            let moved = scenario = "competing-rename" || scenario = "deleted"
 
             let obstruction = ref None
 
             if rejected then
-                proxy.BeforeNextSubmit (fun () ->
+                proxy.BeforeNextSubmit(fun () ->
                     task {
                         if scenario = "occupied" then
                             let! directory = occupyDirectoryAsync repositoryId original.Namespace.Value.Parent "new.txt"
@@ -1332,7 +1913,7 @@ module LibrarySynchronizationWindowsServerTests =
                     :> Task)
 
             if scenario = "compatible-edit" then
-                proxy.BeforeNextSubmit (fun () ->
+                proxy.BeforeNextSubmit(fun () ->
                     task {
                         File.WriteAllText(pathB, "compatible accepted content")
                         let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -1340,8 +1921,7 @@ module LibrarySynchronizationWindowsServerTests =
                     }
                     :> Task)
 
-            if scenario = "saved-source"
-               || scenario = "saved-target" then
+            if scenario = "saved-source" || scenario = "saved-target" then
                 proxy.AfterNextContentRead(fun () -> File.WriteAllText((if scenario = "saved-source" then pathA else targetA), "saved during rename"))
 
             let command =
@@ -1405,20 +1985,14 @@ module LibrarySynchronizationWindowsServerTests =
                 Is.True
             )
 
-            Assert.That(
-                selected.SourceObject.IsNone
-                && not selected.Uploaded,
-                Is.True
-            )
+            Assert.That(selected.SourceObject.IsNone && not selected.Uploaded, Is.True)
 
             if scenario = "lost" || scenario = "lost-rejection" then
                 Assert.That(first.ExitCode, Is.Not.Zero)
                 Assert.That(first.StandardOutput, Does.Contain("ambiguous"))
                 Assert.That(File.Exists(pathA), Is.True)
                 Assert.That(File.Exists(targetA), Is.False)
-            elif scenario = "saved-source"
-                 || scenario = "saved-target"
-                 || scenario = "canceled" then
+            elif scenario = "saved-source" || scenario = "saved-target" || scenario = "canceled" then
                 Assert.That(first.ExitCode, Is.Not.Zero)
                 Assert.That(first.StandardOutput, Does.Contain("acceptedButObstructed"))
 
@@ -1427,9 +2001,7 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(File.Exists(targetA), Is.False)
 
                     Assert.That(
-                        (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                            .Value
-                            .AppliedCursor,
+                        (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor,
                         Is.EqualTo(beforeState.AppliedCursor)
                     )
             elif rejected then
@@ -1443,9 +2015,7 @@ module LibrarySynchronizationWindowsServerTests =
                 |> Array.filter (fun operation -> operation.Rename)
 
             /// Reads one rename operation by its generated ID.
-            let renameOperation operationId =
-                renames ()
-                |> Array.find (fun operation -> operation.OperationId = operationId)
+            let renameOperation operationId = renames () |> Array.find (fun operation -> operation.OperationId = operationId)
 
             /// Proves a rejected rename withdrew: no filenames, items or cursor changed, and the operation retired with its receipt.
             let assertWithdrawn operationId =
@@ -1455,18 +2025,11 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId, Is.EqualTo<LibraryItemDto>([| original |]))
 
                 Assert.That(
-                    (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                        .Value
-                        .AppliedCursor,
+                    (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor,
                     Is.EqualTo(beforeState.AppliedCursor)
                 )
 
-                Assert.That(
-                    withdrawn.Terminal
-                    && withdrawn.Accepted.IsNone
-                    && not withdrawn.EchoPending,
-                    Is.True
-                )
+                Assert.That(withdrawn.Terminal && withdrawn.Accepted.IsNone && not withdrawn.EchoPending, Is.True)
 
                 Assert.That(withdrawn.Receipt.Value.ReasonCode.IsSome, Is.True)
 
@@ -1485,10 +2048,7 @@ module LibrarySynchronizationWindowsServerTests =
                 do! freeDirectoryAsync repositoryId obstruction.Value.Value
 
             /// Reads this copy's repository state, which a failed run leaves blocked.
-            let copyState () =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .State
+            let copyState () = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.State
 
             if rejected && scenario <> "lost-rejection" then
                 Assert.That(copyState (), Is.EqualTo("blocked"))
@@ -1568,8 +2128,7 @@ module LibrarySynchronizationWindowsServerTests =
                 let expected =
                     if scenario = "compatible-edit" then
                         "compatible accepted content"
-                    elif scenario = "saved-source"
-                         || scenario = "saved-target" then
+                    elif scenario = "saved-source" || scenario = "saved-target" then
                         "saved during rename"
                     else
                         "original nonempty bytes"
@@ -1593,32 +2152,18 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(a.ContentRevision, Is.EqualTo(original.ContentRevision))
                     Assert.That(proxy.ManifestUploadCount, Is.EqualTo(beforeUploads))
 
-                let writes =
-                    [|
-                        File.GetLastWriteTimeUtc(targetA)
-                        File.GetLastWriteTimeUtc(targetB)
-                    |]
+                let writes = [| File.GetLastWriteTimeUtc(targetA); File.GetLastWriteTimeUtc(targetB) |]
 
                 let submissions, uploads = proxy.SubmitRequestCount, proxy.ManifestUploadCount
                 let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress command
                 let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-                Assert.That(
-                    [|
-                        File.GetLastWriteTimeUtc(targetA)
-                        File.GetLastWriteTimeUtc(targetB)
-                    |],
-                    Is.EqualTo<DateTime>(writes)
-                )
+                Assert.That([| File.GetLastWriteTimeUtc(targetA); File.GetLastWriteTimeUtc(targetB) |], Is.EqualTo<DateTime>(writes))
 
                 Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissions))
                 Assert.That(proxy.ManifestUploadCount, Is.EqualTo(uploads))
 
-            Assert.That(
-                countWduCompletions copyA
-                + countWduCompletions copyB,
-                Is.Zero
-            )
+            Assert.That(countWduCompletions copyA + countWduCompletions copyB, Is.Zero)
         }
 
     /// Keeps a destination created before preparation as an obstruction, then resumes the same genuine acceptance after deliberate resolution.
@@ -1628,11 +2173,7 @@ module LibrarySynchronizationWindowsServerTests =
             if not (OperatingSystem.IsWindows()) then
                 Assert.Ignore("Windows filesystem contract.")
 
-            let! copyA, copyB, repositoryId, proxy =
-                enableCopiesAsync (
-                    "rename-unprepared-"
-                    + string cancelBeforePreparation
-                )
+            let! copyA, copyB, repositoryId, proxy = enableCopiesAsync ("rename-unprepared-" + string cancelBeforePreparation)
 
             use proxy = proxy
             let sourceA = Path.Combine(copyA, "Library", "ordinary.txt")
@@ -1648,15 +2189,7 @@ module LibrarySynchronizationWindowsServerTests =
             let uploads = proxy.ManifestUploadCount
             let submissions = proxy.SubmitRequestCount
 
-            let command =
-                [|
-                    "library"
-                    "rename"
-                    "Library/ordinary.txt"
-                    "new.txt"
-                    "--output"
-                    "Json"
-                |]
+            let command = [| "library"; "rename"; "Library/ordinary.txt"; "new.txt"; "--output"; "Json" |]
 
             let! first =
                 if cancelBeforePreparation then
@@ -1701,12 +2234,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(first.ExitCode, Is.Not.Zero)
             Assert.That(first.StandardOutput, Does.Contain("acceptedButObstructed"))
 
-            Assert.That(
-                accepted.Accepted.IsSome
-                && accepted.Receipt.IsSome
-                && not accepted.Prepared,
-                Is.True
-            )
+            Assert.That(accepted.Accepted.IsSome && accepted.Receipt.IsSome && not accepted.Prepared, Is.True)
 
             Assert.That(accepted.RequestJson.IsSome, Is.True)
 
@@ -1767,22 +2295,12 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(itemA.ItemId, Is.EqualTo(originalItems[0].ItemId))
             Assert.That(itemA.ContentRevision, Is.EqualTo(originalItems[0].ContentRevision))
 
-            let writes =
-                [|
-                    File.GetLastWriteTimeUtc(targetA)
-                    File.GetLastWriteTimeUtc(targetB)
-                |]
+            let writes = [| File.GetLastWriteTimeUtc(targetA); File.GetLastWriteTimeUtc(targetB) |]
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress command
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                [|
-                    File.GetLastWriteTimeUtc(targetA)
-                    File.GetLastWriteTimeUtc(targetB)
-                |],
-                Is.EqualTo<DateTime>(writes)
-            )
+            Assert.That([| File.GetLastWriteTimeUtc(targetA); File.GetLastWriteTimeUtc(targetB) |], Is.EqualTo<DateTime>(writes))
 
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(uploads))
             Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissions + 1))
@@ -1813,10 +2331,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let selected = Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
 
-            let selectedCursor =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .AppliedCursor
+            let selectedCursor = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor
 
             Assert.That(selected.Length, Is.EqualTo(4))
             let mutable installedSelectionObserved = false
@@ -1824,14 +2339,14 @@ module LibrarySynchronizationWindowsServerTests =
             let mutable uploadsAfterEdit = 0
             proxy.UseSingleItemBootstrapPages()
 
-            proxy.AfterNextBootstrap (fun () ->
+            proxy.AfterNextBootstrap(fun () ->
                 task {
                     File.WriteAllText(pathA, "later accepted bytes after baseline selection")
                     let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
                     submissionsAfterEdit <- proxy.SubmitRequestCount
                     uploadsAfterEdit <- proxy.ManifestUploadCount
 
-                    proxy.BeforeNextChangesGet (fun () ->
+                    proxy.BeforeNextChangesGet(fun () ->
                         Assert.That(File.ReadAllText(pathB), Is.EqualTo("selected retained baseline bytes"))
 
                         let installed =
@@ -1840,19 +2355,14 @@ module LibrarySynchronizationWindowsServerTests =
 
                         Assert.That(installed, Is.EqualTo(box (selected |> Array.sortBy (fun item -> item.ItemId))))
 
-                        let state =
-                            (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                                .Value
+                        let state = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
                         Assert.That(state.AppliedCursor, Is.EqualTo(selectedCursor))
                         Assert.That(state.Baseline.Value.Applied, Is.True)
 
                         Assert.That(
                             Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
-                            |> Array.forall (fun op ->
-                                op.Direction = "baseline"
-                                && op.Terminal
-                                && op.Accepted.IsNone),
+                            |> Array.forall (fun op -> op.Direction = "baseline" && op.Terminal && op.Accepted.IsNone),
                             Is.True
                         )
 
@@ -1880,13 +2390,9 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submissionsAfterEdit))
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(uploadsAfterEdit))
 
-            let stateA =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
+            let stateA = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value
 
-            let stateB =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let stateB = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             Assert.That(stateB.AppliedCursor, Is.EqualTo(stateA.AppliedCursor))
             Assert.That(stateB.Baseline.IsNone, Is.True)
@@ -1944,12 +2450,7 @@ module LibrarySynchronizationWindowsServerTests =
                 Is.EqualTo(original)
             )
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(before.Value.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor, Is.EqualTo(before.Value.AppliedCursor))
 
             Assert.That(proxy.SubmitRequestCount, Is.EqualTo(submitted))
             File.WriteAllText(pathA, "positive after zero")
@@ -1978,12 +2479,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(retained.RequestJson, Is.EqualTo(pending.RequestJson))
             Assert.That(retained.Accepted.IsSome, Is.True)
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(before.Value.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor, Is.EqualTo(before.Value.AppliedCursor))
 
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(2))
             File.WriteAllText(pathA, "positive after zero")
@@ -2001,9 +2497,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(2))
 
-            let completed =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
+            let completed = (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value
 
             File.WriteAllText(pathA, "publication source")
             proxy.AfterNextManifestUpload(fun () -> File.WriteAllText(pathA, "distinct later positive"))
@@ -2036,17 +2530,11 @@ module LibrarySynchronizationWindowsServerTests =
                 Is.EqualTo<byte>(System.Text.Encoding.UTF8.GetBytes("distinct later positive"))
             )
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(completed.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor, Is.EqualTo(completed.AppliedCursor))
 
             File.WriteAllBytes(pathA, [||])
 
-            localSql copyA "DROP TRIGGER fail_zero_checkpoint;"
-            |> ignore
+            localSql copyA "DROP TRIGGER fail_zero_checkpoint;" |> ignore
 
             let! zeroAfterPublication = runGraceAsync copyA proxy.BaseAddress (syncCommand "run")
             Assert.That(zeroAfterPublication.ExitCode, Is.Not.EqualTo(0))
@@ -2062,12 +2550,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(afterZero[1].OperationId, Is.EqualTo(prepared[1].OperationId))
             Assert.That(afterZero[1].SourceObject, Is.EqualTo(prepared[1].SourceObject))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(completed.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyA) repositoryId).Value.AppliedCursor, Is.EqualTo(completed.AppliedCursor))
 
             File.WriteAllText(pathA, "publication source")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
@@ -2100,9 +2583,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            let before =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let before = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             let original =
                 Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
@@ -2123,22 +2604,12 @@ module LibrarySynchronizationWindowsServerTests =
             let! failed = runGraceAsync copyB proxy.BaseAddress (syncCommand "resume")
             Assert.That(failed.ExitCode, Is.Not.EqualTo(0))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
-                    .Paused,
-                Is.False
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.Paused, Is.False)
 
             Assert.That(File.Exists(protectedPath), Is.True)
             Assert.That(FileInfo(protectedPath).Length, Is.Zero)
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(before.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.AppliedCursor, Is.EqualTo(before.AppliedCursor))
 
             Assert.That(
                 Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
@@ -2185,9 +2656,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            let before =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let before = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             let original =
                 Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
@@ -2199,25 +2668,17 @@ module LibrarySynchronizationWindowsServerTests =
             proxy.AfterNextContentRead(fun () -> held <- Some(new FileStream(pathB, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            held
-            |> Option.iter (fun stream -> stream.Dispose())
+            held |> Option.iter (fun stream -> stream.Dispose())
 
             Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
             Assert.That(File.ReadAllText(renamed), Is.EqualTo("X"))
             Assert.That(File.ReadAllText(pathB), Is.EqualTo("Z1"))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(before.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.AppliedCursor, Is.EqualTo(before.AppliedCursor))
 
             let first =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
-                |> Array.find (fun operation ->
-                    operation.Direction = "local"
-                    && not operation.Terminal)
+                |> Array.find (fun operation -> operation.Direction = "local" && not operation.Terminal)
 
             Assert.That(first.Accepted.IsSome, Is.True)
             Assert.That(first.Accepted.Value.Item.ItemId, Is.EqualTo(original.ItemId))
@@ -2258,8 +2719,7 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                 |> Array.filter (fun operation ->
                     operation.Direction = "local"
-                    && operation.SourcePath
-                       <> "Library/capture-control.txt")
+                    && operation.SourcePath <> "Library/capture-control.txt")
 
             Assert.That(local.Length, Is.EqualTo(2))
 
@@ -2267,12 +2727,7 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                 |> Array.find (fun operation -> operation.SourcePath = "Library/capture-control.txt")
 
-            Assert.That(
-                control.Terminal
-                && control.Uploaded
-                && control.Accepted.IsSome,
-                Is.True
-            )
+            Assert.That(control.Terminal && control.Uploaded && control.Accepted.IsSome, Is.True)
 
             Assert.That(control.Accepted.Value.ChangeKind, Is.EqualTo(ChangeKind.CreateFile))
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo(uploadsBeforeCapture + 2))
@@ -2294,19 +2749,10 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(
                 Directory.GetFiles(Path.Combine(copyB, "Library")),
-                Is.EquivalentTo(
-                    [|
-                        renamed
-                        Path.Combine(copyB, "Library", "capture-control.txt")
-                    |]
-                )
+                Is.EquivalentTo([| renamed; Path.Combine(copyB, "Library", "capture-control.txt") |])
             )
 
-            Assert.That(
-                local
-                |> Array.forall (fun operation -> operation.Terminal),
-                Is.True
-            )
+            Assert.That(local |> Array.forall (fun operation -> operation.Terminal), Is.True)
 
             Assert.That(
                 (Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
@@ -2323,7 +2769,7 @@ module LibrarySynchronizationWindowsServerTests =
             |> Array.find (fun item -> item.ItemId = itemId)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(item.Tombstone.IsNone, Is.True, $"{copy}: the item is still deleted.")
                 Assert.That(item.Namespace.Value.Name, Is.EqualTo(name), copy)
                 Assert.That(File.ReadAllText(Path.Combine(copy, "Library", name)), Is.EqualTo(text), copy)
@@ -2392,15 +2838,7 @@ module LibrarySynchronizationWindowsServerTests =
                 if nameTaken then
                     Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "source.txt")), Is.EqualTo("created at the freed name"), copy)
                 else
-                    Assert.That(
-                        Directory
-                            .GetFiles(
-                                Path.Combine(copy, "Library")
-                            )
-                            .Length,
-                        Is.EqualTo(1),
-                        copy
-                    )
+                    Assert.That(Directory.GetFiles(Path.Combine(copy, "Library")).Length, Is.EqualTo(1), copy)
 
             for copy in [ copyA; copyB ] do
                 let! status = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "status")
@@ -2434,13 +2872,12 @@ module LibrarySynchronizationWindowsServerTests =
             // back, so what the delete itself did can be read here.
             let beforeRestore = ref None
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 let deleteOnB =
                     Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                     |> Array.find (fun operation ->
                         operation.Direction = "remote"
-                        && operation.Accepted
-                           |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
+                        && operation.Accepted |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
 
                 let item =
                     Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
@@ -2455,7 +2892,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             // B completed the delete and kept the file, so it left no removal for Watch to treat as its own echo.
             match beforeRestore.Value with
-            | Some (deleteOnB, tombstoned, bytes) ->
+            | Some(deleteOnB, tombstoned, bytes) ->
                 Assert.That(deleteOnB.Terminal, Is.True)
                 Assert.That(deleteOnB.EchoPending, Is.False)
                 Assert.That(tombstoned, Is.True)
@@ -2500,9 +2937,7 @@ module LibrarySynchronizationWindowsServerTests =
         let rec chain (child: LibraryItemDto) acc =
             match child.Namespace.Value.Parent.ItemId with
             | Some parentId ->
-                let parent =
-                    items
-                    |> Array.find (fun candidate -> candidate.ItemId = parentId)
+                let parent = items |> Array.find (fun candidate -> candidate.ItemId = parentId)
 
                 chain parent (parent :: acc)
             | None -> acc
@@ -2513,27 +2948,18 @@ module LibrarySynchronizationWindowsServerTests =
     /// top down, and the file, after another copy deleted the file and then each folder, deepest first, over HTTP.
     let private deleteFileAndFoldersAsync (repositoryId: Guid) copyA copyB proxy (depth: int) =
         task {
-            let folders =
-                [ 1..depth ]
-                |> List.map (fun level -> $"F{level}")
+            let folders = [ 1..depth ] |> List.map (fun level -> $"F{level}")
 
-            let pathA =
-                Path.Combine(
-                    copyA :: "Library" :: folders @ [ "notes.txt" ]
-                    |> List.toArray
-                )
+            let pathA = Path.Combine(copyA :: "Library" :: folders @ [ "notes.txt" ] |> List.toArray)
 
-            Directory.CreateDirectory(Path.GetDirectoryName(pathA))
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName(pathA)) |> ignore
 
             File.WriteAllText(pathA, "X")
             let! _ = requireGraceSuccessAsync copyA (proxy: AuthenticatedProxy).BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-            let file =
-                items
-                |> Array.find (fun item -> item.ItemKind = ItemKind.File)
+            let file = items |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
             let folderItems = foldersAbove items file
             Assert.That(folderItems.Length, Is.EqualTo depth)
@@ -2542,13 +2968,7 @@ module LibrarySynchronizationWindowsServerTests =
             for folder in Array.rev folderItems do
                 do! deleteOverHttpAsync repositoryId folder
 
-            return
-                folderItems,
-                file,
-                Path.Combine(
-                    copyB :: "Library" :: folders @ [ "notes.txt" ]
-                    |> List.toArray
-                )
+            return folderItems, file, Path.Combine(copyB :: "Library" :: folders @ [ "notes.txt" ] |> List.toArray)
         }
 
     /// #1144: on one copy, every folder on the file's path and the file itself are live with their original item IDs,
@@ -2556,23 +2976,14 @@ module LibrarySynchronizationWindowsServerTests =
     let private requireRestoredInFolders copy (repositoryId: Guid) (folders: LibraryItemDto array) (file: LibraryItemDto) (text: string) =
         let items = Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
 
-        let find (itemId: Guid) =
-            items
-            |> Array.find (fun item -> item.ItemId = itemId)
+        let find (itemId: Guid) = items |> Array.find (fun item -> item.ItemId = itemId)
 
-        let names =
-            folders
-            |> Array.map (fun folder -> folder.Namespace.Value.Name)
-            |> Array.toList
+        let names = folders |> Array.map (fun folder -> folder.Namespace.Value.Name) |> Array.toList
 
-        let path =
-            Path.Combine(
-                copy :: "Library" :: names @ [ "notes.txt" ]
-                |> List.toArray
-            )
+        let path = Path.Combine(copy :: "Library" :: names @ [ "notes.txt" ] |> List.toArray)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 for folder in folders do
                     let local = find folder.ItemId
                     Assert.That(local.Tombstone.IsNone, Is.True, $"{copy}: folder {folder.Namespace.Value.Name} is still deleted.")
@@ -2633,21 +3044,16 @@ module LibrarySynchronizationWindowsServerTests =
             // B's save reaches the server only after B has applied both deletes, and before anything brings them back.
             let beforeRestore = ref None
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 let deletes =
                     Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                     |> Array.filter (fun operation ->
                         operation.Direction = "remote"
-                        && operation.Accepted
-                           |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
+                        && operation.Accepted |> Option.exists (fun change -> change.Item.Tombstone.IsSome))
 
                 let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-                let deleted (itemId: Guid) =
-                    (items
-                     |> Array.find (fun item -> item.ItemId = itemId))
-                        .Tombstone
-                        .IsSome
+                let deleted (itemId: Guid) = (items |> Array.find (fun item -> item.ItemId = itemId)).Tombstone.IsSome
 
                 let bytes = if File.Exists(pathB) then Some(File.ReadAllText(pathB)) else None
                 beforeRestore.Value <- Some(deletes, deleted folder.ItemId && deleted file.ItemId, bytes)
@@ -2656,20 +3062,12 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
             match beforeRestore.Value with
-            | Some (deletes, bothDeleted, bytes) ->
+            | Some(deletes, bothDeleted, bytes) ->
                 Assert.That(deletes.Length, Is.EqualTo 2, "B applied the file's delete and the folder's delete.")
 
-                Assert.That(
-                    deletes
-                    |> Array.forall (fun operation -> operation.Terminal),
-                    Is.True
-                )
+                Assert.That(deletes |> Array.forall (fun operation -> operation.Terminal), Is.True)
 
-                Assert.That(
-                    deletes
-                    |> Array.exists (fun operation -> operation.EchoPending),
-                    Is.False
-                )
+                Assert.That(deletes |> Array.exists (fun operation -> operation.EchoPending), Is.False)
 
                 Assert.That(bothDeleted, Is.True)
                 Assert.That(bytes, Is.EqualTo(Some "saved as the deletes arrived"))
@@ -2699,21 +3097,16 @@ module LibrarySynchronizationWindowsServerTests =
             let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync ("folder-renamed-" + scenario)
             use proxy = createdProxy
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts")) |> ignore
 
             File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "notes.txt"), "X")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-            let file =
-                items
-                |> Array.find (fun item -> item.ItemKind = ItemKind.File)
+            let file = items |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
-            let folder =
-                items
-                |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
+            let folder = items |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
 
             /// Renames the folder over HTTP, as another copy or a tool would.
             let renameFolder () =
@@ -2756,9 +3149,7 @@ module LibrarySynchronizationWindowsServerTests =
                     // Deleted over HTTP, as another copy or a tool would.
                     let replacementItem =
                         Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
-                        |> Array.find (fun item ->
-                            item.ItemKind = ItemKind.File
-                            && item.ItemId <> file.ItemId)
+                        |> Array.find (fun item -> item.ItemKind = ItemKind.File && item.ItemId <> file.ItemId)
 
                     let! _ = changeNamespaceAsync repositoryId replacementItem true
                     ()
@@ -2779,14 +3170,11 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That(
                     (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
                      |> Array.find (fun item -> item.ItemId = folder.ItemId))
-                        .Namespace
-                        .Value
-                        .Name,
+                        .Namespace.Value.Name,
                     Is.EqualTo("Drafts")
                 )
 
-                localSql copyB "DROP TRIGGER fail_folder_completion;"
-                |> ignore
+                localSql copyB "DROP TRIGGER fail_folder_completion;" |> ignore
 
             if replacementDeleted then
                 // B's save lands later at the same path and retires earlier echoes there, so stop before it completes
@@ -2804,15 +3192,12 @@ module LibrarySynchronizationWindowsServerTests =
                     |> Array.find (fun operation ->
                         operation.Direction = "remote"
                         && operation.Accepted
-                           |> Option.exists (fun change ->
-                               change.Item.Tombstone.IsSome
-                               && change.Item.ItemId <> file.ItemId))
+                           |> Option.exists (fun change -> change.Item.Tombstone.IsSome && change.Item.ItemId <> file.ItemId))
 
                 Assert.That(removal.Terminal, Is.True)
                 Assert.That(removal.EchoPending, Is.True, "B removed the replacement, so Watch should see that removal as its own.")
 
-                localSql copyB "DROP TRIGGER fail_restore_completion;"
-                |> ignore
+                localSql copyB "DROP TRIGGER fail_restore_completion;" |> ignore
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
@@ -2837,7 +3222,7 @@ module LibrarySynchronizationWindowsServerTests =
                     |> Array.find (fun item -> item.ItemId = file.ItemId)
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(restored.Tombstone.IsNone, Is.True, copy)
                         Assert.That(restored.Namespace.Value.Name, Is.EqualTo(name), copy)
                         Assert.That(File.ReadAllText(Path.Combine(copy, "Library", "Archive", name)), Is.EqualTo("saved on B"), copy)
@@ -2848,13 +3233,7 @@ module LibrarySynchronizationWindowsServerTests =
                         Assert.That(Directory.Exists(Path.Combine(copy, "Library", "Drafts")), Is.False, copy)
 
                         Assert.That(
-                            Directory
-                                .GetFiles(
-                                    Path.Combine(copy, "Library"),
-                                    "*",
-                                    SearchOption.AllDirectories
-                                )
-                                .Length,
+                            Directory.GetFiles(Path.Combine(copy, "Library"), "*", SearchOption.AllDirectories).Length,
                             Is.EqualTo(if replaced then 2 else 1),
                             copy
                         )
@@ -2895,8 +3274,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             use proxy = createdProxy
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts")) |> ignore
 
             File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "notes.txt"), "X")
             File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "other.txt"), "the file A put at notes.txt")
@@ -2904,37 +3282,17 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-            let named name =
-                items
-                |> Array.find (fun item -> item.Namespace.Value.Name = name)
+            let named name = items |> Array.find (fun item -> item.Namespace.Value.Name = name)
 
             let notes, other, folder = named "notes.txt", named "other.txt", named "Drafts"
-
-            /// Renames one item over HTTP, as another copy or a tool would.
-            let renameAsync (item: LibraryItemDto) (name: string) =
-                task {
-                    let request = Parameters.Library.SubmitLibraryChangeParameters()
-                    request.OwnerId <- ownerId
-                    request.OrganizationId <- organizationId
-                    request.RepositoryId <- repositoryId.ToString("D")
-                    request.OperationId <- Guid.NewGuid()
-                    request.ChangeKind <- ChangeKind.Rename
-                    request.ItemKind <- item.ItemKind
-                    request.ItemId <- Nullable item.ItemId
-                    request.NamespacePrecondition <- Some { ItemId = item.ItemId; ExpectedNamespaceVersion = item.Namespace.Value.NamespaceVersion }
-                    request.DestinationName <- name
-                    request.CorrelationId <- generateCorrelationId ()
-                    use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent request)
-                    let! receipt = requireReturnValueAsync<LibraryOperationReceiptDto> response
-                    Assert.That(receipt.Change.IsSome, Is.True, serialize receipt)
-                }
 
             let! _ = changeNamespaceAsync repositoryId notes true
             File.WriteAllText(Path.Combine(copyB, "Library", "Drafts", "notes.txt"), "saved on B")
 
-            if folderRenamed then do! renameAsync folder "Archive"
+            if folderRenamed then
+                do! renameOverHttpAsync repositoryId folder "Archive"
 
-            do! renameAsync other "notes.txt"
+            do! renameOverHttpAsync repositoryId other "notes.txt"
             let folderName = if folderRenamed then "Archive" else "Drafts"
             let keptB = Path.Combine(copyB, "Library", folderName, "notes.txt")
 
@@ -2944,8 +3302,7 @@ module LibrarySynchronizationWindowsServerTests =
             proxy.AfterNextContentRead(fun () -> held <- Some(new FileStream(keptB, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            held
-            |> Option.iter (fun stream -> stream.Dispose())
+            held |> Option.iter (fun stream -> stream.Dispose())
 
             Assert.That(held.IsSome, Is.True, "B never read the arriving file's content.")
             Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0), interrupted.StandardOutput)
@@ -2958,8 +3315,7 @@ module LibrarySynchronizationWindowsServerTests =
                     && operation.Accepted
                        |> Option.exists (fun change ->
                            change.Item.ItemId = other.ItemId
-                           && change.Item.Namespace
-                              |> Option.exists (fun ns -> ns.Name = "notes.txt")))
+                           && change.Item.Namespace |> Option.exists (fun ns -> ns.Name = "notes.txt")))
 
             Assert.That(arriving.Prepared && not arriving.Terminal, Is.True, "B's run didn't stop between preparing and writing the arriving file.")
 
@@ -2988,7 +3344,7 @@ module LibrarySynchronizationWindowsServerTests =
             // The bug's signature: B captured its kept save again, as an edit of the arriving file. These are checked
             // together with the bytes on both copies, so a red run shows every effect of the bug in one report.
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
                         localOnB
                         |> Array.exists (fun operation ->
@@ -3019,35 +3375,21 @@ module LibrarySynchronizationWindowsServerTests =
             for copy in [ copyA; copyB ] do
                 let current = Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
 
-                let restored =
-                    current
-                    |> Array.find (fun item -> item.ItemId = notes.ItemId)
+                let restored = current |> Array.find (fun item -> item.ItemId = notes.ItemId)
 
-                let arrived =
-                    current
-                    |> Array.find (fun item -> item.ItemId = other.ItemId)
+                let arrived = current |> Array.find (fun item -> item.ItemId = other.ItemId)
 
                 let library = Path.Combine(copy, "Library", folderName)
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(arrived.Namespace.Value.Name, Is.EqualTo("notes.txt"), copy)
                         Assert.That(File.ReadAllText(Path.Combine(library, "notes.txt")), Is.EqualTo("the file A put at notes.txt"), copy)
                         Assert.That(restored.Tombstone.IsNone, Is.True, copy)
                         Assert.That(restored.Namespace.Value.Name, Is.EqualTo(conflict), copy)
                         Assert.That(File.ReadAllText(Path.Combine(library, conflict)), Is.EqualTo("saved on B"), copy)
 
-                        Assert.That(
-                            Directory
-                                .GetFiles(
-                                    Path.Combine(copy, "Library"),
-                                    "*",
-                                    SearchOption.AllDirectories
-                                )
-                                .Length,
-                            Is.EqualTo(2),
-                            copy
-                        )
+                        Assert.That(Directory.GetFiles(Path.Combine(copy, "Library"), "*", SearchOption.AllDirectories).Length, Is.EqualTo(2), copy)
 
                         Assert.That(
                             Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
@@ -3074,11 +3416,9 @@ module LibrarySynchronizationWindowsServerTests =
             let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync ("moved-save-later-" + scenario)
             use proxy = createdProxy
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Drafts")) |> ignore
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Other"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "Other")) |> ignore
 
             File.WriteAllText(Path.Combine(copyA, "Library", "Drafts", "notes.txt"), "X")
             File.WriteAllText(Path.Combine(copyA, "Library", "Other", "keep.txt"), "keeps Other on disk")
@@ -3086,9 +3426,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-            let named name =
-                items
-                |> Array.find (fun item -> item.Namespace.Value.Name = name)
+            let named name = items |> Array.find (fun item -> item.Namespace.Value.Name = name)
 
             let notes, drafts, other = named "notes.txt", named "Drafts", named "Other"
 
@@ -3146,7 +3484,7 @@ module LibrarySynchronizationWindowsServerTests =
                     |> Array.find (fun item -> item.ItemId = notes.ItemId)
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(current.Tombstone.IsNone, Is.True, copy)
                         Assert.That(current.Namespace.Value.Name, Is.EqualTo(name), copy)
                         Assert.That(File.ReadAllText(Path.Combine(copy, "Library", folder, name)), Is.EqualTo("saved on B"), copy)
@@ -3158,24 +3496,12 @@ module LibrarySynchronizationWindowsServerTests =
                                 if moved then
                                     Array.empty<string>
                                 else
-                                    [|
-                                        Path.Combine(copy, "Library", "Archive", "plan.txt")
-                                    |]
+                                    [| Path.Combine(copy, "Library", "Archive", "plan.txt") |]
                             ),
                             copy
                         )
 
-                        Assert.That(
-                            Directory
-                                .GetFiles(
-                                    Path.Combine(copy, "Library"),
-                                    "*",
-                                    SearchOption.AllDirectories
-                                )
-                                .Length,
-                            Is.EqualTo(2),
-                            copy
-                        )
+                        Assert.That(Directory.GetFiles(Path.Combine(copy, "Library"), "*", SearchOption.AllDirectories).Length, Is.EqualTo(2), copy)
 
                         Assert.That(
                             Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
@@ -3214,36 +3540,21 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            let original =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let original = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             proxy.UseSingleChangePages()
             proxy.InjectEmptyVisibilityPage()
             let! emptyOutput = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             use emptyStatus = System.Text.Json.JsonDocument.Parse(emptyOutput)
 
-            Assert.That(
-                emptyStatus
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("State")
-                    .GetString(),
-                Is.EqualTo("catchingUp")
-            )
+            Assert.That(emptyStatus.RootElement.GetProperty("ReturnValue").GetProperty("State").GetString(), Is.EqualTo("catchingUp"))
 
-            let gap =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let gap = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             Assert.That(gap.AppliedCursor, Is.EqualTo(original.AppliedCursor))
             Assert.That(proxy.RequestedCursors |> Array.last, Is.EqualTo(original.AppliedCursor))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId)
-                    .Length,
-                Is.Zero
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId).Length, Is.Zero)
 
             localSql
                 copyB
@@ -3253,9 +3564,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
             Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
 
-            let partial =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let partial = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             let completed = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
             Assert.That(completed.Length, Is.EqualTo(1))
@@ -3263,15 +3572,12 @@ module LibrarySynchronizationWindowsServerTests =
             // The interrupted run asked for its second page from the cursor of the change it had just applied.
             Assert.That(proxy.RequestedCursors |> Array.last, Is.EqualTo(partial.AppliedCursor))
 
-            localSql copyB "DROP TRIGGER fail_second_library_completion;"
-            |> ignore
+            localSql copyB "DROP TRIGGER fail_second_library_completion;" |> ignore
 
             let requestsBeforeResume = proxy.RequestedCursors.Length
             let! output = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            let resumed =
-                proxy.RequestedCursors
-                |> Array.skip requestsBeforeResume
+            let resumed = proxy.RequestedCursors |> Array.skip requestsBeforeResume
 
             // The resumed run starts at the partial cursor and moves forward one page at a time, never asking for a page twice.
             Assert.That(resumed |> Array.head, Is.EqualTo(partial.AppliedCursor))
@@ -3279,38 +3585,19 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(resumed.Length, Is.EqualTo(2), "One request for each of the two remaining one-change pages.")
             use status = System.Text.Json.JsonDocument.Parse(output)
 
-            Assert.That(
-                status
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("State")
-                    .GetString(),
-                Is.EqualTo("current")
-            )
+            Assert.That(status.RootElement.GetProperty("ReturnValue").GetProperty("State").GetString(), Is.EqualTo("current"))
 
-            Assert.That(
-                proxy.RequestedCursors
-                |> Array.contains partial.AppliedCursor,
-                Is.True
-            )
+            Assert.That(proxy.RequestedCursors |> Array.contains partial.AppliedCursor, Is.True)
 
             for name in [ "one"; "two"; "three" ] do
                 Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", name)), Is.EqualTo($"exact {name} bytes"))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId)
-                    .Length,
-                Is.EqualTo(3)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId).Length, Is.EqualTo(3))
 
             let operations = Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
             Assert.That(operations.Length, Is.EqualTo(3))
 
-            Assert.That(
-                operations
-                |> Array.forall (fun operation -> operation.Terminal),
-                Is.True
-            )
+            Assert.That(operations |> Array.forall (fun operation -> operation.Terminal), Is.True)
 
             Assert.That(countWduCompletions copyB, Is.Zero)
         }
@@ -3333,26 +3620,18 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "enable")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "enable")
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Library", "before"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Library", "before")) |> ignore
 
             File.WriteAllText(Path.Combine(copyA, "Library", "before", "child.txt"), "child original bytes")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-            let directory =
-                items
-                |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
+            let directory = items |> Array.find (fun item -> item.ItemKind = ItemKind.Directory)
 
-            let child =
-                items
-                |> Array.find (fun item -> item.ItemKind = ItemKind.File)
+            let child = items |> Array.find (fun item -> item.ItemKind = ItemKind.File)
 
-            let catalog =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
-                    .Catalog
+            let catalog = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.Catalog
 
             let rename = Parameters.Library.SubmitLibraryChangeParameters()
             rename.OwnerId <- ownerId
@@ -3380,8 +3659,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(File.ReadAllText(moved), Is.EqualTo("child original bytes"))
             let written = File.GetLastWriteTimeUtc(moved)
 
-            localSql copyB "DROP TRIGGER fail_directory_completion;"
-            |> ignore
+            localSql copyB "DROP TRIGGER fail_directory_completion;" |> ignore
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
@@ -3422,9 +3700,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            let before =
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
+            let before = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value
 
             let originalItems = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
             let original = originalItems[0]
@@ -3435,12 +3711,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(interrupted.ExitCode, Is.Not.EqualTo(0))
             Assert.That(File.ReadAllText(pathB), Is.EqualTo("save after remote preparation"))
 
-            Assert.That(
-                (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                    .Value
-                    .AppliedCursor,
-                Is.EqualTo(before.AppliedCursor)
-            )
+            Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.AppliedCursor, Is.EqualTo(before.AppliedCursor))
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
@@ -3483,30 +3754,14 @@ module LibrarySynchronizationWindowsServerTests =
             configureWorkingCopy copyA repositoryId proxy.BaseAddress
             configureWorkingCopy copyB repositoryId proxy.BaseAddress
 
-            let command verb =
-                [|
-                    "library"
-                    "sync"
-                    verb
-                    "--output"
-                    "Json"
-                |]
+            let command verb = [| "library"; "sync"; verb; "--output"; "Json" |]
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (command "enable")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (command "enable")
             let pathA = Path.Combine(copyA, "Library", "ordinary.txt")
             let pathB = Path.Combine(copyB, "Library", "ordinary.txt")
 
-            let firstBytes =
-                [|
-                    0uy
-                    1uy
-                    2uy
-                    127uy
-                    128uy
-                    254uy
-                    255uy
-                |]
+            let firstBytes = [| 0uy; 1uy; 2uy; 127uy; 128uy; 254uy; 255uy |]
 
             File.WriteAllBytes(pathA, firstBytes)
             proxy.DropNextAcceptedSubmitResponse()
@@ -3524,52 +3779,28 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! incompleteB = runGraceAsync copyB proxy.BaseAddress (command "run")
 
-            Assert.That(
-                incompleteB.ExitCode,
-                Is.Not.EqualTo(0),
-                incompleteB.StandardOutput
-                + incompleteB.StandardError
-            )
+            Assert.That(incompleteB.ExitCode, Is.Not.EqualTo(0), incompleteB.StandardOutput + incompleteB.StandardError)
 
-            Assert.That(
-                File
-                    .ReadAllBytes(pathB)
-                    .AsSpan()
-                    .SequenceEqual(firstBytes),
-                Is.True
-            )
+            Assert.That(File.ReadAllBytes(pathB).AsSpan().SequenceEqual(firstBytes), Is.True)
 
             let publishedAt = File.GetLastWriteTimeUtc(pathB)
             Assert.That(localSql copyB "SELECT applied_cursor FROM library_repository_state;" :?> string, Is.EqualTo(beforeCursor))
             Assert.That(Convert.ToInt32(localSql copyB "SELECT COUNT(*) FROM library_items;"), Is.Zero)
             Assert.That(Convert.ToInt32(localSql copyB "SELECT COUNT(*) FROM library_operations WHERE terminal=1;"), Is.Zero)
 
-            localSql copyB "DROP TRIGGER fail_library_completion;"
-            |> ignore
+            localSql copyB "DROP TRIGGER fail_library_completion;" |> ignore
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (command "run")
             Assert.That(File.GetLastWriteTimeUtc(pathB), Is.EqualTo(publishedAt))
 
-            Assert.That(
-                File
-                    .ReadAllBytes(pathB)
-                    .AsSpan()
-                    .SequenceEqual(firstBytes),
-                Is.True
-            )
+            Assert.That(File.ReadAllBytes(pathB).AsSpan().SequenceEqual(firstBytes), Is.True)
 
             let editedBytes = [| 255uy; 0uy; 67uy; 19uy; 202uy |]
             File.WriteAllBytes(pathB, editedBytes)
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (command "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (command "run")
 
-            Assert.That(
-                File
-                    .ReadAllBytes(pathA)
-                    .AsSpan()
-                    .SequenceEqual(editedBytes),
-                Is.True
-            )
+            Assert.That(File.ReadAllBytes(pathA).AsSpan().SequenceEqual(editedBytes), Is.True)
 
             let writeA = File.GetLastWriteTimeUtc(pathA)
             let writeB = File.GetLastWriteTimeUtc(pathB)
@@ -3579,23 +3810,9 @@ module LibrarySynchronizationWindowsServerTests =
             use statusA = System.Text.Json.JsonDocument.Parse(restartedA)
             use statusB = System.Text.Json.JsonDocument.Parse(restartedB)
 
-            Assert.That(
-                statusA
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("State")
-                    .GetString(),
-                Is.EqualTo("current")
-            )
+            Assert.That(statusA.RootElement.GetProperty("ReturnValue").GetProperty("State").GetString(), Is.EqualTo("current"))
 
-            Assert.That(
-                statusB
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("State")
-                    .GetString(),
-                Is.EqualTo("current")
-            )
+            Assert.That(statusB.RootElement.GetProperty("ReturnValue").GetProperty("State").GetString(), Is.EqualTo("current"))
 
             Assert.That(File.GetLastWriteTimeUtc(pathA), Is.EqualTo(writeA))
             Assert.That(File.GetLastWriteTimeUtc(pathB), Is.EqualTo(writeB))
@@ -3636,14 +3853,7 @@ module LibrarySynchronizationWindowsServerTests =
             configureWorkingCopy copyA repositoryId proxy.BaseAddress
             configureWorkingCopy copyB repositoryId proxy.BaseAddress
 
-            let command verb =
-                [|
-                    "library"
-                    "sync"
-                    verb
-                    "--output"
-                    "Json"
-                |]
+            let command verb = [| "library"; "sync"; verb; "--output"; "Json" |]
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (command "enable")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (command "enable")
@@ -3672,29 +3882,17 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(successor.ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
             Assert.That(successor.ItemId.Value, Is.EqualTo(created[0].Accepted.Value.Item.ItemId))
 
-            Assert.That(
-                successor.ContentPrecondition.Value.ExpectedContentRevision,
-                Is.EqualTo(
-                    created[0]
-                        .Accepted
-                        .Value
-                        .Item
-                        .ContentRevision
-                        .Value
-                )
-            )
+            Assert.That(successor.ContentPrecondition.Value.ExpectedContentRevision, Is.EqualTo(created[0].Accepted.Value.Item.ContentRevision.Value))
 
             File.WriteAllText(pathA, "Alice saved against her materialized base")
             File.WriteAllText(pathB, "Bob accepted before Alice uploaded")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (command "run")
             let mutable occupiedName = ""
 
-            proxy.AfterNextManifestUpload (fun () ->
+            proxy.AfterNextManifestUpload(fun () ->
                 let saved =
                     Grace.CLI.LibraryLocalState.readOperations dbA repositoryId
-                    |> Array.find (fun operation ->
-                        operation.Direction = "local"
-                        && not operation.Terminal)
+                    |> Array.find (fun operation -> operation.Direction = "local" && not operation.Terminal)
 
                 occupiedName <- Grace.Shared.Validation.Library.conflictName "Library" "saved.txt" saved.OperationId 0
 
@@ -3740,12 +3938,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(revisions |> Seq.distinct |> Seq.length, Is.EqualTo(3))
             let all = Grace.CLI.LibraryLocalState.readOperations dbA repositoryId
 
-            Assert.That(
-                all
-                |> Array.filter (fun operation -> not operation.Terminal)
-                |> Array.length,
-                Is.Zero
-            )
+            Assert.That(all |> Array.filter (fun operation -> not operation.Terminal) |> Array.length, Is.Zero)
 
             Assert.That(
                 all
@@ -3789,9 +3982,168 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(connected.ExitCode, Is.Zero, connected.StandardOutput + connected.StandardError)
 
-            Directory.CreateDirectory(Path.Combine(copy, "Library"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copy, "Library")) |> ignore
         }
+
+    /// Issue #1682. Only the writer changes files. The receiver must fetch each version, including both missed Saves.
+    [<Test>]
+    let ``Watch downloads unfamiliar Branch files and catches up after restart`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! repository = BranchServerTestHelpers.createRepositoryAsync "WatchDownload"
+            let repositoryId = Guid.Parse repository
+            let root = Directory.CreateTempSubdirectory("watch-download-")
+            let writer = Path.Combine(root.FullName, "writer")
+            let receiver = Path.Combine(root.FullName, "receiver")
+            let processes = ResizeArray<Process>()
+
+            /// Stop only a child created here, and wait for its redirected output to drain.
+            let stop (child: Process) =
+                if not child.HasExited then
+                    child.Kill(true)
+
+                child.WaitForExit()
+
+            try
+                let! branch, seed, token = connectWatchedCopyAsync repositoryId writer
+                do! connectAnotherWatchedCopyAsync repositoryId branch token receiver
+
+                // The shared connection helpers create an empty Library path outside the seed.
+                for copy in [ writer; receiver ] do
+                    Directory.Delete(Path.Combine(copy, "Library"))
+
+                let branchId = string branch.BranchId
+                let! initial = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+
+                /// Wait for the process to publish the expected clean root, including after replay on restart.
+                let waitClean copy (child, output: ConcurrentQueue<string>) directoryId =
+                    let ipc = Grace.CLI.Services.IpcFileNameForRootDirectory copy
+
+                    waitWhileWatchRuns child output (fun () ->
+                        try
+                            let status = File.ReadAllText(ipc) |> deserialize<Grace.CLI.Services.GraceWatchStatus>
+
+                            output |> Seq.exists (fun line -> line.Contains("Starting timer."))
+                            && status.RepositoryId = repositoryId
+                            && status.BranchId = branch.BranchId
+                            && status.Mode = Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental
+                            && status.IsWorkingTreeClean
+                            && not status.HasPendingWatchWork
+                            && status.RootDirectoryId = directoryId
+                        with
+                        | :? IOException
+                        | :? System.Text.Json.JsonException -> false)
+
+                /// Register the child for cleanup before waiting for startup.
+                let start copy directoryId =
+                    task {
+                        let child, output = startWatch copy token
+                        processes.Add child
+                        do! waitClean copy (child, output) directoryId
+                        return child, output
+                    }
+
+                let! source = start writer seed.DirectoryVersionId
+                let! destination = start receiver seed.DirectoryVersionId
+
+                /// Read the Branch history until the writer's next automatic Save is visible.
+                let waitSave count =
+                    task {
+                        let timer = Stopwatch.StartNew()
+                        let mutable history = initial
+
+                        while history.Length < initial.Length + count
+                              && timer.Elapsed < TimeSpan.FromSeconds(60.0) do
+                            do! Task.Delay(250)
+                            let! current = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+                            history <- current
+
+                        Assert.That(history.Length, Is.EqualTo(initial.Length + count))
+                        let! current = BranchServerTestHelpers.getBranchAsync repository branchId
+                        return current.LatestSave.DirectoryId
+                    }
+
+                /// Compute the exact object name before creating the file, so a warm receiver cannot pass.
+                let publish count (name: string) (bytes: byte array) (manifest: bool) =
+                    task {
+                        use stream = new MemoryStream(bytes)
+                        let relative = RelativePath name
+                        let! sha = Grace.Shared.Services.computeSha256ForFile stream relative
+                        stream.Position <- 0L
+                        let! blake = Grace.Shared.Services.computeBlake3ForFile stream
+                        let objectName = Grace.CLI.Services.getLocalObjectCacheFileName relative sha blake
+                        /// Resolve the cache under each independent working copy.
+                        let cache copy = Path.Combine(copy, Constants.GraceConfigDirectory, Constants.GraceObjectsDirectory, name, objectName)
+                        Assert.That(File.Exists(cache receiver), Is.False)
+                        File.WriteAllBytes(Path.Combine(writer, name), bytes)
+                        let! id = waitSave count
+                        do! waitClean writer source id
+                        let request = Parameters.DirectoryVersion.GetParameters()
+                        request.OwnerId <- ownerId
+                        request.OrganizationId <- organizationId
+                        request.RepositoryId <- repository
+                        request.DirectoryVersionId <- string id
+                        request.CorrelationId <- generateCorrelationId ()
+                        use! response = Client.PostAsync("/directory/get", createJsonContent request)
+                        let! dto = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto> response
+
+                        let file =
+                            dto.DirectoryVersion.Files
+                            |> Seq.find (fun file -> file.RelativePath = relative)
+
+                        Assert.That(file.Sha256Hash, Is.EqualTo sha)
+                        Assert.That(file.Blake3Hash, Is.EqualTo blake)
+                        Assert.That(file.ContentReference.Manifest.IsSome, Is.EqualTo manifest)
+                        Assert.That(File.ReadAllBytes(cache writer), Is.EqualTo bytes)
+                        TestContext.Progress.WriteLine($"Save {count} root {id}, {name}, {bytes.Length} bytes, manifest {manifest}")
+                        return id, cache receiver
+                    }
+
+                /// Read both copies of the bytes only after Watch reports the new root as clean.
+                let deliver count name bytes manifest =
+                    task {
+                        let! id, cached = publish count name bytes manifest
+                        do! waitClean receiver destination id
+                        Assert.That(File.ReadAllBytes(cached), Is.EqualTo bytes)
+                        Assert.That(File.ReadAllBytes(Path.Combine(receiver, name)), Is.EqualTo bytes)
+                    }
+
+                let path = Path.Combine(receiver, "note.txt")
+                Assert.That(File.Exists path, Is.False)
+                do! deliver 1 "note.txt" "new"B false
+                do! deliver 2 "note.txt" "changed"B false
+                let binary = Array.zeroCreate<byte>(2 * 1024 * 1024)
+                Random(1682).NextBytes(binary)
+                binary[0] <- 0uy
+                do! deliver 3 "blocks.bin" binary true
+
+                stop (fst destination)
+                let! _, middle = publish 4 "note.txt" "missed"B false
+                let! last, final = publish 5 "note.txt" "latest"B false
+                Assert.That(File.ReadAllText path, Is.EqualTo "changed")
+                Assert.That(File.Exists middle || File.Exists final, Is.False)
+                let! restarted = start receiver last
+                Assert.That(File.ReadAllText middle, Is.EqualTo "missed")
+                Assert.That(File.ReadAllText final, Is.EqualTo "latest")
+                Assert.That(File.ReadAllText path, Is.EqualTo "latest")
+                Assert.That(File.ReadAllBytes(Path.Combine(receiver, "blocks.bin")), Is.EqualTo binary)
+
+                // Give both processes several timer passes to expose a Save caused by replay.
+                do! Task.Delay(TimeSpan.FromSeconds(10.0))
+                do! waitClean writer source last
+                do! waitClean receiver restarted last
+                let! history = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+                Assert.That(history.Length, Is.EqualTo(initial.Length + 5))
+            finally
+                for child in processes do
+                    stop child
+                    child.Dispose()
+
+                root.Delete(true)
+        }
+
 
     /// #1081: copies A and B both run Watch. An administrator runs `grace library add`. Both copies create the empty
     /// folder within seconds, with no restart and no extra command, and a file A then saves in the new Library reaches B.
@@ -3850,18 +4202,9 @@ module LibrarySynchronizationWindowsServerTests =
                         [ outputA; outputB ]
                         |> List.forall (Seq.exists (fun line -> line.Contains("Starting timer."))))
 
-                let! _ =
-                    runIn
-                        copyA
-                        [|
-                            "library"
-                            "add"
-                            "Second"
-                            "--output"
-                            "Json"
-                        |]
+                let! _ = runIn copyA [| "library"; "add"; "Second"; "--output"; "Json" |]
 
-                // Watch starts a sync run at least every 5 seconds; allow three intervals.
+                // Both waits rely on prompt notifications. The 60-second idle fallback exceeds both timeouts.
                 let! folders =
                     within (TimeSpan.FromSeconds 15.0) (fun () ->
                         Directory.Exists(Path.Combine(copyA, "Second"))
@@ -3890,7 +4233,9 @@ module LibrarySynchronizationWindowsServerTests =
                 )
             finally
                 for watch in [ watchA; watchB ] do
-                    if not watch.HasExited then watch.Kill(true)
+                    if not watch.HasExited then
+                        watch.Kill(true)
+
                     watch.WaitForExit()
 
                 TestContext.Progress.WriteLine(diagnostics ())
@@ -3924,12 +4269,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _, copyB, repositoryId, createdProxy = enableCopiesAsync "removed-away"
             use proxy = createdProxy
 
-            let ordinary =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(copyB, "Gone")
-                    )
-                    .FullName
+            let ordinary = Directory.CreateDirectory(Path.Combine(copyB, "Gone")).FullName
 
             let! _ = changeLibraryAsync repositoryId true "Gone"
             let parent = { Kind = "root"; LibraryPath = Some "Gone"; ItemId = None }
@@ -3965,7 +4305,7 @@ module LibrarySynchronizationWindowsServerTests =
                 |> Option.get
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput)
                     Assert.That(status, Does.Contain("A Library was removed from this repository or moved"))
 
@@ -3992,8 +4332,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = changeLibraryAsync repositoryId true "Third"
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            Directory.CreateDirectory(Path.Combine(copyA, "Third", "nested"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(copyA, "Third", "nested")) |> ignore
 
             File.WriteAllText(Path.Combine(copyA, "Second", "second.txt"), "in Second")
             File.WriteAllText(Path.Combine(copyA, "Third", "nested", "third.txt"), "in Third")
@@ -4003,17 +4342,12 @@ module LibrarySynchronizationWindowsServerTests =
             let! latest = catalogAsync repositoryId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(libraryFile copyB "Second/second.txt", Is.EqualTo(Some "in Second"))
                     Assert.That(libraryFile copyB "Third/nested/third.txt", Is.EqualTo(Some "in Third"))
                     Assert.That(status, Does.Contain("\"State\": \"current\""))
 
-                    Assert.That(
-                        (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId)
-                            .Value
-                            .Catalog,
-                        Is.EqualTo(latest)
-                    ))
+                    Assert.That((Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.Catalog, Is.EqualTo(latest)))
             )
         }
 
@@ -4030,7 +4364,7 @@ module LibrarySynchronizationWindowsServerTests =
             use proxy = createdProxy
             File.WriteAllText(Path.Combine(copyA, "Library", "captured.txt"), "captured before the addition")
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 task {
                     let! _ = changeLibraryAsync repositoryId true "Second"
                     ()
@@ -4055,21 +4389,13 @@ module LibrarySynchronizationWindowsServerTests =
                 |> Array.filter (fun operation -> operation.Direction = "local")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(
-                        finished
-                        |> Array.map (fun operation -> operation.OperationId),
-                        Is.EqualTo(
-                            captured
-                            |> Array.map (fun operation -> operation.OperationId)
-                        )
+                        finished |> Array.map (fun operation -> operation.OperationId),
+                        Is.EqualTo(captured |> Array.map (fun operation -> operation.OperationId))
                     )
 
-                    Assert.That(
-                        finished
-                        |> Array.forall (fun operation -> operation.Terminal),
-                        Is.True
-                    )
+                    Assert.That(finished |> Array.forall (fun operation -> operation.Terminal), Is.True)
 
                     Assert.That(proxy.SubmitRequestCount, Is.EqualTo(2), "The save is submitted once and resubmitted once, under one operation.")
                     Assert.That(Directory.Exists(Path.Combine(copyA, "Second")), Is.True)
@@ -4089,15 +4415,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "added-occupied"
             use proxy = createdProxy
 
-            let mine =
-                Path.Combine(
-                    Directory
-                        .CreateDirectory(
-                            Path.Combine(copyB, "Second")
-                        )
-                        .FullName,
-                    "mine.txt"
-                )
+            let mine = Path.Combine(Directory.CreateDirectory(Path.Combine(copyB, "Second")).FullName, "mine.txt")
 
             File.WriteAllText(mine, "the user's own file")
             let! _ = changeLibraryAsync repositoryId true "Second"
@@ -4109,7 +4427,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! status = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "status")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(waiting.ExitCode, Is.Not.Zero)
                     Assert.That(status, Does.Contain("\"LastErrorPath\": \"Second\""))
                     Assert.That(status, Does.Contain("Move the files out of \\u0027Second\\u0027"))
@@ -4132,12 +4450,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let root = Path.Combine(Path.GetTempPath(), $"grace-library-two-{Guid.NewGuid():N}")
 
-            let copy =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(root, "A")
-                    )
-                    .FullName
+            let copy = Directory.CreateDirectory(Path.Combine(root, "A")).FullName
 
             let! repositoryId = createRepositoryAsync ()
             do! addLibraryAsync repositoryId
@@ -4147,7 +4460,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! enabled = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "enable")
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(enabled, Does.Contain("\"Enabled\": true"))
                     Assert.That(Directory.Exists(Path.Combine(copy, "Library")), Is.True)
                     Assert.That(Directory.Exists(Path.Combine(copy, "Second")), Is.True))
@@ -4198,12 +4511,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(kept.Length, Is.EqualTo(1), "B's save wasn't kept next to the file.")
             Assert.That(File.ReadAllText(kept[0]), Is.EqualTo("saved on B"))
 
-            Assert.That(
-                Path.GetFileName(kept[0]),
-                Does
-                    .StartWith("plan.conflict-")
-                    .And.EndWith(".txt")
-            )
+            Assert.That(Path.GetFileName(kept[0]), Does.StartWith("plan.conflict-").And.EndWith(".txt"))
 
             // The kept copy is an ordinary Library file, so it syncs.
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -4247,19 +4555,12 @@ module LibrarySynchronizationWindowsServerTests =
                         file
                     )
 
-                    Assert.That(
-                        file,
-                        Does
-                            .StartWith("nnnn")
-                            .And.Contains(".conflict-")
-                            .And.EndWith(".txt")
-                    )
+                    Assert.That(file, Does.StartWith("nnnn").And.Contains(".conflict-").And.EndWith(".txt"))
 
                     file, File.ReadAllText(Path.Combine(folderOn copy, file)))
                 |> Array.sort
 
-            Directory.CreateDirectory(folderOn copyA)
-            |> ignore
+            Directory.CreateDirectory(folderOn copyA) |> ignore
 
             File.WriteAllText(pathA, "first version")
 
@@ -4323,7 +4624,7 @@ module LibrarySynchronizationWindowsServerTests =
                 let kept = conflictCopies copy
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(File.ReadAllText(Path.Combine(folderOn copy, name)), Is.EqualTo("A again"), copy)
                         Assert.That(kept |> Array.map snd |> Array.sort, Is.EqualTo([| "B again"; "saved on B" |]), copy)
                         Assert.That(kept, Is.EqualTo(conflictCopies copyA), copy)
@@ -4357,8 +4658,7 @@ module LibrarySynchronizationWindowsServerTests =
             let folderOn copy = Path.Combine(copy, folderRelative.Replace('/', Path.DirectorySeparatorChar))
             let pathA, pathB = Path.Combine(folderOn copyA, name), Path.Combine(folderOn copyB, name)
 
-            Directory.CreateDirectory(folderOn copyA)
-            |> ignore
+            Directory.CreateDirectory(folderOn copyA) |> ignore
 
             File.WriteAllText(pathA, "first version")
             let mutable runs = 0
@@ -4392,14 +4692,12 @@ module LibrarySynchronizationWindowsServerTests =
             let! status = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "status")
             Console.WriteLine($"> grace library sync status (B){Environment.NewLine}{status}")
 
-            let failure =
-                (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId)
-                    .LastFailure
+            let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId).LastFailure
 
             Assert.That(failure.IsSome, Is.True, status)
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(status, Does.Contain("pathTooLong"), status)
                     Assert.That(failure.Value.Message, Does.Contain("pathTooLong"))
                     Assert.That(failure.Value.Path, Is.EqualTo(Some keptRelative))
@@ -4408,12 +4706,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                Directory.GetFiles(folderOn copyA)
-                |> Array.map Path.GetFileName,
-                Is.EqualTo([| name |]),
-                "A got a copy the server never placed."
-            )
+            Assert.That(Directory.GetFiles(folderOn copyA) |> Array.map Path.GetFileName, Is.EqualTo([| name |]), "A got a copy the server never placed.")
         }
 
     /// #1122: A deletes a synced file, and B saves it at the instant B's sync run deletes it, after sync's last check.
@@ -4490,11 +4783,7 @@ module LibrarySynchronizationWindowsServerTests =
         let library = Path.Combine(copy, "Library")
 
         Directory.GetFiles(library, "*", SearchOption.AllDirectories)
-        |> Array.map (fun path ->
-            Path
-                .GetRelativePath(library, path)
-                .Replace('\\', '/'),
-            File.ReadAllText path)
+        |> Array.map (fun path -> Path.GetRelativePath(library, path).Replace('\\', '/'), File.ReadAllText path)
         |> sortContents
 
     /// Requires every copy to hold exactly these Library files, with no extra folder, and to be current with nothing
@@ -4509,10 +4798,7 @@ module LibrarySynchronizationWindowsServerTests =
 
                 let actualFolders =
                     Directory.GetDirectories(library, "*", SearchOption.AllDirectories)
-                    |> Array.map (fun path ->
-                        Path
-                            .GetRelativePath(library, path)
-                            .Replace('\\', '/'))
+                    |> Array.map (fun path -> Path.GetRelativePath(library, path).Replace('\\', '/'))
                     |> Array.sort
 
                 Assert.That(libraryContents copy, Is.EqualTo<(string * string) array>(sortContents expected), copy)
@@ -4527,9 +4813,7 @@ module LibrarySynchronizationWindowsServerTests =
     let private localCreateId copy repositoryId (path: string) =
         let create =
             Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
-            |> Array.find (fun operation ->
-                operation.Direction = "local"
-                && operation.SourcePath = path)
+            |> Array.find (fun operation -> operation.Direction = "local" && operation.SourcePath = path)
 
         create.OperationId
 
@@ -4583,10 +4867,7 @@ module LibrarySynchronizationWindowsServerTests =
                 if identical then
                     [| "notes.txt", textA |]
                 else
-                    [|
-                        "notes.txt", textA
-                        conflictCopyName "notes.txt" createB, textB
-                    |]
+                    [| "notes.txt", textA; conflictCopyName "notes.txt" createB, textB |]
 
             do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] expected [||]
 
@@ -4613,7 +4894,7 @@ module LibrarySynchronizationWindowsServerTests =
             File.WriteAllText(Path.Combine(copyA, "Library", "notes.txt"), "created on A")
             File.WriteAllText(Path.Combine(copyB, "Library", "notes.txt"), "created on B")
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 task {
                     let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
                     ()
@@ -4648,7 +4929,7 @@ module LibrarySynchronizationWindowsServerTests =
             File.WriteAllText(Path.Combine(copyB, "Library", "notes.txt"), "created on B")
             let freed = ref None
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 task {
                     let! held = createFileOverHttpAsync repositoryId "notes.txt" "held briefly elsewhere"
                     let! deleted = changeNamespaceAsync repositoryId held true
@@ -4662,8 +4943,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             // The name really was taken and given up while B's create waited.
             Assert.That(
-                freed.Value
-                |> Option.exists (fun deleted -> deleted.Item.Tombstone.IsSome),
+                freed.Value |> Option.exists (fun deleted -> deleted.Item.Tombstone.IsSome),
                 Is.True,
                 "The other copy's create and delete didn't commit."
             )
@@ -4751,8 +5031,7 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
                 |> Array.filter (fun item ->
                     item.Tombstone.IsNone
-                    && item.Namespace
-                       |> Option.exists (fun ns -> ns.Name = "Photos"))
+                    && item.Namespace |> Option.exists (fun ns -> ns.Name = "Photos"))
 
             Assert.That(fileA, Has.Length.EqualTo(1), "A holds one live item named Photos.")
 
@@ -4775,25 +5054,13 @@ module LibrarySynchronizationWindowsServerTests =
 
             let copy = conflictCopyName "Photos" createB
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        "Photos", "file from A"
-                        copy + "/a.txt", "a.txt from B"
-                    |]
-                    [| copy |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "Photos", "file from A"; copy + "/a.txt", "a.txt from B" |] [| copy |]
 
             // The exact bytes each copy wrote: File.WriteAllText without an encoding writes UTF-8 with no BOM. Comparing
             // whole byte arrays fails a BOM or another encoding that decodes to the same text.
             let written (text: string) = Text.UTF8Encoding(false).GetBytes(text)
 
-            for library in
-                [
-                    Path.Combine(copyA, "Library")
-                    Path.Combine(copyB, "Library")
-                ] do
+            for library in [ Path.Combine(copyA, "Library"); Path.Combine(copyB, "Library") ] do
                 Assert.That(File.ReadAllBytes(Path.Combine(library, "Photos")), Is.EqualTo(written "file from A"), library)
                 Assert.That(File.ReadAllBytes(Path.Combine(library, copy, "a.txt")), Is.EqualTo(written "a.txt from B"), library)
         }
@@ -4804,8 +5071,7 @@ module LibrarySynchronizationWindowsServerTests =
             Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
             |> Array.filter (fun item ->
                 item.Tombstone.IsNone
-                && item.Namespace
-                   |> Option.exists (fun ns -> ns.Name = name))
+                && item.Namespace |> Option.exists (fun ns -> ns.Name = name))
 
         Assert.That(items, Has.Length.EqualTo(1), $"{copy} holds one live item named {name}.")
         items[0]
@@ -4822,19 +5088,9 @@ module LibrarySynchronizationWindowsServerTests =
             let sync copy = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "run")
             let path name = Path.Combine(copyA, "Library", name)
 
-            let initial =
-                [|
-                    "a.txt", "first"
-                    "b.txt", "accepted"
-                    "c.txt", "third"
-                |]
+            let initial = [| "a.txt", "first"; "b.txt", "accepted"; "c.txt", "third" |]
 
-            let changed =
-                [|
-                    "a.txt", "one"
-                    "b.txt", "held edit"
-                    "c.txt", "three"
-                |]
+            let changed = [| "a.txt", "one"; "b.txt", "held edit"; "c.txt", "three" |]
 
             for name, text in initial do
                 File.WriteAllText(path name, text)
@@ -4859,12 +5115,7 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(partial, Does.Contain("\"State\": \"catchingUp\""))
                     let! _ = sync copyB
 
-                    let expected =
-                        [|
-                            "a.txt", "one"
-                            "b.txt", "accepted"
-                            "c.txt", "three"
-                        |]
+                    let expected = [| "a.txt", "one"; "b.txt", "accepted"; "c.txt", "three" |]
 
                     Assert.That(libraryContents copyB, Is.EqualTo<(string * string) array>(expected))
                     Assert.That(liveItemNamed copyB repositoryId "b.txt", Is.EqualTo(accepted))
@@ -4879,11 +5130,7 @@ module LibrarySynchronizationWindowsServerTests =
             for copy in [| copyA; copyB |] do
                 Assert.That((liveItemNamed copy repositoryId "b.txt").ItemId, Is.EqualTo(accepted.ItemId))
 
-                Assert.That(
-                    (Grace.CLI.LibraryLocalState.readHealth (localDb copy) repositoryId)
-                        .LastFailure,
-                    Is.EqualTo(None)
-                )
+                Assert.That((Grace.CLI.LibraryLocalState.readHealth (localDb copy) repositoryId).LastFailure, Is.EqualTo(None))
         }
 
     /// #1148: the one local create of this kind on a copy whose receipt is a conflict copy of the given item. Its
@@ -4931,15 +5178,7 @@ module LibrarySynchronizationWindowsServerTests =
             let createB = conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.File folderA.ItemId
             let copy = conflictCopyName "Photos" createB.OperationId
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        "Photos/a.txt", "a.txt from A"
-                        copy, "file from B"
-                    |]
-                    [| "Photos" |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "Photos/a.txt", "a.txt from A"; copy, "file from B" |] [| "Photos" |]
         }
 
     /// #1148, files saved inside meanwhile: as File first, and B saves b.txt into its Photos folder after its folder
@@ -4964,7 +5203,7 @@ module LibrarySynchronizationWindowsServerTests =
             // folder is still at Photos, so the save lands in the window the issue names.
             let beforeMove = ref None
 
-            proxy.BeforeNextChangesGet (fun () ->
+            proxy.BeforeNextChangesGet(fun () ->
                 let accepted =
                     Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
                     |> Array.exists (fun operation ->
@@ -4982,7 +5221,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
             match beforeMove.Value with
-            | Some (accepted, folderInPlace) ->
+            | Some(accepted, folderInPlace) ->
                 Assert.That(accepted, Is.True, "B's folder create wasn't accepted as a conflict copy before the save.")
                 Assert.That(folderInPlace, Is.True, "B's folder had already moved before the save.")
             | None -> Assert.Fail("B didn't pull.")
@@ -5028,11 +5267,7 @@ module LibrarySynchronizationWindowsServerTests =
             Directory.CreateDirectory(pathA) |> ignore
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                (liveItemNamed copyA repositoryId "notes.txt")
-                    .ItemKind,
-                Is.EqualTo(ItemKind.Directory)
-            )
+            Assert.That((liveItemNamed copyA repositoryId "notes.txt").ItemKind, Is.EqualTo(ItemKind.Directory))
 
             File.WriteAllText(pathB, "edited on B")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -5050,11 +5285,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| copy, "edited on B" |] [| "notes.txt" |]
 
-            for library in
-                [
-                    Path.Combine(copyA, "Library")
-                    Path.Combine(copyB, "Library")
-                ] do
+            for library in [ Path.Combine(copyA, "Library"); Path.Combine(copyB, "Library") ] do
                 Assert.That(File.ReadAllBytes(Path.Combine(library, copy)), Is.EqualTo(Text.UTF8Encoding(false).GetBytes("edited on B")), library)
         }
 
@@ -5097,12 +5328,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                interrupted.ExitCode,
-                Is.Not.Zero,
-                interrupted.StandardOutput
-                + interrupted.StandardError
-            )
+            Assert.That(interrupted.ExitCode, Is.Not.Zero, interrupted.StandardOutput + interrupted.StandardError)
 
             let edit =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
@@ -5119,8 +5345,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(Path.Exists(pathB), Is.False, "B's edit or A's folder is at notes.txt.")
             Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy)), Is.EqualTo("edited on B"))
 
-            localSql copyB "DROP TRIGGER fail_folder_preparation;"
-            |> ignore
+            localSql copyB "DROP TRIGGER fail_folder_preparation;" |> ignore
 
             File.WriteAllText(pathB, "saved again on B")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -5143,15 +5368,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             Assert.That(keptAs, Is.Not.EqualTo("notes.txt"))
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        copy, "edited on B"
-                        keptAs, "saved again on B"
-                    |]
-                    [| "notes.txt" |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| copy, "edited on B"; keptAs, "saved again on B" |] [| "notes.txt" |]
         }
 
     /// #1148, crash during the local move: as File first, and B's run stops after it moves its folder to the conflict-copy
@@ -5181,12 +5398,7 @@ module LibrarySynchronizationWindowsServerTests =
 
             let! interrupted = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
 
-            Assert.That(
-                interrupted.ExitCode,
-                Is.Not.Zero,
-                interrupted.StandardOutput
-                + interrupted.StandardError
-            )
+            Assert.That(interrupted.ExitCode, Is.Not.Zero, interrupted.StandardOutput + interrupted.StandardError)
 
             // The folder moved, with a.txt, and the move isn't recorded: the create's SourcePath is still Photos.
             let createB = conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId
@@ -5196,27 +5408,16 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(Path.Exists(photosB), Is.False, "B's folder is still at Photos.")
             Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", copy, "a.txt")), Is.EqualTo("a.txt from B"))
 
-            localSql copyB "DROP TRIGGER fail_conflict_copy_record;"
-            |> ignore
+            localSql copyB "DROP TRIGGER fail_conflict_copy_record;" |> ignore
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            let recorded: string =
-                (conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId)
-                    .SourcePath
+            let recorded: string = (conflictCopyCreate copyB repositoryId Grace.Types.Common.ItemKind.Directory fileA.ItemId).SourcePath
 
             Assert.That(recorded, Is.EqualTo("Library/" + copy))
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        "Photos", "file from A"
-                        copy + "/a.txt", "a.txt from B"
-                    |]
-                    [| copy |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "Photos", "file from A"; copy + "/a.txt", "a.txt from B" |] [| copy |]
         }
 
     /// #1127, and the case PR #1123 couldn't verify: A edits plan.txt, and B and C each keep a late save as sync replaces
@@ -5244,11 +5445,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! savedB = runWithSaveBeforeDisplaceAsync copyB proxy.BaseAddress "saved on B" "plan.txt"
             Assert.That(savedB.ExitCode, Is.Zero, savedB.StandardOutput + savedB.StandardError)
 
-            let keptB =
-                Path.GetFileName(
-                    (otherLibraryFiles copyB [ "plan.txt" ]
-                     |> Array.exactlyOne)
-                )
+            let keptB = Path.GetFileName((otherLibraryFiles copyB [ "plan.txt" ] |> Array.exactlyOne))
 
             // C keeps its save under the same name, because both are named from A's edit, so C's create of it meets B's.
             let! savedC = runWithSaveBeforeDisplaceAsync copyC proxy.BaseAddress "saved on C" "plan.txt"
@@ -5307,9 +5504,7 @@ module LibrarySynchronizationWindowsServerTests =
     /// Reads a copy's own saved files, oldest first.
     let private localSaves copy repositoryId =
         Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
-        |> Array.filter (fun operation ->
-            operation.Direction = "local"
-            && operation.SourceObject.IsSome)
+        |> Array.filter (fun operation -> operation.Direction = "local" && operation.SourceObject.IsSome)
 
     /// Reads the request a copy froze for one of its own operations.
     let private frozenRequest (operation: Grace.CLI.LibraryLocalState.PendingOperation) =
@@ -5319,10 +5514,7 @@ module LibrarySynchronizationWindowsServerTests =
     let private requireAppliedInOrder copy repositoryId (operationIds: Guid array) =
         let applied =
             Grace.CLI.LibraryLocalState.readOperations (localDb copy) repositoryId
-            |> Array.filter (fun operation ->
-                operation.Terminal
-                && operationIds
-                   |> Array.contains operation.OperationId)
+            |> Array.filter (fun operation -> operation.Terminal && operationIds |> Array.contains operation.OperationId)
             |> Array.map (fun operation -> operation.OperationId)
 
         Assert.That(applied, Is.EqualTo<Guid array>(operationIds), copy)
@@ -5363,20 +5555,11 @@ module LibrarySynchronizationWindowsServerTests =
                 Assert.That((frozenRequest save).ChangeKind, Is.EqualTo(ChangeKind.UpdateContent))
 
             Assert.That(
-                (frozenRequest saves[1])
-                    .ContentPrecondition
-                    .Value
-                    .ExpectedContentRevision,
+                (frozenRequest saves[1]).ContentPrecondition.Value.ExpectedContentRevision,
                 Is.EqualTo(saves[0].Accepted.Value.Item.ContentRevision.Value)
             )
 
-            requireAppliedInOrder
-                copyA
-                repositoryId
-                [|
-                    saves[0].OperationId
-                    saves[1].OperationId
-                |]
+            requireAppliedInOrder copyA repositoryId [| saves[0].OperationId; saves[1].OperationId |]
         }
 
     /// #1146: A edits notes.txt and syncs. B then saves twice without pulling. B's first save becomes
@@ -5467,7 +5650,7 @@ module LibrarySynchronizationWindowsServerTests =
             proxy.BeforeNextChangesGet(fun () -> File.WriteAllText(pathB, "first save"))
             let deletedWhenSavedAgain = ref None
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 let item =
                     Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
                     |> Array.exactlyOne
@@ -5509,8 +5692,7 @@ module LibrarySynchronizationWindowsServerTests =
             let libraryB = Path.Combine(copyB, "Library")
 
             if folder then
-                Directory.CreateDirectory(Path.Combine(libraryB, decomposedCafe))
-                |> ignore
+                Directory.CreateDirectory(Path.Combine(libraryB, decomposedCafe)) |> ignore
 
                 File.WriteAllText(Path.Combine(libraryB, decomposedCafe, "cover.txt"), "cover from B")
             else
@@ -5522,23 +5704,9 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
             if folder then
-                do!
-                    requireConvergedAsync
-                        proxy.BaseAddress
-                        [| copyA; copyB |]
-                        [|
-                            composedCafe + "/cover.txt", "cover from B"
-                        |]
-                        [| composedCafe |]
+                do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + "/cover.txt", "cover from B" |] [| composedCafe |]
             else
-                do!
-                    requireConvergedAsync
-                        proxy.BaseAddress
-                        [| copyA; copyB |]
-                        [|
-                            composedCafe + ".txt", "notes from B"
-                        |]
-                        [||]
+                do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + ".txt", "notes from B" |] [||]
         }
 
     /// #1133: A creates 'café' and B creates its decomposed spelling, each with a file inside, before either syncs. B's
@@ -5569,10 +5737,7 @@ module LibrarySynchronizationWindowsServerTests =
                 requireConvergedAsync
                     proxy.BaseAddress
                     [| copyA; copyB |]
-                    [|
-                        composedCafe + "/a.txt", "only on A"
-                        composedCafe + "/b.txt", "only on B"
-                    |]
+                    [| composedCafe + "/a.txt", "only on A"; composedCafe + "/b.txt", "only on B" |]
                     [| composedCafe |]
         }
 
@@ -5601,9 +5766,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
             Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
 
-            let failure =
-                (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId)
-                    .LastFailure
+            let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId).LastFailure
 
             Assert.That(failure.IsSome, Is.True, stopped.StandardOutput + stopped.StandardError)
             let message = failure.Value.Message
@@ -5616,8 +5779,11 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(
                 libraryContents copyB,
                 Is.EqualTo<(string * string) array>(
-                    sortContents [| composedCafe + "/a.txt", "only on A"
-                                    decomposedCafe + "/b.txt", "only on B" |]
+                    sortContents
+                        [|
+                            composedCafe + "/a.txt", "only on A"
+                            decomposedCafe + "/b.txt", "only on B"
+                        |]
                 )
             )
 
@@ -5631,10 +5797,7 @@ module LibrarySynchronizationWindowsServerTests =
                 requireConvergedAsync
                     proxy.BaseAddress
                     [| copyA; copyB |]
-                    [|
-                        composedCafe + "/a.txt", "only on A"
-                        composedCafe + "/b.txt", "only on B"
-                    |]
+                    [| composedCafe + "/a.txt", "only on A"; composedCafe + "/b.txt", "only on B" |]
                     [| composedCafe |]
         }
 
@@ -5674,9 +5837,7 @@ module LibrarySynchronizationWindowsServerTests =
             let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
             Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
 
-            let failure =
-                (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId)
-                    .LastFailure
+            let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyB) repositoryId).LastFailure
 
             Assert.That(failure.IsSome, Is.True, stopped.StandardOutput + stopped.StandardError)
             let message = failure.Value.Message
@@ -5686,11 +5847,7 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(failure.Value.NextStep, Is.EqualTo(LibrarySynchronization.incomingSpellingNextStep))
 
             // Nothing incoming was written, and B's entry is as it was.
-            Assert.That(
-                File.Exists(incomingB)
-                || Directory.Exists(incomingB),
-                Is.False
-            )
+            Assert.That(File.Exists(incomingB) || Directory.Exists(incomingB), Is.False)
 
             Assert.That(File.ReadAllText(localB), Is.EqualTo(if scenario = "saved-during-download" then "saved on B" else ""))
 
@@ -5705,34 +5862,10 @@ module LibrarySynchronizationWindowsServerTests =
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
             match scenario with
-            | "folder" ->
-                do!
-                    requireConvergedAsync
-                        proxy.BaseAddress
-                        [| copyA; copyB |]
-                        [|
-                            composedCafe + "/cover.txt", "cover from A"
-                        |]
-                        [| composedCafe |]
+            | "folder" -> do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + "/cover.txt", "cover from A" |] [| composedCafe |]
             | "saved-during-download" ->
-                do!
-                    requireConvergedAsync
-                        proxy.BaseAddress
-                        [| copyA; copyB |]
-                        [|
-                            composedCafe + ".txt", "notes from A"
-                            "kept on B.txt", "saved on B"
-                        |]
-                        [||]
-            | _ ->
-                do!
-                    requireConvergedAsync
-                        proxy.BaseAddress
-                        [| copyA; copyB |]
-                        [|
-                            composedCafe + ".txt", "notes from A"
-                        |]
-                        [||]
+                do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + ".txt", "notes from A"; "kept on B.txt", "saved on B" |] [||]
+            | _ -> do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + ".txt", "notes from A" |] [||]
         }
 
     /// #1133: B's saved edit inside 'café' is waiting to submit when the folder's name turns decomposed on disk, as when a
@@ -5756,21 +5889,14 @@ module LibrarySynchronizationWindowsServerTests =
             let composedB = Path.Combine(copyB, "Library", composedCafe)
             File.WriteAllText(Path.Combine(composedB, "cover.txt"), "edited on B")
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 Directory.Move(composedB, Path.Combine(copyB, "Library", decomposedCafe))
                 Task.CompletedTask)
 
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
-            do!
-                requireConvergedAsync
-                    proxy.BaseAddress
-                    [| copyA; copyB |]
-                    [|
-                        composedCafe + "/cover.txt", "edited on B"
-                    |]
-                    [| composedCafe |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| composedCafe + "/cover.txt", "edited on B" |] [| composedCafe |]
         }
 
     /// #1145 "Expired, then prepared again": a save is uploaded, and its submit reaches the server after its window. The
@@ -5794,23 +5920,17 @@ module LibrarySynchronizationWindowsServerTests =
 
             let saves =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
-                |> Array.filter (fun operation ->
-                    operation.SourcePath = "Library/expired.bin"
-                    && operation.SourceObject.IsSome)
+                |> Array.filter (fun operation -> operation.SourcePath = "Library/expired.bin" && operation.SourceObject.IsSome)
 
             let retired =
                 saves
-                |> Array.filter (fun operation ->
-                    (Grace.CLI.LibraryOperation.replacementOf operation)
-                        .IsSome)
+                |> Array.filter (fun operation -> (Grace.CLI.LibraryOperation.replacementOf operation).IsSome)
                 |> Array.exactlyOne
 
-            let replacement =
-                Grace.CLI.LibraryOperation.carrying saves retired.OperationId
-                |> Option.get
+            let replacement = Grace.CLI.LibraryOperation.carrying saves retired.OperationId |> Option.get
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(saves.Length, Is.EqualTo 2, "The save is carried by its expired operation and one replacement.")
                     Assert.That(retired.Terminal, Is.True, "The expired operation is retired.")
                     Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
@@ -5818,7 +5938,7 @@ module LibrarySynchronizationWindowsServerTests =
                     Assert.That(replacement.SourceObject, Is.EqualTo retired.SourceObject, "The replacement carries the same saved object.")
 
                     match replacement.Work, retired.Work with
-                    | Grace.CLI.LibraryOperation.OperationWork.SavedFile (replaced, _), Grace.CLI.LibraryOperation.OperationWork.SavedFile (expired, _) ->
+                    | Grace.CLI.LibraryOperation.OperationWork.SavedFile(replaced, _), Grace.CLI.LibraryOperation.OperationWork.SavedFile(expired, _) ->
                         Assert.That(replaced, Is.EqualTo expired, "The replacement carries the same source, saved object and base.")
                     | _ -> Assert.Fail("The save isn't a saved file.")
 
@@ -5856,20 +5976,9 @@ module LibrarySynchronizationWindowsServerTests =
 
             File.WriteAllText(Path.Combine(copyA, "Library", "plan.txt"), "edited on A")
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 task {
-                    let! _ =
-                        requireGraceSuccessAsync
-                            copyB
-                            proxy.BaseAddress
-                            [|
-                                "library"
-                                "rename"
-                                "Library/plan.txt"
-                                "renamed.txt"
-                                "--output"
-                                "Json"
-                            |]
+                    let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress [| "library"; "rename"; "Library/plan.txt"; "renamed.txt"; "--output"; "Json" |]
 
                     ()
                 }
@@ -5879,23 +5988,17 @@ module LibrarySynchronizationWindowsServerTests =
 
             let saves =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
-                |> Array.filter (fun operation ->
-                    operation.Direction = "local"
-                    && operation.SourceObject.IsSome)
+                |> Array.filter (fun operation -> operation.Direction = "local" && operation.SourceObject.IsSome)
 
             let retired =
                 saves
-                |> Array.filter (fun operation ->
-                    (Grace.CLI.LibraryOperation.replacementOf operation)
-                        .IsSome)
+                |> Array.filter (fun operation -> (Grace.CLI.LibraryOperation.replacementOf operation).IsSome)
                 |> Array.exactlyOne
 
-            let replacement =
-                Grace.CLI.LibraryOperation.carrying saves retired.OperationId
-                |> Option.get
+            let replacement = Grace.CLI.LibraryOperation.carrying saves retired.OperationId |> Option.get
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
                     Assert.That(replacement.Accepted.IsSome, Is.True, "The replacement is accepted.")
                     Assert.That(replacement.Terminal, Is.True, "The replacement applied."))
@@ -5928,14 +6031,12 @@ module LibrarySynchronizationWindowsServerTests =
             let refusals = ConcurrentQueue<Guid * string>()
             let submissions = ConcurrentQueue<string * LibraryOperationReceiptDto>()
 
-            proxy.ObserveRecovery (fun route request status body ->
+            proxy.ObserveRecovery(fun route request status body ->
                 match route, status with
                 | "/libraries/content/prepare", HttpStatusCode.OK ->
                     let p = deserialize<Parameters.Library.PrepareLibraryContentParameters> request
 
-                    let prepared =
-                        (deserialize<GraceReturnValue<LibraryContentPreparationDto>> body)
-                            .ReturnValue
+                    let prepared = (deserialize<GraceReturnValue<LibraryContentPreparationDto>> body).ReturnValue
 
                     preparations.Enqueue((p.OperationId, prepared.UploadSessionId))
                     preparations.Count = 1
@@ -5944,9 +6045,7 @@ module LibrarySynchronizationWindowsServerTests =
                     refusals.Enqueue((p.OperationId, string (deserialize<GraceError> body).Properties["ReasonCode"]))
                     false
                 | "/libraries/changes/submit", HttpStatusCode.OK ->
-                    let receipt =
-                        (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
-                            .ReturnValue
+                    let receipt = (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body).ReturnValue
 
                     submissions.Enqueue((request, receipt))
 
@@ -5961,19 +6060,14 @@ module LibrarySynchronizationWindowsServerTests =
             let operation, session = preparations.ToArray() |> Array.exactlyOne
             Assert.That(operation, Is.EqualTo save.OperationId)
 
-            Assert.That(
-                save.RequestJson.IsNone
-                && not save.Uploaded
-                && not save.Terminal,
-                Is.True
-            )
+            Assert.That(save.RequestJson.IsNone && not save.Uploaded && not save.Terminal, Is.True)
 
             Assert.That(proxy.SubmitRequestCount, Is.Zero)
 
             do! Task.Delay(TimeSpan.FromHours 1.)
             let mutable beforeSend = None
 
-            proxy.BeforeNextSubmit (fun () ->
+            proxy.BeforeNextSubmit(fun () ->
                 beforeSend <- (saves () |> Array.exactlyOne).RequestJson
                 Task.CompletedTask)
 
@@ -5984,12 +6078,7 @@ module LibrarySynchronizationWindowsServerTests =
             let frozen = pending.RequestJson.Value
             Assert.That(beforeSend, Is.EqualTo(Some frozen))
 
-            Assert.That(
-                pending.Receipt.IsNone
-                && not pending.Terminal
-                && not pending.Uploaded,
-                Is.True
-            )
+            Assert.That(pending.Receipt.IsNone && not pending.Terminal && not pending.Uploaded, Is.True)
 
             Assert.That(proxy.ManifestUploadCount, Is.Zero)
             let request = deserialize<Parameters.Library.SubmitLibraryChangeParameters> frozen
@@ -6008,25 +6097,17 @@ module LibrarySynchronizationWindowsServerTests =
             let all = saves ()
             Assert.That(all.Length, Is.EqualTo 2)
 
-            let retired =
-                all
-                |> Array.find (fun op -> op.OperationId = operation)
+            let retired = all |> Array.find (fun op -> op.OperationId = operation)
 
             Assert.That(retired.Terminal, Is.True)
             Assert.That(retired.Receipt.Value, Is.EqualTo rejected)
 
-            let replacement =
-                Grace.CLI.LibraryOperation.carrying all operation
-                |> Option.get
+            let replacement = Grace.CLI.LibraryOperation.carrying all operation |> Option.get
 
             Assert.That(replacement.OperationId, Is.Not.EqualTo operation)
             Assert.That(replacement.SourceObject, Is.EqualTo save.SourceObject)
 
-            Assert.That(
-                replacement.Accepted.IsSome
-                && replacement.Terminal,
-                Is.True
-            )
+            Assert.That(replacement.Accepted.IsSome && replacement.Terminal, Is.True)
 
             Assert.That((snd attempts[2]).OperationId, Is.EqualTo replacement.OperationId)
             Assert.That(proxy.ManifestUploadCount, Is.EqualTo 1)
@@ -6095,16 +6176,12 @@ module LibrarySynchronizationWindowsServerTests =
                 Grace.CLI.LibraryLocalState.readOperations (localDb copyA) repositoryId
                 |> Array.filter (fun operation -> operation.SourcePath = "Library/again.bin")
 
-            let retired =
-                saves
-                |> Array.find (fun operation -> operation.OperationId = save.OperationId)
+            let retired = saves |> Array.find (fun operation -> operation.OperationId = save.OperationId)
 
-            let replacement =
-                Grace.CLI.LibraryOperation.carrying saves save.OperationId
-                |> Option.get
+            let replacement = Grace.CLI.LibraryOperation.carrying saves save.OperationId |> Option.get
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(saves.Length, Is.EqualTo 2, "The save is carried by its expired operation and one replacement.")
                     Assert.That(retired.Terminal, Is.True, "The expired operation is retired.")
                     Assert.That(retired.Receipt.Value.ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
@@ -6146,8 +6223,7 @@ module LibrarySynchronizationWindowsServerTests =
             let folderA = Path.Combine(copyA, folderRelative.Replace('/', Path.DirectorySeparatorChar))
             // A subfolder, not a file, keeps "short" in use without an upload, so the first upload the server checks in
             // this repository is the save below.
-            Directory.CreateDirectory(Path.Combine(folderA, "keep"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(folderA, "keep")) |> ignore
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
 
@@ -6205,12 +6281,10 @@ module LibrarySynchronizationWindowsServerTests =
                 let output = refused.StandardOutput + refused.StandardError
                 let saves = save ()
 
-                let failure =
-                    (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId)
-                        .LastFailure
+                let failure = (Grace.CLI.LibraryLocalState.readHealth (localDb copyA) repositoryId).LastFailure
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(refused.ExitCode, Is.Not.EqualTo(0), $"{attempt}: {output}")
                         Assert.That(output, Does.Contain(RejectionReason.PathTooLong), $"{attempt}: {output}")
                         Assert.That(saves.Length, Is.EqualTo 1, $"{attempt}: the save is neither retired nor replaced.")
@@ -6219,8 +6293,7 @@ module LibrarySynchronizationWindowsServerTests =
                         Assert.That(Grace.CLI.LibraryOperation.replacementOf saves[0], Is.EqualTo None, attempt)
 
                         Assert.That(
-                            saves[0].Receipt
-                            |> Option.bind (fun receipt -> receipt.ReasonCode),
+                            saves[0].Receipt |> Option.bind (fun receipt -> receipt.ReasonCode),
                             Is.EqualTo(Some RejectionReason.PathTooLong),
                             $"{attempt}: the real rejection is kept."
                         )
@@ -6234,4 +6307,522 @@ module LibrarySynchronizationWindowsServerTests =
 
                         Assert.That(File.ReadAllBytes(Path.Combine(folderA, fileName)), Is.EqualTo bytes, $"{attempt}: A kept its bytes."))
                 )
+        }
+
+    /// Issue #1687. Submit deletes with A's namespace versions, then leave B at the original placement.
+    let private deleteLocationWithFileAsync copyA copyB repositoryId (proxy: AuthenticatedProxy) nested (seedFile: string option) =
+        task {
+            let folders = if nested then [| "Outer"; "Inner" |] else [| "Outer" |]
+            let mutable path = Path.Combine(copyA, "Library")
+
+            for name in folders do
+                path <- Path.Combine(path, name)
+                Directory.CreateDirectory(path) |> ignore
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                ()
+
+            for file in Option.toArray seedFile do
+                File.WriteAllText(Path.Combine(path, file), "before the edit")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                ()
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let originals = folders |> Array.map (liveItemNamed copyA repositoryId)
+
+            for file in Option.toArray seedFile do
+                do! deleteOverHttpAsync repositoryId (liveItemNamed copyA repositoryId file)
+
+            for folder in Array.rev originals do
+                do! deleteOverHttpAsync repositoryId folder
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            Assert.That(Directory.Exists(Path.Combine(copyA, "Library", "Outer")), Is.False)
+
+            for folder in originals do
+                let stale = liveItemNamed copyB repositoryId folder.Namespace.Value.Name
+                Assert.That(stale.ItemId, Is.EqualTo folder.ItemId)
+
+            let relative = String.concat "/" folders
+            Assert.That(Directory.Exists(Path.Combine(copyB, "Library", relative)), Is.True)
+            return originals, relative
+        }
+
+    /// Leave B with the original empty directory before it sees the deletes.
+    let private deleteLocationAsync copyA copyB repositoryId proxy nested = deleteLocationWithFileAsync copyA copyB repositoryId proxy nested None
+
+    /// B starts blocked without a receipt. Lose the first successful reply, then retry from a new CLI process.
+    let private recoverBlockedCreateAsync copy repositoryId (proxy: AuthenticatedProxy) =
+        task {
+            let failed = ConcurrentQueue<string>()
+            let replies = ConcurrentQueue<string * LibraryOperationReceiptDto>()
+
+            proxy.ObserveRecovery(fun route request status body ->
+                match route, status with
+                | "/libraries/changes/submit", HttpStatusCode.InternalServerError ->
+                    failed.Enqueue request
+                    false
+                | "/libraries/changes/submit", HttpStatusCode.OK ->
+                    let receipt = (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body).ReturnValue
+                    replies.Enqueue((request, receipt))
+                    replies.Count = 1
+                | _ -> false)
+
+            proxy.RefuseSubmissions(true)
+            let! failure = runGraceAsync copy proxy.BaseAddress (syncCommand "run")
+            Assert.That(failure.ExitCode, Is.Not.Zero)
+            Assert.That(failed, Is.Not.Empty)
+            let! status = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "status")
+            Assert.That(status, Does.Contain("\"State\": \"blocked\""))
+            let pending = localSaves copy repositoryId |> Array.exactlyOne
+            Assert.That(pending.Terminal || pending.Receipt.IsSome, Is.False)
+            Assert.That((frozenRequest pending).OperationId, Is.EqualTo pending.OperationId)
+            proxy.RefuseSubmissions(false)
+            let! lost = runGraceAsync copy proxy.BaseAddress (syncCommand "run")
+            Assert.That(lost.ExitCode, Is.Not.Zero)
+            let sent, committed = replies.ToArray() |> Array.exactlyOne
+            Assert.That(failed.ToArray(), Has.All.EqualTo sent)
+            Assert.That(committed.OperationId, Is.EqualTo pending.OperationId)
+            Assert.That(committed.Change.IsSome, Is.True, serialize committed)
+            let waiting = localSaves copy repositoryId |> Array.exactlyOne
+            Assert.That(waiting.RequestJson, Is.EqualTo pending.RequestJson)
+            Assert.That(waiting.Terminal || waiting.Receipt.IsSome, Is.False)
+            let! _ = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "run")
+            let attempts = replies.ToArray()
+            Assert.That(attempts.Length, Is.EqualTo 2)
+            Assert.That(attempts[1], Is.EqualTo((sent, committed)))
+            let finished = localSaves copy repositoryId |> Array.exactlyOne
+            Assert.That(finished.Terminal, Is.True)
+            Assert.That(finished.Receipt, Is.EqualTo(Some committed))
+        }
+
+    /// Issue #1687. The new child survives both orders of submission and delivery of the ancestor deletes.
+    [<TestCase(false, false, "stale");
+      TestCase(false, true, "stale");
+      TestCase(true, false, "stale");
+      TestCase(true, true, "stale");
+      TestCase(false, false, "pull");
+      TestCase(false, true, "pull");
+      TestCase(true, false, "pull");
+      TestCase(true, true, "pull");
+      TestCase(false, false, "reuse");
+      TestCase(true, false, "retry")>]
+    let DeletedLocationCreation (nested: bool) (emptyDirectory: bool) (scenario: string) =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "deleted-location"
+            use proxy = createdProxy
+            let! originals, relative = deleteLocationAsync copyA copyB repositoryId proxy nested
+
+            // A replacement directory owns the name, but B still submits against the deleted directory's ID.
+            let! destination =
+                if scenario = "reuse" then
+                    occupyDirectoryAsync repositoryId { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } relative
+                else
+                    Task.FromResult(Array.last originals)
+
+            let childName = if emptyDirectory then "Empty" else "new.txt"
+            let child = $"{relative}/{childName}"
+            let path = Path.Combine(copyB, "Library", child)
+            let text = "created on B before it saw the delete"
+
+            /// Save on B either before starting the CLI or while its first pull is in flight.
+            let save () =
+                if emptyDirectory then
+                    Directory.CreateDirectory(path) |> ignore
+                else
+                    File.WriteAllText(path, text)
+
+            let observed = ConcurrentQueue<LibraryItemDto array * string * int * bool>()
+
+            /// Observe B's applied cursor before any pull can deliver A's deletes.
+            let cursor () = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.AppliedCursor
+            let staleCursor = cursor ()
+            let priorPulls = proxy.RequestedCursors.Length
+
+            if scenario = "pull" then proxy.BeforeNextChangesGet(save) else save ()
+
+            proxy.BeforeNextSubmit(fun () ->
+                let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
+
+                let kept =
+                    if emptyDirectory then
+                        Directory.Exists(path)
+                        && Directory.EnumerateFileSystemEntries(path) |> Seq.isEmpty
+                    else
+                        File.Exists(path) && File.ReadAllText(path) = text
+
+                observed.Enqueue((items, cursor (), proxy.RequestedCursors.Length - priorPulls, kept))
+                Task.CompletedTask)
+
+            if scenario = "retry" then
+                do! recoverBlockedCreateAsync copyB repositoryId proxy
+            else
+                let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+                ()
+
+            let ids = originals |> Array.map (fun item -> item.ItemId)
+            let items, atSubmit, pulls, kept = observed.ToArray() |> Array.exactlyOne
+            Assert.That(kept, Is.True)
+            Assert.That(items |> Array.map (fun item -> item.ItemId), Is.EquivalentTo ids)
+
+            if scenario = "pull" then
+                Assert.That(pulls, Is.Positive)
+                Assert.That(items |> Array.forall (fun item -> item.Tombstone.IsSome), Is.True)
+                Assert.That(atSubmit, Is.Not.EqualTo staleCursor)
+            else
+                Assert.That(pulls, Is.Zero, "B must submit before requesting A's deletes.")
+                Assert.That(items |> Array.forall (fun item -> item.Tombstone.IsNone), Is.True)
+                Assert.That(atSubmit, Is.EqualTo staleCursor)
+
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let folders = if nested then [| "Outer"; relative |] else [| relative |]
+            let files = if emptyDirectory then [||] else [| child, text |]
+            let expected = if emptyDirectory then Array.append folders [| child |] else folders
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] files expected
+
+            let creation =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun op -> op.Direction = "local")
+                |> Array.exactlyOne
+
+            Assert.That(creation.SourcePath, Is.EqualTo $"Library/{child}")
+            Assert.That(creation.Terminal, Is.True)
+            let parent = (Array.last originals).ItemId
+            Assert.That((frozenRequest creation).DestinationParent.Value.ItemId, Is.EqualTo(Some parent))
+            let created = creation.Receipt.Value.Change.Value.Item
+            Assert.That(created.Namespace.Value.Parent.ItemId, Is.EqualTo(Some destination.ItemId))
+            let expectedParents = if scenario = "reuse" then [| destination.ItemId |] else ids
+
+            for copy in [| copyA; copyB |] do
+                if scenario = "reuse" then
+                    let original =
+                        Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                        |> Array.find (fun item -> item.ItemId = parent)
+
+                    Assert.That(original.Tombstone.IsSome, Is.True, copy)
+
+                let live =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                    |> Array.filter (fun item -> item.Tombstone.IsNone)
+                    |> Array.map (fun item -> item.ItemId)
+
+                Assert.That(live, Is.EquivalentTo(Array.append expectedParents [| created.ItemId |]), copy)
+                Assert.That((liveItemNamed copy repositoryId childName).ItemId, Is.EqualTo created.ItemId)
+
+            if scenario = "retry" then
+                File.WriteAllText(Path.Combine(copyB, "Library", "later.txt"), "after recovery")
+                let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] (Array.append files [| "later.txt", "after recovery" |]) expected
+        }
+
+    /// A replacement uses the old path, then leaves it before B submits against the original parent.
+    /// Restoring that parent must neither move the replacement's files nor block on B's retained child.
+    let private replacementLeavesAsync renamed emptyDirectory scenario =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "replacement-leaves"
+            use proxy = createdProxy
+            let edit = scenario = "edit"
+            let populated = scenario = "populated"
+            let renameRestart = scenario = "rename-restart"
+            let sameName = scenario <> "sibling" && scenario <> "restart"
+            let seed = if edit then Some "new.txt" else None
+            let! originals, name = deleteLocationWithFileAsync copyA copyB repositoryId proxy false seed
+            let edited = seed |> Option.map (liveItemNamed copyB repositoryId)
+            let original = Array.exactlyOne originals
+            let! replacement = occupyDirectoryAsync repositoryId { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } name
+            Assert.That(replacement.ItemId, Is.Not.EqualTo original.ItemId)
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+            let child = if emptyDirectory then "Empty" else "new.txt"
+
+            let other =
+                if not sameName then "other.txt"
+                elif emptyDirectory then "Empty/other.txt"
+                else child
+
+            if renamed then
+                if sameName && emptyDirectory then
+                    Directory.CreateDirectory(Path.Combine(copyA, "Library", name, child)) |> ignore
+                    let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                    ()
+
+                File.WriteAllText(Path.Combine(copyA, "Library", name, other), "belongs to Drafts")
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+
+                if renameRestart then
+                    do! renameOverHttpAsync repositoryId (liveItemNamed copyA repositoryId child) "Z"
+
+                do! renameOverHttpAsync repositoryId replacement "Drafts"
+                let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+                Assert.That((liveItemNamed copyA repositoryId "Drafts").ItemId, Is.EqualTo replacement.ItemId)
+            else
+                do! deleteOverHttpAsync repositoryId replacement
+
+            let relative = $"{name}/{child}"
+            let path = Path.Combine(copyB, "Library", relative)
+
+            if emptyDirectory then
+                Directory.CreateDirectory(path) |> ignore
+            else
+                File.WriteAllText(path, "belongs to Outer")
+
+            if populated then
+                File.WriteAllText(Path.Combine(path, "b.txt"), "captured under the live child")
+
+            if renameRestart then
+                // Stop after the live replacement's child moved, before its pending paths follow.
+                localSql
+                    copyB
+                    "CREATE TRIGGER interrupt_child_rename BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction='local' AND instr(OLD.operation_json,'Library/Outer/Empty')>0 AND instr(NEW.operation_json,'Library/Outer/Z')>0 BEGIN SELECT RAISE(ABORT,'child rename interrupted'); END;"
+                |> ignore
+
+                let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+                Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+                Assert.That(Directory.Exists(path), Is.False)
+                Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", name, "Z", "other.txt")), Is.EqualTo "belongs to Drafts")
+
+                let pending =
+                    Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                    |> Array.filter (fun op -> op.Direction = "local")
+                    |> Array.exactlyOne
+
+                Assert.That(pending.SourcePath, Is.EqualTo $"Library/{relative}")
+                Assert.That(pending.Terminal, Is.False)
+                localSql copyB "DROP TRIGGER interrupt_child_rename;" |> ignore
+
+            if scenario = "restart" then
+                // Stop only on the return from Drafts, after the restored parent has been prepared.
+                localSql
+                    copyB
+                    "CREATE TRIGGER interrupt_return BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction='local' AND instr(OLD.operation_json,'Library/Drafts/new.txt')>0 AND instr(NEW.operation_json,'Library/Drafts/new.txt')=0 BEGIN SELECT RAISE(ABORT,'return interrupted'); END;"
+                |> ignore
+
+                let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+                Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+                let pending = localSaves copyB repositoryId |> Array.exactlyOne
+                Assert.That(pending.SourcePath, Is.EqualTo "Library/Drafts/new.txt")
+                Assert.That(File.ReadAllText(path), Is.EqualTo "belongs to Outer")
+                Assert.That(File.Exists(Path.Combine(copyB, "Library", "Drafts", child)), Is.False)
+                localSql copyB "DROP TRIGGER interrupt_return;" |> ignore
+
+            // Run a full capture again to detect any duplicate submission.
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let files = if emptyDirectory then [||] else [| relative, "belongs to Outer" |]
+
+            let files =
+                if renameRestart then
+                    [| "Drafts/Z/other.txt", "belongs to Drafts" |]
+                elif renamed then
+                    Array.append files [| $"Drafts/{other}", "belongs to Drafts" |]
+                else
+                    files
+
+            let files =
+                if populated then
+                    Array.append files [| "Drafts/Empty/b.txt", "captured under the live child" |]
+                else
+                    files
+
+            let folders =
+                if renameRestart then
+                    [| name; relative; "Drafts"; "Drafts/Z" |]
+                elif sameName && emptyDirectory then
+                    [| name; relative; "Drafts"; "Drafts/Empty" |]
+                elif renamed then
+                    [| name; "Drafts" |]
+                elif emptyDirectory then
+                    [| name; relative |]
+                else
+                    [| name |]
+
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] files folders
+
+            let local =
+                Grace.CLI.LibraryLocalState.readOperations (localDb copyB) repositoryId
+                |> Array.filter (fun op -> op.Direction = "local")
+
+            Assert.That(local.Length, Is.EqualTo(if populated then 2 else 1))
+
+            let pending =
+                local
+                |> Array.filter (fun op -> op.SourcePath = $"Library/{relative}")
+                |> Array.exactlyOne
+
+            Assert.That(pending.Terminal, Is.True)
+
+            if not edit then
+                Assert.That((frozenRequest pending).DestinationParent.Value.ItemId, Is.EqualTo(Some original.ItemId))
+
+            for copy in [| copyA; copyB |] do
+                let childOf parent =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                    |> Array.filter (fun item ->
+                        item.Namespace
+                        |> Option.exists (fun ns -> ns.Name = child && ns.Parent.ItemId = Some parent))
+                    |> Array.exactlyOne
+
+                let saved = childOf original.ItemId
+                Assert.That(saved.ItemId, Is.EqualTo pending.Receipt.Value.Change.Value.Item.ItemId)
+                Assert.That(saved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some original.ItemId))
+
+                if edit then
+                    Assert.That(saved.ItemId, Is.EqualTo edited.Value.ItemId)
+
+                if populated then
+                    let nested =
+                        local
+                        |> Array.filter (fun op -> op.SourcePath = "Library/Drafts/Empty/b.txt")
+                        |> Array.exactlyOne
+
+                    Assert.That(nested.Terminal, Is.True)
+                    Assert.That((frozenRequest nested).DestinationParent.Value.ItemId, Is.EqualTo(Some (childOf replacement.ItemId).ItemId))
+
+                if renamed then
+                    Assert.That((liveItemNamed copy repositoryId "Drafts").ItemId, Is.EqualTo replacement.ItemId)
+
+                    if renameRestart then
+                        let moved = liveItemNamed copy repositoryId "Z"
+                        Assert.That(moved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some replacement.ItemId))
+                        Assert.That(moved.ItemId, Is.EqualTo (liveItemNamed copyA repositoryId "Z").ItemId)
+                        Assert.That(moved.ItemId, Is.Not.EqualTo saved.ItemId)
+                    elif sameName then
+                        Assert.That((childOf replacement.ItemId).ItemId, Is.Not.EqualTo saved.ItemId)
+                    else
+                        Assert.That((liveItemNamed copy repositoryId "other.txt").Namespace.Value.Parent.ItemId, Is.EqualTo(Some replacement.ItemId))
+        }
+
+    /// A replacement can be renamed away with its own file or deleted before the original parent returns.
+    [<TestCase(true, false); TestCase(false, false); TestCase(false, true)>]
+    let DeletedLocationReplacementLeaves (renamed: bool) (emptyDirectory: bool) = replacementLeavesAsync renamed emptyDirectory "sibling"
+
+    /// Both parents can own distinct children with the same name. Replay also runs capture after a failed path update.
+    [<TestCase("file"); TestCase("directory"); TestCase("restart")>]
+    let DeletedLocationReplacementRecovery (scenario: string) = replacementLeavesAsync true (scenario = "directory") scenario
+
+    /// Edits follow the original item. Pending children of the live replacement stay under that replacement.
+    [<TestCase("edit"); TestCase("populated")>]
+    let DeletedLocationReplacementOwnership (scenario: string) = replacementLeavesAsync true (scenario = "populated") scenario
+
+    /// A prepared rename of the live child must replay before the original parent returns.
+    [<Test>]
+    let DeletedLocationChildRenameRestart () = replacementLeavesAsync true true "rename-restart"
+
+    /// A file took the deleted directory's name. Stop B after the rename on disk but before SQLite records it.
+    /// A fresh CLI must find the retained child without creating it again or overwriting A's file.
+    [<Test>]
+    let InterruptedDeletedLocationCreation () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "retained-child"
+            use proxy = createdProxy
+            let! originals, name = deleteLocationAsync copyA copyB repositoryId proxy false
+            let parent = Array.exactlyOne originals
+            let occupant = "A took the name"
+            let child = "B kept the child"
+            File.WriteAllText(Path.Combine(copyA, "Library", name), occupant)
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let incoming = liveItemNamed copyA repositoryId name
+            File.WriteAllText(Path.Combine(copyB, "Library", name, "new.txt"), child)
+
+            // Only the rewrite of the local child's path should fail. Its saved receipt must survive.
+            let originalPath = $"Library/{name}/new.txt"
+
+            localSql
+                copyB
+                $"CREATE TRIGGER interrupt_retained_path BEFORE UPDATE OF operation_json ON library_operations WHEN OLD.direction='local' AND instr(NEW.operation_json,'Library/{name}.conflict-')>0 AND instr(OLD.operation_json,'Library/{name}.conflict-')=0 BEGIN SELECT RAISE(ABORT,'retained path interrupted'); END;"
+            |> ignore
+
+            let! stopped = runGraceAsync copyB proxy.BaseAddress (syncCommand "run")
+            Assert.That(stopped.ExitCode, Is.Not.Zero, stopped.StandardOutput + stopped.StandardError)
+            let pending = localSaves copyB repositoryId |> Array.exactlyOne
+            Assert.That(pending.SourcePath, Is.EqualTo originalPath)
+            Assert.That(pending.Terminal, Is.False)
+            let accepted = pending.Receipt.Value.Change.Value.Item
+            let provisional = conflictCopyName name pending.OperationId
+            Assert.That(File.ReadAllText(Path.Combine(copyB, "Library", provisional, "new.txt")), Is.EqualTo child)
+            localSql copyB "DROP TRIGGER interrupt_retained_path;" |> ignore
+
+            let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
+            let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
+            let finished = localSaves copyB repositoryId |> Array.exactlyOne
+            Assert.That(finished.OperationId, Is.EqualTo pending.OperationId)
+            Assert.That(finished.Receipt, Is.EqualTo pending.Receipt)
+            Assert.That(finished.Terminal, Is.True)
+
+            let restored =
+                Grace.CLI.LibraryLocalState.readItems (localDb copyA) repositoryId
+                |> Array.find (fun item -> item.ItemId = parent.ItemId)
+
+            let restoredName = restored.Namespace.Value.Name
+            Assert.That(restoredName, Is.EqualTo provisional)
+            let files = [| name, occupant; $"{restoredName}/new.txt", child |]
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] files [| restoredName |]
+
+            for copy in [| copyA; copyB |] do
+                Assert.That((liveItemNamed copy repositoryId name).ItemId, Is.EqualTo incoming.ItemId)
+                Assert.That((liveItemNamed copy repositoryId restoredName).ItemId, Is.EqualTo parent.ItemId)
+                let saved = liveItemNamed copy repositoryId "new.txt"
+                Assert.That(saved.ItemId, Is.EqualTo accepted.ItemId)
+                Assert.That(saved.Namespace.Value.Parent.ItemId, Is.EqualTo(Some parent.ItemId))
+        }
+
+    /// Issue #1687. Only API callers send Move. The same refusal must leave the source and deleted parent alone.
+    [<Test>]
+    let DeletedLocationMove () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "deleted-move"
+            use proxy = createdProxy
+            File.WriteAllText(Path.Combine(copyA, "Library", "stay.txt"), "unchanged")
+            let! folders, _ = deleteLocationAsync copyA copyB repositoryId proxy false
+            let source = liveItemNamed copyB repositoryId "stay.txt"
+            let move = Parameters.Library.SubmitLibraryChangeParameters()
+            move.OwnerId <- ownerId
+            move.OrganizationId <- organizationId
+            move.RepositoryId <- repositoryId.ToString("D")
+            move.OperationId <- Guid.NewGuid()
+            move.ItemId <- Nullable source.ItemId
+            move.ItemKind <- source.ItemKind
+            move.ChangeKind <- ChangeKind.Move
+            move.NamespacePrecondition <- Some { ItemId = source.ItemId; ExpectedNamespaceVersion = source.Namespace.Value.NamespaceVersion }
+            move.DestinationParent <- Some { Kind = "item"; LibraryPath = None; ItemId = Some folders[0].ItemId }
+            move.CorrelationId <- generateCorrelationId ()
+
+            /// Send the identical request again to check the permanent refusal.
+            let submit () =
+                task {
+                    use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent move)
+                    return! requireReturnValueAsync<LibraryOperationReceiptDto> response
+                }
+
+            let! refused = submit ()
+            Assert.That(refused.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned))
+            Assert.That(refused.Change.IsNone, Is.True)
+            let! again = submit ()
+            Assert.That(again, Is.EqualTo refused)
+
+            for copy in [| copyA; copyB |] do
+                let! _ = requireGraceSuccessAsync copy proxy.BaseAddress (syncCommand "run")
+                Assert.That(liveItemNamed copy repositoryId "stay.txt", Is.EqualTo source)
+
+                let deleted =
+                    Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                    |> Array.find (fun item -> item.ItemId = folders[0].ItemId)
+
+                Assert.That(deleted.Tombstone.IsSome, Is.True)
+
+            do! requireConvergedAsync proxy.BaseAddress [| copyA; copyB |] [| "stay.txt", "unchanged" |] [||]
         }

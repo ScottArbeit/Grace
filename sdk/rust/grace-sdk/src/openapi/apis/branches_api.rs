@@ -861,7 +861,7 @@ pub async fn enable_branch_tag(configuration: &configuration::Configuration, ena
     }
 }
 
-/// Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read; use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash.
+/// Gets the branch selected by BranchId or BranchName. Sha256Hash, ReferenceId, and IncludeDeleted are accepted but not read. Use /branch/getVersion to look up a version by SHA-256 or BLAKE3 hash. With IncludeSwitchSaveProtection, Properties.SwitchSaveProtectedReferenceId contains the latest ReferenceId as a UUID string only when the caller can observe it and it protects a no-op Branch Switch. Commits qualify at any age. Saves and Checkpoints must be under 24 hours old and their stored deletion deadline must cover the current Save retention period from creation. Missing evidence keeps the Save.
 pub async fn get_branch(configuration: &configuration::Configuration, get_branch_parameters: models::GetBranchParameters) -> Result<models::BranchReturnValue, Error<GetBranchError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_branch_parameters = get_branch_parameters;
@@ -1394,7 +1394,7 @@ pub async fn list_branch_saves(configuration: &configuration::Configuration, get
     }
 }
 
-/// Gets the tag references for the specified branch.
+/// Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
 pub async fn list_branch_tags(configuration: &configuration::Configuration, get_references_parameters: models::GetReferencesParameters) -> Result<models::ReferenceListReturnValue, Error<ListBranchTagsError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_references_parameters = get_references_parameters;

@@ -163,49 +163,7 @@ module LibraryConflictCopyMoveTests =
         |> LibraryOperation.prepare checkpoint
         |> LibraryOperation.complete
 
-    /// Conflict-copy names read back into the name they came from and the operation id prefix they carry, by the shared
-    /// rule's own output. Names that aren't conflict copies have no reading.
-    [<Test>]
-    let ``a conflict-copy name reads back into its original name and operation`` () =
-        let operationId = Guid.Parse "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"
-
-        for original, attempt in
-            [
-                "Photos", 0
-                "notes.txt", 0
-                "notes.txt", 2
-                "a.tar.gz", 0
-                "report.7z", 1
-            ] do
-            let name = conflictName "Library" original operationId attempt
-
-            Assert.That(conflictCopyNameReadings name, Does.Contain { OriginalName = original; OperationIdPrefix = "1a2b3c4d5"; Attempt = attempt }, name)
-
-            Assert.That(conflictCopyNameOf "Library" operationId name, Is.True, name)
-
-        Assert.Multiple(
-            Action (fun () ->
-                for name in
-                    [
-                        "Photos"
-                        "notes.txt"
-                        "x.conflict-12345678.txt"
-                        "x.conflict-XYZXYZXYZ"
-                        "x.conflict-1a2b3c4d5txt"
-                        ""
-                    ] do
-                    Assert.That(conflictCopyNameReadings name, Is.Empty, name)
-
-                Assert.That(
-                    conflictCopyNameOf "Library" (Guid.NewGuid()) (conflictName "Library" "notes.txt" operationId 0),
-                    Is.False,
-                    "Another operation's name."
-                ))
-        )
-
-    /// Every name the server's rule makes reads back to its operation, including names whose extension is all digits
-    /// (bundle.001 isn't attempt 1 of "bundle"), a dotfile, an extension past Int32, and later attempts. The stored
-    /// receipt's exact name is the destination.
+    /// The receipt places the copy at the exact name the server chose, including numeric extensions and later attempts.
     [<Test>]
     let ``every server-made conflict-copy name names its operation``
         ([<Values(".config", "bundle.001", "ledger.2026.123", "ledger.2147483648", "notes.txt", "Photos")>] original: string)
@@ -218,16 +176,12 @@ module LibraryConflictCopyMoveTests =
             create
             |> withReceipt ChangeKind.CreateFile (item ItemKind.File copy (Some "b0")) (Some(Guid.NewGuid()))
 
-        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True, copy)
-
         Assert.That(
-            operationOfConflictCopyName "Library" [| create |] copy
-            |> Option.map (fun value -> value.OperationId),
-            Is.EqualTo(Some create.OperationId),
+            conflictCopyPlacement rootPath received
+            |> Option.map snd,
+            Is.EqualTo(Some $"Library/{copy}"),
             copy
         )
-
-        Assert.That(conflictCopyPath rootPath received, Is.EqualTo(Some $"Library/{copy}"), copy)
 
     /// Review P3 (round 3): a legal name whose extension leaves no room beside the suffix, such as "x." and 240 more
     /// bytes, gets the whole-name form, cut to fit, sometimes short of the budget when the next rune doesn't fit. The
@@ -243,140 +197,7 @@ module LibraryConflictCopyMoveTests =
 
         Assert.That(copy.StartsWith("x." + rune, StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
         Assert.That(copy.Length, Is.LessThan(original.Length + 19), "Cut to fit.")
-        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True)
-
-        Assert.That(
-            operationOfConflictCopyName "Library" [| create |] copy
-            |> Option.map (fun value -> value.OperationId),
-            Is.EqualTo(Some create.OperationId)
-        )
-
-    /// Review P3 (round 4): a name no legal original can produce isn't a conflict copy of the operation, though it carries
-    /// its suffix. Forty x's, a dot and 195 b's would keep their extension and lose the stem, not be cut whole; "CON" can't
-    /// be a Library name at all.
-    [<Test>]
-    let ``a name no legal original produces doesn't name its operation`` () =
-        let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
-
-        let suffix =
-            ".conflict-"
-            + create.OperationId.ToString("N").Substring(0, 9)
-
-        let neverMade = String('x', 40) + "." + String('b', 195) + suffix
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(Text.Encoding.UTF8.GetByteCount neverMade, Is.EqualTo 255)
-                Assert.That(conflictCopyNameOf "Library" create.OperationId neverMade, Is.False, "No legal original is cut to that.")
-                Assert.That(conflictCopyNameOf "Library" create.OperationId ("CON" + suffix), Is.False, "CON isn't a legal original.")
-                Assert.That(operationOfConflictCopyName "Library" [| create |] neverMade, Is.EqualTo None))
-        )
-
-    /// Review P3 (round 5): Windows allows a filename with an unpaired UTF-16 surrogate, which normalization can't read.
-    /// No Library item can have such a name, so a conflict-copy name made from one names no operation, and looking it up
-    /// doesn't throw. The rule keeps the extension as it is, so the surrogate, high or low, stays in the copy's name.
-    [<Test>]
-    let ``a name with an unpaired surrogate doesn't name its operation`` ([<Values(0xD800, 0xDC00)>] surrogate: int) =
-        let original = $"notes.{string (char surrogate)}txt"
-        let create = captured "Library/notes.txt" "b0" (SavedBase.NewFile(placement "notes.txt")) 1L
-        let copy = conflictName "Library" original create.OperationId 0
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(carriesOperationId create.OperationId copy, Is.True)
-                Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.False)
-                Assert.That(operationOfConflictCopyName "Library" [| create |] copy, Is.EqualTo None))
-        )
-
-    /// Review P3 (round 4): an original whose kept extension would leave only a device name of its stem gets the whole-name
-    /// form, cut to fit, and the name alone still names its operation.
-    [<Test>]
-    let ``a cut conflict-copy name made instead of a device name still names its operation`` () =
-        let original = "Console." + String('a', 232)
-        let create = captured $"Library/{original}" "b0" (SavedBase.NewFile(placement original)) 1L
-        let copy = conflictName "Library" original create.OperationId 0
-
-        Assert.That(copy.StartsWith("Console.aaa", StringComparison.Ordinal), Is.True, "The whole-name form, cut to fit.")
-        Assert.That(conflictCopyNameOf "Library" create.OperationId copy, Is.True)
-
-    /// Every name the shared rule makes from a legal original names its operation: a fixed-seed sweep of long legal
-    /// names. A short head (sometimes the start of a device name) and, often, a dot, then a long body of runes of every
-    /// UTF-8 length, so extensions are often too long to keep and stems are cut on and off rune boundaries.
-    [<Test>]
-    let ``every conflict-copy name made from a legal original names its operation`` ([<Values(0, 4)>] deepFolders: int) =
-        // Deep folders leave the path limit (#1126) less room than the segment limit, so it cuts most names.
-        let parentPath = String.Join("/", Array.append [| "Library" |] (Array.init deepFolders (fun index -> String(char (int 'p' + index), 200))))
-
-        let random = Random(1148)
-
-        let heads =
-            [|
-                "a"
-                "."
-                "Con"
-                "sole"
-                "LPT1"
-                "é"
-                "x"
-            |]
-
-        let body = [| "a"; "b"; "é"; "€"; "😀" |]
-        let operationId = Guid.NewGuid()
-        let mutable checkedNames = 0
-        let mutable cutNames = 0
-
-        for _ in 1..3000 do
-            let builder = Text.StringBuilder()
-
-            for _ in 1 .. random.Next(1, 5) do
-                builder.Append(heads[random.Next(heads.Length)])
-                |> ignore
-
-            if random.Next(3) > 0 then builder.Append('.') |> ignore
-
-            let budget = random.Next(200, 256)
-
-            while Text.Encoding.UTF8.GetByteCount(builder.ToString()) < budget do
-                builder.Append(body[random.Next(body.Length)])
-                |> ignore
-
-            let mutable original = builder.ToString()
-
-            while Text.Encoding.UTF8.GetByteCount original > MaximumSegmentBytes do
-                original <-
-                    original.Substring(
-                        0,
-                        original.Length
-                        - (if Char.IsLowSurrogate(original[original.Length - 1]) then 2 else 1)
-                    )
-
-            if normalizeName original = Ok original then
-                for attempt in [ 0; 1; 12 ] do
-                    let copy = conflictName parentPath original operationId attempt
-                    checkedNames <- checkedNames + 1
-
-                    if not (copy.Contains(Path.GetFileNameWithoutExtension original, StringComparison.Ordinal)) then
-                        cutNames <- cutNames + 1
-
-                    Assert.That(conflictCopyNameOf parentPath operationId copy, Is.True, $"{original} ({attempt})")
-
-        Assert.That(checkedNames, Is.GreaterThan 3000)
-        Assert.That(cutNames, Is.GreaterThan 1000, "Most names are cut.")
-
-    /// The name finds its operation among this copy's operations, and only when exactly one carries it.
-    [<Test>]
-    let ``a conflict-copy name finds the one operation whose id it carries`` () =
-        let create = captured "Library/Photos" "b0" (SavedBase.NewFile(placement "Photos")) 1L
-        let other = captured "Library/Other" "o" (SavedBase.NewFile(placement "Other")) 2L
-        let name = conflictName "Library" "Photos" create.OperationId 0
-
-        Assert.That(
-            operationOfConflictCopyName "Library" [| other; create |] name
-            |> Option.map (fun value -> value.OperationId),
-            Is.EqualTo(Some create.OperationId)
-        )
-
-        Assert.That(operationOfConflictCopyName "Library" [| other |] name, Is.EqualTo None)
+        Assert.That(carriesOperationId create.OperationId copy, Is.True)
 
     /// What's on the in-memory disk: each repository-relative path's kind and, for a file, its bytes.
     type private Disk = Map<string, Grace.Types.Common.ItemKind * string>
@@ -737,7 +558,7 @@ module LibraryConflictCopyMoveTests =
                     "Terminal."
                 )
 
-                Assert.That(conflictCopyPath rootPath plain, Is.EqualTo None))
+                Assert.That(conflictCopyPlacement rootPath plain, Is.EqualTo None))
         )
 
     /// The rule leaves what it can't decide alone: nothing to move when the entry is gone or is the other kind, and no
@@ -805,9 +626,14 @@ module LibraryConflictCopyMoveTests =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(conflictCopyPath rootPath (receipt elsewhere), Is.EqualTo None)
-                Assert.That(conflictCopyPath rootPath (receipt otherName), Is.EqualTo None)
-                Assert.That(conflictCopyPath rootPath (receipt mine), Is.EqualTo(Some $"Library/{mineName}")))
+                Assert.That(conflictCopyPlacement rootPath (receipt elsewhere), Is.EqualTo None)
+                Assert.That(conflictCopyPlacement rootPath (receipt otherName), Is.EqualTo None)
+
+                Assert.That(
+                    conflictCopyPlacement rootPath (receipt mine)
+                    |> Option.map snd,
+                    Is.EqualTo(Some $"Library/{mineName}")
+                ))
         )
 
     /// The receipt names the parent folder by item, and the copy goes beside the entry in the folder that item is in

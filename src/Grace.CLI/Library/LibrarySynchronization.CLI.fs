@@ -121,18 +121,16 @@ module internal LibrarySynchronization =
     let private MaximumCatalogSwitchesPerRun = 3
 
     /// Rejects active commands after their lease-protected participation read observes pause.
-    let private requireActive (current: RepositoryState) = if current.Paused then raise (LibraryPausedException())
+    let private requireActive (current: RepositoryState) =
+        if current.Paused then
+            raise (LibraryPausedException())
 
     /// Maps an accepted relative path into the configured working root.
     let private fullPath (configuration: GraceConfiguration) relative =
-        let normalized =
-            normalizeRepositoryRelativePath relative
-            |> Result.defaultWith invalidOp
+        let normalized = normalizeRepositoryRelativePath relative |> Result.defaultWith invalidOp
 
         let root =
-            Path
-                .GetFullPath(configuration.RootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar)
+            Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
             + string Path.DirectorySeparatorChar
 
         let result = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)))
@@ -170,9 +168,7 @@ module internal LibrarySynchronization =
         | _ -> invalidOp "Library parent does not identify a configured root or materialized directory."
 
     /// Finds the first live materialized item with this identity.
-    let private findLiveItem (items: LibraryItemDto array) id =
-        items
-        |> Array.find (fun item -> item.ItemId = id && item.Tombstone.IsNone)
+    let private findLiveItem (items: LibraryItemDto array) id = items |> Array.find (fun item -> item.ItemId = id && item.Tombstone.IsNone)
 
     /// Resolves a parent from the materialized snapshot.
     let private parentPath items = parentPathWith (findLiveItem items)
@@ -196,19 +192,15 @@ module internal LibrarySynchronization =
             items
             |> Array.tryFind (fun item -> item.ItemId = id && item.Tombstone.IsNone)
             |> Option.bind (fun item -> item.Namespace)
-            |> Option.bind (fun ns ->
-                tryParentPath items ns.Parent
-                |> Option.map (fun path -> path + "/" + ns.Name))
+            |> Option.bind (fun ns -> tryParentPath items ns.Parent |> Option.map (fun path -> path + "/" + ns.Name))
         | _ -> None
 
     /// #1144: where an item sits on disk now, through deleted folders too. A deleted folder that still holds a kept save
-    /// stays at its last name, so a path is each folder's current name if it's live and its last name if it isn't.
+    /// may move to a provisional name. This walk uses last namespaces for delete checks. For actual
+    /// retained locations, follow the pending SourcePath prefixes in retainedAncestors.
     let rec private diskPath (items: LibraryItemDto array) (item: LibraryItemDto) =
         item.Namespace
-        |> Option.orElse (
-            item.Tombstone
-            |> Option.map (fun tombstone -> tombstone.LastNamespace)
-        )
+        |> Option.orElse (item.Tombstone |> Option.map (fun tombstone -> tombstone.LastNamespace))
         |> Option.bind (fun ns ->
             match ns.Parent.Kind, ns.Parent.LibraryPath, ns.Parent.ItemId with
             | "root", Some root, None -> Some(root + "/" + ns.Name)
@@ -234,12 +226,9 @@ module internal LibrarySynchronization =
             match parent.ItemId with
             | None -> []
             | Some id ->
-                let previous =
-                    items
-                    |> Array.find (fun value -> value.ItemId = id)
+                let previous = items |> Array.find (fun value -> value.ItemId = id)
 
-                previous
-                :: parents previous.Namespace.Value.Parent
+                previous :: parents previous.Namespace.Value.Parent
 
         let prior =
             items
@@ -248,15 +237,9 @@ module internal LibrarySynchronization =
 
         let ns =
             item.Namespace
-            |> Option.orElseWith (fun () ->
-                item.Tombstone
-                |> Option.map (fun value -> value.LastNamespace))
+            |> Option.orElseWith (fun () -> item.Tombstone |> Option.map (fun value -> value.LastNamespace))
 
-        List.append
-            prior
-            (ns
-             |> Option.map (fun value -> parents value.Parent)
-             |> Option.defaultValue [])
+        List.append prior (ns |> Option.map (fun value -> parents value.Parent) |> Option.defaultValue [])
         |> List.toArray
 
     /// Builds a complete-byte comparison key from an accepted content descriptor.
@@ -276,15 +259,9 @@ module internal LibrarySynchronization =
                         failure
                         |> Option.map (fun value -> NodaTime.Instant.FromUnixTimeTicks value.AtUnixTicks)
                     LastErrorPath = failure |> Option.bind (fun value -> value.Path)
-                    LastErrorOperationId =
-                        failure
-                        |> Option.bind (fun value -> value.OperationId)
-                    NextStep =
-                        failure
-                        |> Option.map (fun value -> value.NextStep)
-                    LastSuccessfulSyncAt =
-                        health.LastSuccessAtUnixTicks
-                        |> Option.map NodaTime.Instant.FromUnixTimeTicks
+                    LastErrorOperationId = failure |> Option.bind (fun value -> value.OperationId)
+                    NextStep = failure |> Option.map (fun value -> value.NextStep)
+                    LastSuccessfulSyncAt = health.LastSuccessAtUnixTicks |> Option.map NodaTime.Instant.FromUnixTimeTicks
                 }
 
             let empty =
@@ -331,9 +308,7 @@ module internal LibrarySynchronization =
                 Source = source
                 Message = ex.Message
                 Path = failure.Path |> Option.orElse fallbackPath
-                OperationId =
-                    failure.OperationId
-                    |> Option.orElse fallbackOperationId
+                OperationId = failure.OperationId |> Option.orElse fallbackOperationId
                 NextStep = failure.NextStep
                 AtUnixTicks = getCurrentInstant().ToUnixTimeTicks()
             }
@@ -414,8 +389,7 @@ module internal LibrarySynchronization =
             readRepository configuration.GraceStatusFile configuration.RepositoryId
             |> Option.iter requireActive
 
-            if (readRepository configuration.GraceStatusFile configuration.RepositoryId)
-                .IsNone then
+            if (readRepository configuration.GraceStatusFile configuration.RepositoryId).IsNone then
                 do! LibraryBaseline.startWith ignore (baselineRemote configuration correlationId) configuration
 
             return! status configuration
@@ -442,20 +416,19 @@ module internal LibrarySynchronization =
             | Some current when current.Paused -> ()
             | Some current ->
                 for path in paths do
-                    let relative =
-                        Path
-                            .GetRelativePath(configuration.RootDirectory, path)
-                            .Replace('\\', '/')
+                    let relative = Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/')
 
-                    if current.Catalog.Libraries
-                       |> Array.exists (fun root -> relative.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)) then
+                    if
+                        current.Catalog.Libraries
+                        |> Array.exists (fun root -> relative.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+                    then
                         try
                             let observed = LibraryFilesystem.watchFingerprint path
 
                             consumeEcho configuration.GraceStatusFile configuration.RepositoryId relative observed
                             |> ignore
-                        with
-                        | LibraryFilesystem.CaptureSourceLocked -> retry path
+                        with LibraryFilesystem.CaptureSourceLocked ->
+                            retry path
 
                 pruneClassified configuration.GraceStatusFile configuration.RepositoryId 128
         }
@@ -488,27 +461,32 @@ module internal LibrarySynchronization =
 
     /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
     /// so creating or using that folder can't follow a junction or land beside a file.
-    let private requireOrdinaryAncestry (configuration: GraceConfiguration) (library: string) =
-        let workingRoot =
-            Path
-                .GetFullPath(configuration.RootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar)
+    let internal requireOrdinaryAncestryWith
+        fileExists
+        directoryExists
+        (getAttributes: string -> FileAttributes)
+        (configuration: GraceConfiguration)
+        (library: string)
+        =
+        let workingRoot = Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
 
         let mutable current = Path.GetDirectoryName(fullPath configuration library)
 
-        while current.Length > workingRoot.Length do
-            if File.Exists(current) then
+        while not (isNull current) && current.Length > workingRoot.Length do
+            if fileExists current then
                 invalidOp $"A file is in the way of the Library folder '{library}'."
 
             if
-                Directory.Exists(current)
-                && File
-                    .GetAttributes(current)
-                    .HasFlag(FileAttributes.ReparsePoint)
+                directoryExists current
+                && (getAttributes current).HasFlag(FileAttributes.ReparsePoint)
             then
                 invalidOp $"Library synchronization does not follow reparse points above '{library}'."
 
             current <- Path.GetDirectoryName(current)
+
+    /// Checks the current filesystem before adopting or using a Library.
+    let private requireOrdinaryAncestry configuration library =
+        requireOrdinaryAncestryWith File.Exists Directory.Exists File.GetAttributes configuration library
 
     /// Requires an added Library's folder to be absent or an empty ordinary directory. Anything else stops sync with a
     /// next step and leaves the folder alone, so files that were there before it became a Library never sync.
@@ -519,13 +497,8 @@ module internal LibrarySynchronization =
         let occupied =
             File.Exists(path)
             || (Directory.Exists(path)
-                && (File
-                        .GetAttributes(path)
-                        .HasFlag(FileAttributes.ReparsePoint)
-                    || not (
-                        Directory.EnumerateFileSystemEntries(path)
-                        |> Seq.isEmpty
-                    )))
+                && (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)
+                    || not (Directory.EnumerateFileSystemEntries(path) |> Seq.isEmpty)))
 
         if occupied then
             raise (
@@ -555,19 +528,21 @@ module internal LibrarySynchronization =
 
                 let holdsWork =
                     items
-                    |> Array.exists (fun item ->
-                        item.Tombstone.IsNone
-                        && owns (itemPath items item))
+                    |> Array.exists (fun item -> item.Tombstone.IsNone && owns (itemPath items item))
                     || operations
                        |> Array.exists (fun operation ->
                            operation.Prepared
                            && not operation.Terminal
-                           && (owns operation.SourcePath
-                               || owns operation.TargetPath))
+                           && (owns operation.SourcePath || owns operation.TargetPath))
 
                 if holdsWork then
                     raise (
-                        LibrarySyncFailureException($"The Library folder '{library}' is missing on this copy.", Some library, None, missingRootNextStep library)
+                        LibrarySyncFailureException(
+                            $"The Library folder '{library}' is missing on this copy.",
+                            Some library,
+                            None,
+                            missingRootNextStep library
+                        )
                     )
 
                 requireAddableRoot configuration library
@@ -581,8 +556,7 @@ module internal LibrarySynchronization =
         task {
             let current = state configuration
 
-            if current.Baseline
-               |> Option.forall (fun baseline -> baseline.Applied) then
+            if current.Baseline |> Option.forall (fun baseline -> baseline.Applied) then
                 let! latest = getCatalog ()
 
                 if latest <> current.Catalog then
@@ -596,21 +570,13 @@ module internal LibrarySynchronization =
                             )
                         )
 
-                    normalizeLibraries latest.Libraries
-                    |> Result.defaultWith invalidOp
-                    |> ignore
+                    normalizeLibraries latest.Libraries |> Result.defaultWith invalidOp |> ignore
 
                     let added =
                         latest.Libraries
-                        |> Array.filter (fun library ->
-                            not (
-                                current.Catalog.Libraries
-                                |> Array.exists (pathsEqual library)
-                            ))
+                        |> Array.filter (fun library -> not (current.Catalog.Libraries |> Array.exists (pathsEqual library)))
 
-                    let requireAddable () =
-                        added
-                        |> Array.iter (requireAddableRoot configuration)
+                    let requireAddable () = added |> Array.iter (requireAddableRoot configuration)
 
                     selectCatalogWith requireAddable configuration.GraceStatusFile current latest
                     afterSwitch ()
@@ -629,17 +595,28 @@ module internal LibrarySynchronization =
     /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
     type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
 
+    /// Checks every materialized parent before reading the file selected for rename.
+    let internal requireRenameParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (sourceFull: string) =
+        let mutable parent = Path.GetDirectoryName(sourceFull)
+
+        let root = Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent) && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent).HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library rename requires ordinary materialized directories."
+
+            parent <- Path.GetDirectoryName(parent)
+
     /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent. A
     /// retired rejection is a record, not an intent: rerunning the command selects again with the same checks as a first
     /// run, under a new operation.
     let internal selectRenameWith afterIntent (configuration: GraceConfiguration) sourcePath newName =
-        let source =
-            normalizeRepositoryRelativePath sourcePath
-            |> Result.defaultWith invalidOp
+        let source = normalizeRepositoryRelativePath sourcePath |> Result.defaultWith invalidOp
 
-        let name =
-            normalizeName newName
-            |> Result.defaultWith invalidOp
+        let name = normalizeName newName |> Result.defaultWith invalidOp
 
         let current = state configuration
         requireActive current
@@ -656,29 +633,23 @@ module internal LibrarySynchronization =
         // A rejection not yet retired, and an unknown outcome, resume the same operation so a rename never doubles.
         | Some operation when not operation.Terminal -> operation
         // A completed rename reports completion again. A retired rejection falls through to a fresh selection.
-        | Some operation when
-            operation.Accepted.IsSome
-            && not (File.Exists(fullPath configuration source))
-            ->
-            operation
+        | Some operation when operation.Accepted.IsSome && not (File.Exists(fullPath configuration source)) -> operation
         | _ ->
-            if current.Baseline.IsSome
-               || current.State <> "current"
-               || operations
-                  |> Array.exists (fun operation -> not operation.Terminal) then
+            if
+                current.Baseline.IsSome
+                || current.State <> "current"
+                || operations |> Array.exists (fun operation -> not operation.Terminal)
+            then
                 invalidOp "Library rename requires completed onboarding and no incompatible pending work. Resume the existing operation first."
 
             let items = readItems configuration.GraceStatusFile configuration.RepositoryId
 
             let item =
                 items
-                |> Array.tryFind (fun item ->
-                    item.Tombstone.IsNone
-                    && pathsEqual (itemPath items item) source)
+                |> Array.tryFind (fun item -> item.Tombstone.IsNone && pathsEqual (itemPath items item) source)
                 |> Option.defaultWith (fun () -> invalidOp "Library rename requires a materialized file.")
 
-            if item.ItemKind <> ItemKind.File
-               || item.Content.IsNone then
+            if item.ItemKind <> ItemKind.File || item.Content.IsNone then
                 invalidOp "Library rename accepts files only."
 
             let ns = item.Namespace.Value
@@ -689,37 +660,23 @@ module internal LibrarySynchronization =
             let target = parentPath items ns.Parent + "/" + name
             let sourceFull = fullPath configuration source
             let targetFull = fullPath configuration target
-            let mutable parent = Path.GetDirectoryName(sourceFull)
-
-            let root =
-                Path
-                    .GetFullPath(configuration.RootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar)
-
-            while parent.Length >= root.Length do
-                if
-                    not (Directory.Exists(parent))
-                    || File
-                        .GetAttributes(parent)
-                        .HasFlag(FileAttributes.ReparsePoint)
-                then
-                    invalidOp "Library rename requires ordinary materialized directories."
-
-                parent <- Path.GetDirectoryName(parent)
+            requireRenameParentsWith Directory.Exists File.GetAttributes configuration sourceFull
 
             let actual = LibraryFilesystem.stableIdentity sourceFull
 
-            if actual.Size <= 0L
-               || Some $"{actual.Blake3Hash}:{actual.Sha256Hash}:{actual.Size}"
-                  <> (item.Content |> Option.map contentFingerprint) then
+            if
+                actual.Size <= 0L
+                || Some $"{actual.Blake3Hash}:{actual.Sha256Hash}:{actual.Size}"
+                   <> (item.Content |> Option.map contentFingerprint)
+            then
                 invalidOp "Library rename requires a clean synchronized nonempty file."
 
-            if File.Exists(targetFull)
-               || Directory.Exists(targetFull)
-               || items
-                  |> Array.exists (fun candidate ->
-                      candidate.Tombstone.IsNone
-                      && pathsEqual (itemPath items candidate) target) then
+            if
+                File.Exists(targetFull)
+                || Directory.Exists(targetFull)
+                || items
+                   |> Array.exists (fun candidate -> candidate.Tombstone.IsNone && pathsEqual (itemPath items candidate) target)
+            then
                 invalidOp "Library rename destination must be absent in the same parent."
 
             let operation =
@@ -756,11 +713,7 @@ module internal LibrarySynchronization =
             if operation.Terminal && operation.Accepted.IsSome then
                 RenameOutcome.Completed
             elif (LibraryOperation.rejection operation).IsSome then
-                RenameOutcome.Rejected(
-                    (LibraryOperation.rejection operation)
-                        .Value
-                        .ReasonCode
-                )
+                RenameOutcome.Rejected((LibraryOperation.rejection operation).Value.ReasonCode)
             elif operation.Accepted.IsSome then
                 RenameOutcome.AcceptedButObstructed reason
             else
@@ -789,26 +742,30 @@ module internal LibrarySynchronization =
                         || (rune.Value >= 0xA960 && rune.Value <= 0xA97F)
                         || (rune.Value >= 0xD7B0 && rune.Value <= 0xD7FF)
                         // A character that composes into another on its own, such as U+212B ANGSTROM SIGN into U+00C5.
-                        || not (
-                            rune
-                                .ToString()
-                                .IsNormalized(Text.NormalizationForm.FormC)
-                        )
+                        || not (rune.ToString().IsNormalized(Text.NormalizationForm.FormC))
 
                 if combining then
-                    if inQuote then spelled.Append("'") |> ignore
-                    if spelled.Length > 0 then spelled.Append(" + ") |> ignore
+                    if inQuote then
+                        spelled.Append("'") |> ignore
+
+                    if spelled.Length > 0 then
+                        spelled.Append(" + ") |> ignore
+
                     spelled.Append($"U+{rune.Value:X4}") |> ignore
                     inQuote <- false
                 else
                     if not inQuote then
-                        if spelled.Length > 0 then spelled.Append(" + ") |> ignore
+                        if spelled.Length > 0 then
+                            spelled.Append(" + ") |> ignore
+
                         spelled.Append("'") |> ignore
                         inQuote <- true
 
                     spelled.Append(rune.ToString()) |> ignore
 
-            if inQuote then spelled.Append("'") |> ignore
+            if inQuote then
+                spelled.Append("'") |> ignore
+
             spelled.ToString()
         finally
             stringBuilderPool.Return(spelled)
@@ -821,8 +778,8 @@ module internal LibrarySynchronization =
                 None
             else
                 Some(name.Normalize(Text.NormalizationForm.FormC))
-        with
-        | :? ArgumentException -> None
+        with :? ArgumentException ->
+            None
 
     /// Next step when a folder holds two spellings of one name, so Grace can't tell which one the person means.
     let internal twoSpellingsNextStep = "Rename or remove one of them. Library sync waits until then and changes neither. Version-control work isn't affected."
@@ -847,10 +804,7 @@ module internal LibrarySynchronization =
     let internal composeNamesWith afterRename (configuration: GraceConfiguration) =
         let current = state configuration
 
-        let relative (path: string) =
-            Path
-                .GetRelativePath(configuration.RootDirectory, path)
-                .Replace('\\', '/')
+        let relative (path: string) = Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/')
 
         /// Stops because a folder holds two spellings of one name; `entry` is the one that isn't composed.
         let twoSpellings (entry: string) (otherName: string) =
@@ -867,20 +821,14 @@ module internal LibrarySynchronization =
         let requireOrdinaryUpTo (libraryRoot: string) (folder: string) =
             requireOrdinaryAncestry configuration libraryRoot
 
-            let workingRoot =
-                Path
-                    .GetFullPath(configuration.RootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar)
+            let workingRoot = Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
 
             let mutable current = folder
 
-            while not (isNull current)
-                  && current.Length >= workingRoot.Length do
+            while not (isNull current) && current.Length >= workingRoot.Length do
                 if
                     Directory.Exists(current)
-                    && File
-                        .GetAttributes(current)
-                        .HasFlag(FileAttributes.ReparsePoint)
+                    && File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint)
                 then
                     invalidOp "Library synchronization does not follow reparse points."
 
@@ -909,8 +857,8 @@ module internal LibrarySynchronization =
                         let entries =
                             try
                                 DirectoryInfo(directory).GetFileSystemInfos()
-                            with
-                            | :? DirectoryNotFoundException -> [||]
+                            with :? DirectoryNotFoundException ->
+                                [||]
 
                         // Each composed name in this folder and the entry that has it, matched the way Grace matches names.
                         // Reparse points take their names here too, though the pass never walks into or renames them.
@@ -932,7 +880,8 @@ module internal LibrarySynchronization =
                                 composed
                                 |> Option.iter (fun composed -> renames.Add(struct (info.FullName, composed, isDirectory, depth, libraryRoot)))
 
-                                if isDirectory then directories.Push(struct (info.FullName, depth + 1))
+                                if isDirectory then
+                                    directories.Push(struct (info.FullName, depth + 1))
 
             let ordered =
                 renames
@@ -954,9 +903,7 @@ module internal LibrarySynchronization =
 
                 // Zero-byte files stay untouched (#1039), so an empty file keeps its name until it holds content. Its size
                 // is read now, not from the listing, because earlier renames take time and the file may have changed.
-                let empty =
-                    not directory
-                    && (let file = FileInfo(entry) in file.Exists && file.Length = 0L)
+                let empty = not directory && (let file = FileInfo(entry) in file.Exists && file.Length = 0L)
 
                 let moved =
                     try
@@ -974,30 +921,88 @@ module internal LibrarySynchronization =
                     | :? IOException as ex -> raise (blocked ex)
                     | :? UnauthorizedAccessException as ex -> raise (blocked ex)
 
-                if moved then afterRename target
+                if moved then
+                    afterRename target
 
-    /// The entry beside `path` that holds another spelling of its name, if any (#1133): one Windows keeps apart from
-    /// `path` but Grace treats as the same name. A spelling that differs only in case is `path` itself to Windows.
+    /// Finds a different Unicode composition of the same name (#1133). Apply checks case-only renames separately.
     let private anotherSpelling (path: string) =
         let name = Path.GetFileName(path)
         let key = composedSpelling name |> Option.defaultValue name
 
         try
-            DirectoryInfo(Path.GetDirectoryName(path))
-                .EnumerateFileSystemInfos()
+            DirectoryInfo(Path.GetDirectoryName(path)).EnumerateFileSystemInfos()
             |> Seq.tryFind (fun entry ->
                 not (String.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase))
-                && String.Equals(
-                    composedSpelling entry.Name
-                    |> Option.defaultValue entry.Name,
-                    key,
-                    StringComparison.OrdinalIgnoreCase
-                ))
-        with
-        | :? DirectoryNotFoundException -> None
+                && String.Equals(composedSpelling entry.Name |> Option.defaultValue entry.Name, key, StringComparison.OrdinalIgnoreCase))
+        with :? DirectoryNotFoundException ->
+            None
 
     /// A late decomposed name (#1133) or a locked file leaves work for the next scan, so this copy isn't current yet.
-    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool; LockedPaths: string list }
+    type internal CaptureOutcome =
+        {
+            Captured: bool
+            DeferredName: bool
+            LockedPaths: string list
+        }
+
+        /// Both reasons keep the copy catching up, but only a lock can wait for a later retry.
+        member this.LeftForNextCapture = this.DeferredName || not this.LockedPaths.IsEmpty
+
+    /// A pull can still have more pages even before it spends its budget, for example after an empty HasMore page.
+    let internal watchRetryPaths caughtUp pendingCount (capture: CaptureOutcome) =
+        if caughtUp && pendingCount = 0 && not capture.DeferredName then
+            capture.LockedPaths
+        else
+            []
+
+    /// A new item has no materialized base. Its placement identifies the parent even after a rename.
+    let private creationParent (operation: PendingOperation) =
+        match operation.Work with
+        | OperationWork.DirectoryCreate(intent, _) -> Some intent.Placement.Parent
+        | OperationWork.SavedFile({ Base = SavedBase.NewFile placement | SavedBase.PendingCreate(_, placement) }, _) -> Some placement.Parent
+        | _ -> None
+
+    /// A saved edit follows its item, while a create follows its placement.
+    let private retainedParent (pending: PendingOperation) =
+        if pending.Direction <> "local" || pending.Terminal || pending.Rename then
+            None
+        else
+            creationParent pending
+            |> Option.orElseWith (fun () ->
+                pending.MaterializedBase
+                |> Option.bind (fun item -> item.Namespace |> Option.map (fun ns -> ns.Parent)))
+
+    /// Pair each still-deleted ancestor with its actual prefix, including a provisional name.
+    let private retainedAncestors find (pending: PendingOperation) =
+        let rec walk (parent: LibraryParentDto) (path: string) =
+            match parent.ItemId |> Option.bind find with
+            | Some(item: LibraryItemDto) when item.Tombstone.IsSome && path.Contains('/') ->
+                let last = item.Tombstone.Value.LastNamespace
+                let prefix = path.Substring(0, path.LastIndexOf('/'))
+                (item.ItemId, last, prefix) :: walk last.Parent prefix
+            | _ -> []
+
+        retainedParent pending
+        |> Option.map (fun parent -> walk parent pending.SourcePath)
+        |> Option.defaultValue []
+
+    /// Keep the entire suffix for each operation, even when children span several levels.
+    let private retainedPathRows (operations: PendingOperation array) (source: string) (destination: string) =
+        operations
+        |> Array.choose (fun op ->
+            if
+                retainedParent op |> Option.isSome
+                && (pathsEqual op.SourcePath source
+                    || op.SourcePath.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase))
+            then
+                let path = destination + op.SourcePath.Substring(source.Length)
+
+                if path = op.SourcePath then
+                    None
+                else
+                    Some(op, LibraryConflictCopyMove.withSourcePath path op)
+            else
+                None)
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -1011,7 +1016,7 @@ module internal LibrarySynchronization =
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
-        let mutable leftForNextCapture = false
+        let mutable deferredName = false
         let mutable lockedPaths = []
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
@@ -1021,14 +1026,19 @@ module internal LibrarySynchronization =
             |> Array.map (fun item ->
                 operations
                 |> Array.tryPick (fun operation ->
-                    if operation.Prepared
-                       && not operation.Terminal
-                       && operation.ExpectedCursor = current.AppliedCursor then
+                    if
+                        operation.Prepared
+                        && not operation.Terminal
+                        && operation.ExpectedCursor = current.AppliedCursor
+                    then
                         operation.Accepted
                         |> Option.bind (fun change ->
                             if
                                 change.Item.ItemId = item.ItemId
                                 && item.ItemKind = ItemKind.Directory
+                                // A prepared restore has no live source. Keep its tombstone so capture
+                                // still recognizes pending descendants until the restore completes.
+                                && item.Namespace.IsSome
                                 && change.Item.Tombstone.IsNone
                                 && ancestry items change.Item = operation.ExpectedAncestry
                                 && not (Directory.Exists(fullPath configuration (itemPath items item)))
@@ -1044,7 +1054,8 @@ module internal LibrarySynchronization =
         let liveById = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
 
         for item in pathItems do
-            if item.Tombstone.IsNone then liveById.TryAdd(item.ItemId, item) |> ignore
+            if item.Tombstone.IsNone then
+                liveById.TryAdd(item.ItemId, item) |> ignore
 
         /// Extend each index only as far as the original search would go. A later item may have a
         /// missing parent. Use observed placements for paths but return the original edit bases.
@@ -1072,24 +1083,27 @@ module internal LibrarySynchronization =
         let directoryAt = indexPaths (fun item -> item.ItemKind = ItemKind.Directory)
         let itemAt = indexPaths (fun _ -> true)
 
-        // #1144: where each deleted folder kept for a save inside it sits now, so it isn't captured as a new folder.
+        // Don't capture a deleted ancestor kept for a pending edit or creation as a new folder.
         let keptFolders = Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
         // #1164: each deleted item's latest pending save, by where its kept file sits now (#1143). Built once per scan,
         // with items looked up by ID, so each scanned file costs one lookup in a map that's usually empty.
         let keptSaves =
             let latest = Collections.Generic.Dictionary<Guid, PendingOperation>()
+            let parents = ResizeArray<LibraryParentDto>()
 
             for operation in operations do
-                if operation.Direction = "local"
-                   && not operation.Terminal
-                   && operation.SourceObject.IsSome then
-                    operation.MaterializedBase
-                    |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                if operation.Direction = "local" && not operation.Terminal then
+                    match creationParent operation with
+                    | Some parent -> parents.Add(parent)
+                    | None when operation.SourceObject.IsSome ->
+                        operation.MaterializedBase
+                        |> Option.iter (fun materialized -> latest[materialized.ItemId] <- operation)
+                    | None -> ()
 
             let byPath = Collections.Generic.Dictionary<string, ResizeArray<PendingOperation>>(StringComparer.OrdinalIgnoreCase)
 
-            if latest.Count > 0 then
+            if latest.Count > 0 || parents.Count > 0 then
                 let byId = Collections.Generic.Dictionary<Guid, LibraryItemDto>()
 
                 for item in pathItems do
@@ -1103,13 +1117,11 @@ module internal LibrarySynchronization =
                         match byId.TryGetValue(id) with
                         | true, folder when folder.Tombstone.IsNone ->
                             folder.Namespace
-                            |> Option.bind (fun ns ->
-                                livePath ns.Parent
-                                |> Option.map (fun path -> path + "/" + ns.Name))
+                            |> Option.bind (fun ns -> livePath ns.Parent |> Option.map (fun path -> path + "/" + ns.Name))
                         | _ -> None
                     | _ -> None
 
-                /// Records each deleted folder above a kept save; only the topmost one still has a live path.
+                /// Only the topmost deleted ancestor has a live parent where capture could queue it again.
                 let rec keepFolders (parent: LibraryParentDto) =
                     let folder =
                         parent.ItemId
@@ -1128,7 +1140,20 @@ module internal LibrarySynchronization =
                         keepFolders last.Parent
                     | _ -> ()
 
-                for KeyValue (itemId, save) in latest do
+                // After a move, the old namespace alone no longer identifies the retained tree.
+                let find id =
+                    match byId.TryGetValue(id) with
+                    | true, item -> Some item
+                    | _ -> None
+
+                for pending in operations do
+                    for _, _, path in retainedAncestors find pending do
+                        keptFolders.Add(path) |> ignore
+
+                for parent in parents do
+                    keepFolders parent
+
+                for KeyValue(itemId, save) in latest do
                     match byId.TryGetValue(itemId) with
                     | true, item when item.Tombstone.IsSome ->
                         let last = item.Tombstone.Value.LastNamespace
@@ -1161,20 +1186,12 @@ module internal LibrarySynchronization =
                 |> Array.sortBy (fun path -> path.Length, path)
 
             for path in paths do
-                if File
-                    .GetAttributes(path)
-                       .HasFlag(FileAttributes.ReparsePoint) then
+                if File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) then
                     invalidOp "Library synchronization does not follow reparse points."
 
-                let relative =
-                    Path
-                        .GetRelativePath(configuration.RootDirectory, path)
-                        .Replace('\\', '/')
+                let relative = Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/')
 
-                let parentRelative =
-                    Path
-                        .GetRelativePath(configuration.RootDirectory, Path.GetDirectoryName(path))
-                        .Replace('\\', '/')
+                let parentRelative = Path.GetRelativePath(configuration.RootDirectory, Path.GetDirectoryName(path)).Replace('\\', '/')
 
                 let parent =
                     // A name that turned decomposed after composing ran waits for the next capture to compose it, so no
@@ -1190,10 +1207,9 @@ module internal LibrarySynchronization =
 
                         if
                             Directory.Exists(path)
-                            || (file.Exists
-                                && (file.Length > 0L || besideOtherSpelling ()))
+                            || (file.Exists && (file.Length > 0L || besideOtherSpelling ()))
                         then
-                            leftForNextCapture <- true
+                            deferredName <- true
 
                         None
                     elif pathsEqual parentRelative libraryRoot then
@@ -1210,19 +1226,21 @@ module internal LibrarySynchronization =
                             let prepared =
                                 operations
                                 |> Array.choose (fun operation ->
-                                    if operation.Prepared
-                                       && not operation.Terminal
-                                       && operation.ExpectedCursor = current.AppliedCursor
-                                       && pathsEqual operation.TargetPath relative then
+                                    if
+                                        operation.Prepared
+                                        && not operation.Terminal
+                                        && operation.ExpectedCursor = current.AppliedCursor
+                                        && pathsEqual operation.TargetPath relative
+                                    then
                                         operation.Accepted
                                         |> Option.bind (fun change ->
-                                            if change.Item.ItemKind = ItemKind.File
-                                               && change.Item.Tombstone.IsNone
-                                               && ancestry items change.Item = operation.ExpectedAncestry then
+                                            if
+                                                change.Item.ItemKind = ItemKind.File
+                                                && change.Item.Tombstone.IsNone
+                                                && ancestry items change.Item = operation.ExpectedAncestry
+                                            then
                                                 items
-                                                |> Array.tryFind (fun item ->
-                                                    item.ItemId = change.Item.ItemId
-                                                    && item.Tombstone.IsNone)
+                                                |> Array.tryFind (fun item -> item.ItemId = change.Item.ItemId && item.Tombstone.IsNone)
                                             else
                                                 None)
                                     else
@@ -1245,10 +1263,11 @@ module internal LibrarySynchronization =
                     // #1148: once the item's own file has moved to its conflict copy, what's at its path is a later save,
                     // even with the item's materialized bytes.
                     let unchanged =
-                        match prior
-                              |> Option.filter (fun item -> not (LibraryConflictCopyMove.entryMovedAway operations item)),
-                              observed
-                            with
+                        match
+                            prior
+                            |> Option.filter (fun item -> not (LibraryConflictCopyMove.entryMovedAway operations item)),
+                            observed
+                        with
                         | Some item, None -> item.ItemKind = ItemKind.Directory
                         | Some item, Some captured ->
                             item.Content
@@ -1260,9 +1279,7 @@ module internal LibrarySynchronization =
 
                     let pendingSource =
                         /// Whether these are exactly the bytes the operation saved.
-                        let savedBytes (operation: PendingOperation) =
-                            (operation.SourceObject
-                             |> Option.map (fun value -> value.Content)) = observed
+                        let savedBytes (operation: PendingOperation) = (operation.SourceObject |> Option.map (fun value -> value.Content)) = observed
 
                         // A deleted item's kept save is found where it sits now, whether or not another item is live
                         // or arriving at that path, so a sync that stopped before writing the arriving file never
@@ -1313,19 +1330,14 @@ module internal LibrarySynchronization =
                             && not operation.Terminal
                             && pathsEqual operation.TargetPath relative)
 
-                    if not (
-                        observed
-                        |> Option.exists (fun value -> value.Size = 0L)
-                       )
-                       && not unchanged
-                       && not pendingSource
-                       && not (
-                           prior.IsNone
-                           && observed.IsNone
-                           && keptFolders.Contains(relative)
-                       )
-                       && not unpreparedRenameTarget
-                       && publishedPending.Length <> 1 then
+                    if
+                        not (observed |> Option.exists (fun value -> value.Size = 0L))
+                        && not unchanged
+                        && not pendingSource
+                        && not (prior.IsNone && observed.IsNone && keptFolders.Contains(relative))
+                        && not unpreparedRenameTarget
+                        && publishedPending.Length <> 1
+                    then
                         // #1146: a save of a file whose earlier save hasn't applied chains on the newest such save, of
                         // this item or, with no live item here, at this path. It then edits whatever that save
                         // produces: the item, or its conflict copy. Saves of a new file chain on its create this way.
@@ -1364,32 +1376,258 @@ module internal LibrarySynchronization =
                 | Some parent ->
                     try
                         captureEntry parent
-                    with
-                    | LibraryFilesystem.CaptureSourceLocked -> lockedPaths <- relative :: lockedPaths
+                    with LibraryFilesystem.CaptureSourceLocked ->
+                        lockedPaths <- relative :: lockedPaths
 
-        { Captured = captured; LeftForNextCapture = leftForNextCapture || not lockedPaths.IsEmpty; LockedPaths = List.rev lockedPaths }
+        { Captured = captured; DeferredName = deferredName; LockedPaths = List.rev lockedPaths }
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
     let private captureSavedOutcome configuration = captureSavedAfter (composeNamesWith ignore) ignore configuration
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133).
-    let internal captureSavedWith afterInsert configuration =
-        (captureSavedAfter (composeNamesWith ignore) afterInsert configuration)
-            .Captured
+    let internal captureSavedWith afterInsert configuration = (captureSavedAfter (composeNamesWith ignore) afterInsert configuration).Captured
 
     /// Captures saved changes after complete object publication, without injecting an interruption.
     let internal captureSaved configuration = captureSavedWith ignore configuration
+
+    /// Ordinary live renames need no extra transaction. Only rebasing a retained tree
+    /// requires changing its pending paths before the next capture.
+    let private retainedRenameRows (items: LibraryItemDto array) operations source destination =
+        let rows = retainedPathRows operations source destination
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        if
+            rows
+            |> Array.exists (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+        then
+            rows
+        else
+            [||]
+
+    /// The incoming row survives a crash before the SourcePath transaction. Recompute
+    /// the move from the first submitted child and the accepted parent identities.
+    let private retainedMove priorStillThere (items: LibraryItemDto array) (operations: PendingOperation array) =
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        operations
+        |> Array.tryPick (fun incoming ->
+            match incoming.Work with
+            | OperationWork.Incoming(change, _, previous, _) when not incoming.Terminal && change.Item.Namespace.IsSome ->
+                let item = change.Item
+                let ns = item.Namespace.Value
+
+                tryParentPath items ns.Parent
+                |> Option.bind (fun parent ->
+                    let destination = parent + "/" + ns.Name
+
+                    operations
+                    |> Array.tryPick (fun pending ->
+                        let ancestors = retainedAncestors find pending
+
+                        let acceptedParent =
+                            pending.Accepted
+                            |> Option.bind (fun accepted -> accepted.Item.Namespace)
+                            |> Option.bind (fun placement -> placement.Parent.ItemId)
+
+                        // An older attempt may already have prepared the rename before it
+                        // noticed the obstruction. Only displace while the live source remains.
+                        let rename = previous |> Option.exists (fun old -> old.Namespace.IsSome)
+                        // Recreating a parent changes its ID without moving the retained tree.
+                        // Match the prefix actually on disk, even below another deleted ancestor.
+                        let obstruction = ancestors |> List.tryFind (fun (_, _, source) -> pathsEqual source destination)
+
+                        let displace =
+                            item.ItemKind = ItemKind.File
+                            || (rename
+                                && obstruction.IsSome
+                                && not (pathsEqual incoming.SourcePath destination)
+                                && (not incoming.Prepared || priorStillThere incoming.SourcePath))
+
+                        if displace then
+                            obstruction
+                            |> Option.map (fun (_, last, source) ->
+                                let rec vacant attempt =
+                                    if attempt >= 100000 then
+                                        invalidOp "No vacant Library conflict name."
+
+                                    let name = conflictName parent last.Name pending.OperationId attempt
+
+                                    if
+                                        sameNameIdentity name ns.Name
+                                        || (items
+                                            |> Array.exists (fun other ->
+                                                other.Namespace
+                                                |> Option.exists (fun live -> live.Parent = ns.Parent && sameNameIdentity live.Name name)))
+                                    then
+                                        vacant (attempt + 1)
+                                    else
+                                        parent + "/" + name
+
+                                source, vacant 0, None, false)
+                        elif
+                            rename
+                            && (not incoming.Prepared
+                                || (acceptedParent = Some item.ItemId
+                                    && not ancestors.IsEmpty
+                                    && priorStillThere incoming.SourcePath))
+                        then
+                            // The receipt identifies the live parent, even when the retained tree
+                            // moved for a file on a previous page. Never merge whole directories.
+                            let live = itemPath items previous.Value
+
+                            match ancestors, pending.Accepted |> Option.bind (fun accepted -> accepted.Item.Namespace) with
+                            | (_, _, provisional) :: _, Some accepted when
+                                accepted.Parent.ItemId = Some item.ItemId
+                                && not (pathsEqual live provisional)
+                                && not (pathsEqual live destination)
+                                && not (
+                                    items
+                                    |> Array.exists (fun other -> other.Namespace.IsSome && pathsEqual (itemPath items other) provisional)
+                                )
+                                ->
+                                let cleanup =
+                                    if
+                                        operations
+                                        |> Array.exists (fun op ->
+                                            op.Direction = "local"
+                                            && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName provisional))
+                                    then
+                                        Some provisional
+                                    else
+                                        None
+
+                                Some(pending.SourcePath, live + "/" + accepted.Name, cleanup, false)
+                            | _ -> None
+                        elif rename then
+                            // A prepared rename may have reached disk before local completion.
+                            let source = itemPath items previous.Value
+
+                            if
+                                incoming.Prepared
+                                && not (pathsEqual source destination)
+                                && not (Array.isEmpty (retainedRenameRows items operations source destination))
+                                && not (priorStillThere source)
+                            then
+                                Some(source, destination, None, false)
+                            else
+                                None
+                        else
+                            ancestors
+                            |> List.tryFind (fun (id, _, _) ->
+                                id = item.ItemId
+                                || (Some id = (retainedParent pending |> Option.bind (fun p -> p.ItemId))
+                                    && acceptedParent = Some item.ItemId))
+                            |> Option.bind (fun (ancestorId, _, source) ->
+                                if pathsEqual source destination then
+                                    None
+                                elif
+                                    items
+                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) source)
+                                then
+                                    // A replacement carried our child along when it was renamed. Leave its
+                                    // other contents there. Each restored parent takes only its direct children
+                                    // once normal publication has created the destination directory.
+                                    if
+                                        incoming.Prepared
+                                        && (retainedParent pending |> Option.bind (fun p -> p.ItemId)) = Some ancestorId
+                                        && priorStillThere destination
+                                    then
+                                        // Only this return can leave a live replacement child in place.
+                                        // A prepared rename still lists its old source until completion.
+                                        let ownedChild =
+                                            items
+                                            |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) pending.SourcePath)
+
+                                        let name =
+                                            pending.Accepted
+                                            |> Option.bind (fun accepted -> accepted.Item.Namespace)
+                                            |> Option.map (fun placement -> placement.Name)
+                                            |> Option.defaultValue (Path.GetFileName pending.SourcePath)
+
+                                        Some(pending.SourcePath, destination + "/" + name, None, ownedChild)
+                                    else
+                                        None
+                                else
+                                    let cleanup =
+                                        ancestors
+                                        |> List.tryPick (fun (_, _, ancestor) ->
+                                            if
+                                                source.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase)
+                                                && not (destination.StartsWith(ancestor + "/", StringComparison.OrdinalIgnoreCase))
+                                                && (operations
+                                                    |> Array.exists (fun op ->
+                                                        op.Direction = "local"
+                                                        && LibraryConflictCopyMove.carriesOperationId op.OperationId (Path.GetFileName ancestor)))
+                                                && not (
+                                                    items
+                                                    |> Array.exists (fun live -> live.Namespace.IsSome && pathsEqual (itemPath items live) ancestor)
+                                                )
+                                            then
+                                                Some ancestor
+                                            else
+                                                None)
+
+                                    Some(source, destination, cleanup, false))))
+            | _ -> None)
+
+    /// Move by directory kind, never by the bytes of a child which may have changed.
+    /// If both paths disappeared, the accepted changes will materialize the contents.
+    let private finishRetainedMove afterMove record (configuration: GraceConfiguration) items operations =
+        let priorStillThere source =
+            use held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
+            LibraryFilesystem.conflictCopyEntryKind held (fullPath configuration source) = Some Grace.Types.Common.ItemKind.Directory
+
+        match retainedMove priorStillThere items operations with
+        | None -> false
+        | Some(source, destination, cleanup, ownedChild) ->
+            let rows = retainedPathRows operations source destination
+            use held = LibraryFilesystem.holdConflictCopyRoot configuration.RootDirectory
+            let path = fullPath configuration
+            let kind relative = LibraryFilesystem.conflictCopyEntryKind held (path relative)
+
+            // A direct child can be a file. An ancestor move always requires a directory.
+            let expected =
+                rows
+                |> Array.tryPick (fun (op, _) -> if pathsEqual op.SourcePath source then Some op.Kind else None)
+                |> Option.defaultValue Grace.Types.Common.ItemKind.Directory
+
+            // No physical rename means children captured under the live replacement keep their paths.
+            let rows =
+                if ownedChild then
+                    let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+                    rows
+                    |> Array.filter (fun (op, _) -> not (List.isEmpty (retainedAncestors find op)))
+                else
+                    rows
+
+            match (if ownedChild then None else kind source), kind destination with
+            | None, Some _ when ownedChild -> invalidOp "The restored Library child destination is occupied."
+            | Some actual, None when actual = expected ->
+                if not (LibraryFilesystem.moveRetainedEntry held expected (path source) (path destination)) then
+                    invalidOp "The retained Library entry changed during recovery."
+            | None, Some actual when actual = expected -> ()
+            | None, None -> ()
+            | _ -> invalidOp "The retained Library directory or its destination is occupied."
+
+            afterMove ()
+
+            cleanup
+            |> Option.iter (fun old -> LibraryFilesystem.removeEmptyRetainedDirectory held (path old))
+
+            record configuration.GraceStatusFile configuration.RepositoryId rows
+            true
 
     /// #1148: finishes every conflict-copy move this copy owes. A local create or save that came back as a conflict copy
     /// while its own entry still sits at the original name, where a stored incoming change brings the other kind
     /// (LibraryConflictCopyMove.provenOppositeKind), moves to the receipt's exact name, never over anything, and
     /// the move is then recorded (LibraryLocalState.recordConflictCopyMove); a move an interruption left unrecorded is
     /// recorded. Each step comes from LibraryConflictCopyMove.planConflictCopyStep over what's on disk after the last,
-    /// so a pass interrupted anywhere resumes from what's there. One working root is held for the pass, and nothing is
+    /// so a pass interrupted anywhere resumes from what's there. Each retained move holds its own root. Nothing is
     /// opened when no move is owed. Sync runs it at run start before capture, and in apply once the incoming change's row
     /// is stored.
-    let internal finishConflictCopyMovesWith record (configuration: GraceConfiguration) =
+    let internal finishConflictCopyMovesObserving afterMove record (configuration: GraceConfiguration) =
         let mutable root: LibraryFilesystem.ConflictCopyRoot option = None
 
         try
@@ -1402,6 +1640,11 @@ module internal LibrarySynchronization =
                 let parentPath = tryParentPath items
 
                 match LibraryConflictCopyMove.conflictCopyProbes parentPath operations with
+                | _ when finishRetainedMove afterMove record configuration items operations ->
+                    steps <- steps + 1
+
+                    if steps > operations.Length then
+                        invalidOp "Retained Library moves did not settle."
                 | [] -> finished <- true
                 | paths ->
                     steps <- steps + 1
@@ -1424,15 +1667,17 @@ module internal LibrarySynchronization =
 
                     match LibraryConflictCopyMove.planConflictCopyStep parentPath operations probed with
                     | LibraryConflictCopyMove.ConflictCopyStep.Done -> finished <- true
-                    | LibraryConflictCopyMove.ConflictCopyStep.Move (operation, source, destination) ->
+                    | LibraryConflictCopyMove.ConflictCopyStep.Move(operation, source, destination) ->
                         // The record comes only from the next plan, after a rename that happened. False means nothing
                         // of that kind was there any more: nothing moved, and the rows stay as they are.
                         LibraryFilesystem.moveToConflictCopy held operation.Kind (fullPath configuration source) (fullPath configuration destination)
                         |> ignore
-                    | LibraryConflictCopyMove.ConflictCopyStep.Record (_, rows) -> record configuration.GraceStatusFile configuration.RepositoryId rows
+                    | LibraryConflictCopyMove.ConflictCopyStep.Record(_, rows) -> record configuration.GraceStatusFile configuration.RepositoryId rows
         finally
-            root
-            |> Option.iter (fun held -> (held :> IDisposable).Dispose())
+            root |> Option.iter (fun held -> (held :> IDisposable).Dispose())
+
+    /// Run without a stop between the retained rename and empty-directory cleanup.
+    let internal finishConflictCopyMovesWith record configuration = finishConflictCopyMovesObserving ignore record configuration
 
     /// #1148: finishes every conflict-copy move this copy owes (finishConflictCopyMovesWith).
     let internal finishConflictCopyMoves configuration = finishConflictCopyMovesWith recordConflictCopyMove configuration
@@ -1449,25 +1694,23 @@ module internal LibrarySynchronization =
         let predecessor id =
             let carrier = LibraryOperation.carrying operations id
 
-            carrier
-            |> Option.map (fun value -> value.OperationId)
-            |> Option.defaultValue id,
-            carrier
+            carrier |> Option.map (fun value -> value.OperationId) |> Option.defaultValue id, carrier
 
         match operation.Work with
-        | OperationWork.SavedFile ({ Base = SavedBase.PendingSave (id, _) }, _) ->
+        | OperationWork.SavedFile({ Base = SavedBase.PendingSave(id, _) }, _) ->
             let id, carrier = predecessor id
 
             match carrier |> Option.bind LibraryOperation.acceptance with
             | Some receipt when receipt.Change.OperationId = id -> Ok(Some receipt.Change.Item)
             | _ -> Error id
-        | OperationWork.SavedFile ({ Base = SavedBase.PendingCreate (id, _) }, _) ->
+        | OperationWork.SavedFile({ Base = SavedBase.PendingCreate(id, _) }, _) ->
             let id, carrier = predecessor id
 
-            match carrier
-                  |> Option.filter (fun value -> value.Terminal)
-                  |> Option.bind (fun value -> value.Accepted)
-                with
+            match
+                carrier
+                |> Option.filter (fun value -> value.Terminal)
+                |> Option.bind (fun value -> value.Accepted)
+            with
             | Some accepted -> Ok(Some accepted.Item)
             | None -> Error id
         | _ -> Ok operation.MaterializedBase
@@ -1511,8 +1754,7 @@ module internal LibrarySynchronization =
         uploadSessionId
         |> Option.iter (fun (id: Guid) -> request.UploadSessionId <- Nullable(id))
 
-        validateChangeShape request
-        |> Result.defaultWith invalidOp
+        validateChangeShape request |> Result.defaultWith invalidOp
 
         request
 
@@ -1543,10 +1785,7 @@ module internal LibrarySynchronization =
             && receipt.ReasonCode = Some RejectionReason.PreparedContentExpired
             ->
             replaceExpiredSaveWith afterRetire afterInsert configuration.GraceStatusFile configuration.RepositoryId received (Guid.NewGuid())
-        | None when
-            operation.Rename
-            && receipt.Outcome = OutcomeKind.Rejected
-            ->
+        | None when operation.Rename && receipt.Outcome = OutcomeKind.Rejected ->
             retireRejectedRename configuration.GraceStatusFile configuration.RepositoryId received
 
             raise (
@@ -1623,8 +1862,7 @@ module internal LibrarySynchronization =
                 let mutable prepared = None
                 let mutable uploadExpired = false
 
-                if operation.SourceObject.IsSome
-                   && not operation.Uploaded then
+                if operation.SourceObject.IsSome && not operation.Uploaded then
                     let content = operation.SourceObject.Value.Content
                     let parameters = scoped configuration correlationId (PrepareLibraryContentParameters())
                     parameters.OperationId <- operation.OperationId
@@ -1649,8 +1887,7 @@ module internal LibrarySynchronization =
                                 if uploadExpired then
                                     Some(LibraryIdentity.deterministicGuid configuration.RepositoryId operation.OperationId "upload-session")
                                 else
-                                    prepared
-                                    |> Option.map (fun value -> value.UploadSessionId)
+                                    prepared |> Option.map (fun value -> value.UploadSessionId)
 
                             let request = changeRequest configuration correlationId operation prior sessionId
 
@@ -1662,15 +1899,16 @@ module internal LibrarySynchronization =
 
                 match prepared with
                 | Some prepared ->
-                    if request.UploadSessionId.Value
-                       <> prepared.UploadSessionId then
+                    if request.UploadSessionId.Value <> prepared.UploadSessionId then
                         invalidOp "Prepared Library session changed after the request was frozen."
 
                     let source = operation.SourceObject.Value
 
-                    if source.Content.Blake3Hash <> prepared.Blake3Hash
-                       || source.Content.Sha256Hash <> prepared.Sha256Hash
-                       || source.Content.Size <> prepared.Size then
+                    if
+                        source.Content.Blake3Hash <> prepared.Blake3Hash
+                        || source.Content.Sha256Hash <> prepared.Sha256Hash
+                        || source.Content.Size <> prepared.Size
+                    then
                         invalidOp "Prepared Library content does not match the saved file."
 
                     let objectPath = LibraryFilesystem.objectPath configuration source
@@ -1697,14 +1935,16 @@ module internal LibrarySynchronization =
 
                 let expectedHash =
                     match toChangeCommand configuration.RepositoryId request with
-                    | LibraryChangeCommand.CreateFile (_, hash, _, _, _)
-                    | LibraryChangeCommand.CreateDirectory (_, hash, _, _)
-                    | LibraryChangeCommand.UpdateContent (_, hash, _, _, _, _)
-                    | LibraryChangeCommand.Rename (_, hash, _, _, _) -> hash
+                    | LibraryChangeCommand.CreateFile(_, hash, _, _, _)
+                    | LibraryChangeCommand.CreateDirectory(_, hash, _, _)
+                    | LibraryChangeCommand.UpdateContent(_, hash, _, _, _, _)
+                    | LibraryChangeCommand.Rename(_, hash, _, _, _) -> hash
                     | _ -> invalidOp "Unexpected local Library request kind."
 
-                if receipt.OperationId <> operation.OperationId
-                   || receipt.RequestHash <> expectedHash then
+                if
+                    receipt.OperationId <> operation.OperationId
+                    || receipt.RequestHash <> expectedHash
+                then
                     invalidOp "Library receipt does not match the frozen request."
 
                 if uploadExpired then
@@ -1735,8 +1975,7 @@ module internal LibrarySynchronization =
 
             let record (received: PendingOperation) =
                 known <-
-                    if known
-                       |> Array.exists (fun value -> value.OperationId = received.OperationId) then
+                    if known |> Array.exists (fun value -> value.OperationId = received.OperationId) then
                         known
                         |> Array.map (fun value -> if value.OperationId = received.OperationId then received else value)
                     else
@@ -1777,18 +2016,55 @@ module internal LibrarySynchronization =
         && not pending.Terminal
         && pending.Uploaded
         && pending.RequestJson.IsSome
-        && (pending.MaterializedBase
-            |> Option.exists (fun item -> item.ItemId = itemId))
+        && (pending.MaterializedBase |> Option.exists (fun item -> item.ItemId = itemId))
         && (pending.SourceObject
             |> Option.exists (fun reference -> actual = Some(LibraryOperation.fingerprint reference.Content)))
         && (pending.Accepted
             |> Option.exists (fun accepted ->
                 accepted.OperationId = pending.OperationId
-                && (accepted.Item.Content
-                    |> Option.map contentFingerprint) = actual))
+                && (accepted.Item.Content |> Option.map contentFingerprint) = actual))
+
+    /// Rechecks the destination parents immediately before publication.
+    let internal requirePublicationParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (target: string) =
+        let mutable parent = Path.GetDirectoryName(target)
+
+        let root = Path.GetFullPath(configuration.RootDirectory).TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent) && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent).HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library filesystem ancestry changed before publication."
+
+            parent <- Path.GetDirectoryName(parent)
+
+    /// A pull can capture a new child after the submission pass. Return to that pass
+    /// before consuming a possible replacement, keeping this page charged to the run.
+    exception private SubmitRetainedChild
+
+    /// Only ready work can interrupt a page. A chained create still waiting for its
+    /// predecessor must allow that predecessor to apply.
+    let private needsSubmission (items: LibraryItemDto array) (operations: PendingOperation array) (change: LibraryChangeDto) destination =
+        let find id = items |> Array.tryFind (fun item -> item.ItemId = id)
+
+        change.Item.Namespace.IsSome
+        && operations
+           |> Array.exists (fun pending ->
+               pending.Direction = "local"
+               && not pending.Terminal
+               && pending.Accepted.IsNone
+               && Result.isOk (editBase operations pending)
+               && retainedAncestors find pending
+                  |> List.exists (fun (id, last, path) ->
+                      pathsEqual path destination
+                      || (change.Item.ItemKind = ItemKind.Directory
+                          && (change.Item.ItemId = id || change.Item.Namespace.Value.Parent = last.Parent))))
 
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
-    let internal applyChangeWithCancellation
+    let internal applyChangeUsing
+        (checkCatalog: GraceConfiguration -> string -> RepositoryState -> System.Threading.Tasks.Task<unit>)
+        (download: LibraryItemDto -> System.Threading.Tasks.Task<byte array>)
         afterPublication
         (cancellationToken: CancellationToken)
         (configuration: GraceConfiguration)
@@ -1802,9 +2078,7 @@ module internal LibrarySynchronization =
             captureSaved configuration |> ignore
             let items = readItems configuration.GraceStatusFile configuration.RepositoryId
 
-            let previous =
-                items
-                |> Array.tryFind (fun item -> item.ItemId = change.Item.ItemId)
+            let previous = items |> Array.tryFind (fun item -> item.ItemId = change.Item.ItemId)
 
             let targetRelative =
                 match change.Item.Namespace with
@@ -1826,15 +2100,10 @@ module internal LibrarySynchronization =
             // it would write outside every Library, or into a Library added later at the same path.
             let changeRoot =
                 change.Item.Namespace
-                |> Option.orElse (
-                    change.Item.Tombstone
-                    |> Option.map (fun tombstone -> tombstone.LastNamespace)
-                )
+                |> Option.orElse (change.Item.Tombstone |> Option.map (fun tombstone -> tombstone.LastNamespace))
                 |> Option.bind (fun ns -> rootOf items ns.Parent)
 
-            let selectedRoot root =
-                expected.Catalog.Libraries
-                |> Array.exists (pathsEqual root)
+            let selectedRoot root = expected.Catalog.Libraries |> Array.exists (pathsEqual root)
 
             let priorRoot =
                 previous
@@ -1860,6 +2129,9 @@ module internal LibrarySynchronization =
 
             let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
 
+            if needsSubmission items operations change targetRelative then
+                raise SubmitRetainedChild
+
             let existing =
                 operations
                 |> Array.tryFind (fun operation -> operation.OperationId = change.OperationId)
@@ -1883,36 +2155,31 @@ module internal LibrarySynchronization =
             finishConflictCopyMoves configuration
             let operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
 
-            if operation.Accepted.IsSome
-               && operation.Accepted <> Some change then
+            if operation.Accepted.IsSome && operation.Accepted <> Some change then
                 invalidOp "Library accepted operation identity changed."
 
             if operation.Terminal then
-                if expected.AppliedCursor
-                   <> change.Item.LastChangeCursor then
+                if expected.AppliedCursor <> change.Item.LastChangeCursor then
                     invalidOp "Library terminal operation is out of pull order."
             else
-                let expectedContent =
-                    change.Item.Content
-                    |> Option.map contentFingerprint
+                let expectedContent = change.Item.Content |> Option.map contentFingerprint
 
                 /// Preserves excluded empty files both before preparation and immediately before later effects. Also keeps an
                 /// incoming file or folder out while a local entry holds another spelling of its name, so Grace never makes
                 /// the second spelling itself (#1133); the change stays unapplied and the cursor stays put. A removal adds
                 /// nothing, so it may go ahead.
                 let requireTargetUnobstructed () =
-                    if change.Item.ItemKind = ItemKind.File
-                       && File.Exists(target)
-                       && FileInfo(target).Length = 0L then
+                    if
+                        change.Item.ItemKind = ItemKind.File
+                        && File.Exists(target)
+                        && FileInfo(target).Length = 0L
+                    then
                         invalidOp "Library synchronization preserves excluded empty files."
 
                     if change.Item.Tombstone.IsNone then
                         match anotherSpelling target with
                         | Some entry ->
-                            let relative (path: string) =
-                                Path
-                                    .GetRelativePath(configuration.RootDirectory, path)
-                                    .Replace('\\', '/')
+                            let relative (path: string) = Path.GetRelativePath(configuration.RootDirectory, path).Replace('\\', '/')
 
                             raise (
                                 LibrarySyncFailureException(
@@ -1932,9 +2199,7 @@ module internal LibrarySynchronization =
                 use retainedSources =
                     { new IDisposable with
                         /// Releases saved-object readers only after target publication and source removal finish.
-                        member _.Dispose() =
-                            retainedSourceObjects
-                            |> Seq.iter (fun stream -> stream.Dispose())
+                        member _.Dispose() = retainedSourceObjects |> Seq.iter (fun stream -> stream.Dispose())
                     }
 
                 // A captured save is found where it sits now, as capture finds it: at the path it was captured at, as
@@ -1950,8 +2215,7 @@ module internal LibrarySynchronization =
                                || items
                                   |> Array.exists (fun item ->
                                       item.ItemId = materialized.ItemId
-                                      && keptPath items item
-                                         |> Option.exists (pathsEqual path))))
+                                      && keptPath items item |> Option.exists (pathsEqual path))))
 
                 let saved =
                     operations
@@ -1969,12 +2233,10 @@ module internal LibrarySynchronization =
                 // which capture records: the delete keeps it.
                 let movedAway =
                     change.Item.Tombstone.IsSome
-                    && previous
-                       |> Option.exists (LibraryConflictCopyMove.entryMovedAway operations)
+                    && previous |> Option.exists (LibraryConflictCopyMove.entryMovedAway operations)
 
-                // #1144: a folder an incoming delete would remove, but that holds a captured save that hasn't applied yet,
-                // stays where it is, as the save's file does (#1143). The save's own submit brings the folder back. The
-                // save is found where its item sits on disk now, through renamed and deleted folders above it.
+                // Keep ancestors for pending creations (including empty directories) and existing file edits.
+                // Their own submissions restore the deleted ancestors.
                 let keptFolder =
                     change.Item.Tombstone.IsSome
                     && change.Item.ItemKind = ItemKind.Directory
@@ -1984,14 +2246,22 @@ module internal LibrarySynchronization =
 
                            pending.Direction = "local"
                            && not pending.Terminal
-                           && pending.SourceObject.IsSome
-                           && (inside pending.SourcePath
-                               || pending.MaterializedBase
-                                  |> Option.exists (fun materialized ->
-                                      items
-                                      |> Array.exists (fun item ->
-                                          item.ItemId = materialized.ItemId
-                                          && diskPath items item |> Option.exists inside))))
+                           && (match creationParent pending with
+                               | Some parent ->
+                                   // A replacement can occupy the retained path without owning the creation.
+                                   inside pending.SourcePath
+                                   || parent.ItemId
+                                      |> Option.exists (fun id ->
+                                          id = change.Item.ItemId
+                                          || items
+                                             |> Array.exists (fun item -> item.ItemId = id && diskPath items item |> Option.exists inside))
+                               | None ->
+                                   pending.SourceObject.IsSome
+                                   && (inside pending.SourcePath
+                                       || pending.MaterializedBase
+                                          |> Option.exists (fun materialized ->
+                                              items
+                                              |> Array.exists (fun item -> item.ItemId = materialized.ItemId && diskPath items item |> Option.exists inside)))))
 
                 if not operation.Prepared then
                     if operation.Rename && actual.IsSome then
@@ -2002,11 +2272,13 @@ module internal LibrarySynchronization =
                         |> Option.bind (fun item -> item.Content)
                         |> Option.map contentFingerprint
 
-                    if change.Item.ItemKind = ItemKind.File
-                       && actual.IsSome
-                       && actual <> expectedContent
-                       && actual <> materialized
-                       && not saved then
+                    if
+                        change.Item.ItemKind = ItemKind.File
+                        && actual.IsSome
+                        && actual <> expectedContent
+                        && actual <> materialized
+                        && not saved
+                    then
                         invalidOp "Library target contains uncaptured local bytes."
 
                     let echoPending =
@@ -2020,8 +2292,7 @@ module internal LibrarySynchronization =
                         elif change.Item.ItemKind = ItemKind.Directory then
                             actual.IsNone || priorPath <> targetRelative
                         else
-                            actual <> expectedContent
-                            || priorPath <> targetRelative
+                            actual <> expectedContent || priorPath <> targetRelative
 
                     let preparation =
                         {
@@ -2042,12 +2313,16 @@ module internal LibrarySynchronization =
                 let revalidate () =
                     cancellationToken.ThrowIfCancellationRequested()
 
-                    if state configuration <> expected
-                       || expected.AppliedCursor <> operation.ExpectedCursor then
+                    if
+                        state configuration <> expected
+                        || expected.AppliedCursor <> operation.ExpectedCursor
+                    then
                         invalidOp "Library catalog or predecessor changed before filesystem effects."
 
-                    if ancestry (readItems configuration.GraceStatusFile configuration.RepositoryId) change.Item
-                       <> operation.ExpectedAncestry then
+                    if
+                        ancestry (readItems configuration.GraceStatusFile configuration.RepositoryId) change.Item
+                        <> operation.ExpectedAncestry
+                    then
                         invalidOp "Library materialized ancestry changed before filesystem effects."
 
                     let persisted =
@@ -2059,23 +2334,7 @@ module internal LibrarySynchronization =
 
                     requireTargetUnobstructed ()
 
-                    let mutable parent = Path.GetDirectoryName(target)
-
-                    let root =
-                        Path
-                            .GetFullPath(configuration.RootDirectory)
-                            .TrimEnd(Path.DirectorySeparatorChar)
-
-                    while parent.Length >= root.Length do
-                        if
-                            not (Directory.Exists(parent))
-                            || File
-                                .GetAttributes(parent)
-                                .HasFlag(FileAttributes.ReparsePoint)
-                        then
-                            invalidOp "Library filesystem ancestry changed before publication."
-
-                        parent <- Path.GetDirectoryName(parent)
+                    requirePublicationParentsWith Directory.Exists File.GetAttributes configuration target
 
                 revalidate ()
 
@@ -2123,23 +2382,44 @@ module internal LibrarySynchronization =
                                     readOperations configuration.GraceStatusFile configuration.RepositoryId
                                     |> Array.find (fun pending -> pending.OperationId = saved.OperationId)
 
-                                if serialize persisted <> serialize saved
-                                   || LibraryFilesystem.fingerprint priorTarget
-                                      <> actual then
+                                if
+                                    serialize persisted <> serialize saved
+                                    || LibraryFilesystem.fingerprint priorTarget <> actual
+                                then
                                     invalidOp "Accepted Library source changed immediately before rename."
 
                         actual
                     else
                         None
 
+                /// Verify both the pulled version and any original restored after a chained conflict Save.
+                let verifiedContent (item: LibraryItemDto) =
+                    task {
+                        let! bytes = download item
+                        let received = LibraryFilesystem.content bytes
+                        let content = item.Content.Value
+
+                        if
+                            received.Blake3Hash <> content.Blake3Hash
+                            || received.Sha256Hash <> content.Sha256Hash
+                            || received.Size <> content.Size
+                        then
+                            invalidOp "Downloaded Library bytes do not match accepted content."
+
+                        do! checkCatalog configuration correlationId expected
+                        return bytes
+                    }
+
                 requireMovedSource () |> ignore
 
                 // A saved target can change after preparation. Preserve it first, then refresh only the
                 // filesystem precondition while retaining the original accepted result and exact edit base.
-                if change.Item.ItemKind = ItemKind.File
-                   && operation.Prepared
-                   && actual <> operation.ExpectedTarget
-                   && actual <> expectedContent then
+                if
+                    change.Item.ItemKind = ItemKind.File
+                    && operation.Prepared
+                    && actual <> operation.ExpectedTarget
+                    && actual <> expectedContent
+                then
                     if not saved then
                         invalidOp "Library target changed after preparation without a durable saved source."
 
@@ -2147,6 +2427,36 @@ module internal LibrarySynchronization =
                     updateOperation configuration.GraceStatusFile configuration.RepositoryId operation refreshed
                     operation <- refreshed
                     revalidate ()
+
+                // On Windows, removing the old spelling after a case-only rename can delete the renamed file.
+                // Keep both original spellings for the move and for replay.
+                let differentPath = not (pathsEqual priorPath targetRelative)
+
+                let caseOnly = change.Item.Tombstone.IsNone && priorPath <> targetRelative && not differentPath
+
+                /// Exists and the fingerprint can match either spelling. Windows can also store some Unicode case
+                /// pairs separately, so two entries mean an obstruction, never a completed rename.
+                let hasAcceptedSpelling () =
+                    let name = Path.GetFileName(target)
+
+                    match
+                        Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(target))
+                        |> Seq.map Path.GetFileName
+                        |> Seq.filter (pathsEqual name)
+                        |> Seq.truncate 2
+                        |> Seq.toList
+                    with
+                    | [] -> false
+                    | [ entry ] -> entry = name
+                    | _ -> invalidOp "Both spellings of the incoming Library rename exist on disk."
+
+                // A restart after the move but before completion already has the accepted spelling. A missing entry
+                // still goes through the usual directory creation or verified content download below.
+                if caseOnly && not (hasAcceptedSpelling ()) then
+                    if change.Item.ItemKind = ItemKind.Directory && Directory.Exists(priorTarget) then
+                        Directory.Move(priorTarget, target)
+                    elif change.Item.ItemKind = ItemKind.File && File.Exists(priorTarget) then
+                        File.Move(priorTarget, target, false)
 
                 // #1143: a file an incoming delete would remove, but whose bytes are a captured save that hasn't
                 // applied yet, stays where it is. The delete completes, and the save's own submit brings the item back.
@@ -2189,47 +2499,29 @@ module internal LibrarySynchronization =
                         else
                             Directory.Delete(priorTarget, false)
                 elif change.Item.ItemKind = ItemKind.Directory then
-                    if
-                        priorPath <> targetRelative
-                        && Directory.Exists(priorTarget)
-                        && Directory.Exists(target)
-                    then
+                    if differentPath && Directory.Exists(priorTarget) && Directory.Exists(target) then
                         invalidOp "Library directory move target is occupied."
 
                     if not (Directory.Exists(target)) then
-                        if
-                            priorPath <> targetRelative
-                            && Directory.Exists(priorTarget)
-                        then
+                        if differentPath && Directory.Exists(priorTarget) then
                             Directory.Move(priorTarget, target)
                         else
                             Directory.CreateDirectory(target) |> ignore
+
+                    // A live replacement can still own the source directory. Finish the child moves
+                    // before completing the restore, while its incoming row still supports replay.
+                    if previous |> Option.exists (fun old -> old.Tombstone.IsSome) then
+                        finishConflictCopyMoves configuration
+
+                    // Watch must compare a retained child at its new path before the next capture.
+                    if differentPath then
+                        let rows = retainedRenameRows items operations priorPath targetRelative
+
+                        if rows.Length > 0 then
+                            recordConflictCopyMove configuration.GraceStatusFile configuration.RepositoryId rows
                 else
-                    if LibraryFilesystem.fingerprint target
-                       <> expectedContent then
-                        let content = change.Item.Content.Value
-                        let readParameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
-                        readParameters.ItemId <- change.Item.ItemId
-                        readParameters.ContentVersionId <- content.ContentVersionId
-                        readParameters.ContentRevision <- change.Item.ContentRevision.Value
-                        let! readResult = Libraries.PrepareContentRead readParameters
-                        let grant = value readResult
-                        let prefix = "/libraries/content/"
-
-                        if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
-                            invalidOp "Library read descriptor has an unexpected route."
-
-                        let token = Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length))
-                        let! downloaded = Libraries.DownloadContent(token, correlationId)
-                        let bytes = value downloaded
-                        let received = LibraryFilesystem.content bytes
-
-                        if received.Blake3Hash <> content.Blake3Hash
-                           || received.Sha256Hash <> content.Sha256Hash
-                           || received.Size <> content.Size then
-                            invalidOp "Downloaded Library bytes do not match accepted content."
-
-                        do! checkCatalog configuration correlationId expected
+                    if LibraryFilesystem.fingerprint target <> expectedContent then
+                        let! bytes = verifiedContent change.Item
                         let staged = Path.Combine(configuration.GraceDirectory, $"library-publish-{operation.OperationId:N}.tmp")
 
                         // A save after the last check is kept under the conflict-copy name, and capture syncs it.
@@ -2244,19 +2536,50 @@ module internal LibrarySynchronization =
                             bytes
                             configuration.RootDirectory
 
-                    if
-                        priorPath <> targetRelative
-                        && File.Exists(priorTarget)
-                    then
+                    if differentPath && File.Exists(priorTarget) then
                         let accepted = requireMovedSource ()
 
                         // A save to the old path after that check is put back, not deleted.
                         if LibraryFilesystem.removeFile operation.OperationId priorTarget accepted configuration.RootDirectory then
                             invalidOp "Accepted Library source changed immediately before rename."
 
-                    if LibraryFilesystem.fingerprint target
-                       <> expectedContent then
+                    if LibraryFilesystem.fingerprint target <> expectedContent then
                         invalidOp "Library final bytes do not match accepted content."
+
+                    // A chained Save can edit a conflict copy while its bytes still occupy the original path.
+                    // Restore the current original before completion makes those bytes look like a fresh edit.
+                    match operation.Work with
+                    | OperationWork.SavedFile({ Base = SavedBase.PendingSave(_, original); Object = saved }, _) when
+                        original.ItemId <> change.Item.ItemId
+                        && expectedContent = Some(LibraryOperation.fingerprint saved.Content)
+                        ->
+                        match items |> Array.tryFind (fun item -> item.ItemId = original.ItemId) with
+                        | Some current when current.Tombstone.IsNone && current.Content.IsSome ->
+                            // A parent rename can leave the saved SourcePath stale.
+                            let currentRelative = itemPath items current
+                            let path = fullPath configuration currentRelative
+
+                            if
+                                not (pathsEqual currentRelative targetRelative)
+                                && Some(contentFingerprint current.Content.Value) <> expectedContent
+                                && LibraryFilesystem.fingerprint path = expectedContent
+                            then
+                                let! bytes = verifiedContent current
+                                let staged = Path.Combine(configuration.GraceDirectory, $"library-publish-{operation.OperationId:N}.tmp")
+
+                                // publishAtomic checks the exact displaced bytes and keeps a racing edit.
+                                LibraryFilesystem.publishAtomic
+                                    (fun () ->
+                                        revalidate ()
+                                        requirePublicationParentsWith Directory.Exists File.GetAttributes configuration path)
+                                    operation.OperationId
+                                    staged
+                                    path
+                                    expectedContent
+                                    bytes
+                                    configuration.RootDirectory
+                        | _ -> ()
+                    | _ -> ()
 
                 afterPublication ()
                 do! checkCatalog configuration correlationId expected
@@ -2267,12 +2590,47 @@ module internal LibrarySynchronization =
                     elif change.Item.ItemKind = ItemKind.Directory then Some "directory"
                     else expectedContent
 
-                if LibraryFilesystem.fingerprint target
-                   <> finalExpected then
+                if
+                    LibraryFilesystem.fingerprint target <> finalExpected
+                    || (caseOnly && not (hasAcceptedSpelling ()))
+                then
                     invalidOp "Library final filesystem state changed before atomic local completion."
 
                 LibraryLocalState.complete configuration.GraceStatusFile expected operation
         }
+
+    /// Reads the specified content revision from Grace.
+    let private downloadContent configuration correlationId (item: LibraryItemDto) =
+        task {
+            let content = item.Content.Value
+            let readParameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
+            readParameters.ItemId <- item.ItemId
+            readParameters.ContentVersionId <- content.ContentVersionId
+            readParameters.ContentRevision <- item.ContentRevision.Value
+            let! readResult = Libraries.PrepareContentRead readParameters
+            let grant = value readResult
+            let prefix = "/libraries/content/"
+
+            if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
+                invalidOp "Library read descriptor has an unexpected route."
+
+            let token = Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length))
+            let! downloaded = Libraries.DownloadContent(token, correlationId)
+            let bytes = value downloaded
+            return bytes
+        }
+
+    /// Applies a pulled change using the repository catalog and content service.
+    let internal applyChangeWithCancellation afterPublication cancellationToken configuration correlationId expected change =
+        applyChangeUsing
+            checkCatalog
+            (downloadContent configuration correlationId)
+            afterPublication
+            cancellationToken
+            configuration
+            correlationId
+            expected
+            change
 
     /// Keeps the existing deterministic interruption seam for callers without a cancellation request.
     let internal applyChangeWith afterPublication configuration correlationId expected change =
@@ -2319,8 +2677,7 @@ module internal LibrarySynchronization =
                     do! applyChangeWithCancellation ignore cancellationToken configuration correlationId (state configuration) page.Changes[index]
                     index <- index + 1
 
-                if (state configuration).AppliedCursor
-                   <> page.LastCursor then
+                if (state configuration).AppliedCursor <> page.LastCursor then
                     invalidOp "Library page cursor does not describe completed local application."
 
                 caughtUp <- not page.HasMore
@@ -2333,27 +2690,18 @@ module internal LibrarySynchronization =
     /// Records why a run stopped. A requested stop isn't a failure: it records nothing and leaves the state as it was.
     /// Any other failure is recorded with the operation being submitted, when there is one, and blocks the copy.
     let internal finishFailedRun (configuration: GraceConfiguration) (submitting: PendingOperation option) (cancellationToken: CancellationToken) (ex: exn) =
-        if
-            not
-                (
-                    ex :? OperationCanceledException
-                    && cancellationToken.IsCancellationRequested
-                )
-        then
+        if not (ex :? OperationCanceledException && cancellationToken.IsCancellationRequested) then
             try
-                let path =
-                    submitting
-                    |> Option.map (fun operation -> operation.SourcePath)
+                let path = submitting |> Option.map (fun operation -> operation.SourcePath)
 
-                let operationId =
-                    submitting
-                    |> Option.map (fun operation -> operation.OperationId)
+                let operationId = submitting |> Option.map (fun operation -> operation.OperationId)
 
                 describeFailure SyncFailureSource.Sync path operationId ex
                 |> recordFailure configuration.GraceStatusFile configuration.RepositoryId
             with
             // The original failure is raised either way; a failed status write must not replace it.
-            | _ -> ()
+            | _ ->
+                ()
 
             setState configuration.GraceStatusFile (state configuration) "blocked"
 
@@ -2386,8 +2734,8 @@ module internal LibrarySynchronization =
                 return None
         }
 
-    /// Runs finite pending submissions and ordered pulls while the caller holds the shared root lease. Returns the status
-    /// and whether the run stopped because it used up its page budget.
+    /// Runs submissions and pulls under the shared root lease. Rename needs the page budget result and Watch needs
+    /// the locked paths from the last scan when nothing else remains.
     let private runCountedHeld (configuration: GraceConfiguration) correlationId cancellationToken (original: RepositoryState) =
         task {
             if original.Baseline.IsNone then
@@ -2404,7 +2752,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
-                let mutable lastCapture = { Captured = false; LeftForNextCapture = false; LockedPaths = [] }
+                let mutable lastCapture = { Captured = false; DeferredName = false; LockedPaths = [] }
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -2435,8 +2783,7 @@ module internal LibrarySynchronization =
                         let! completePull = pull configuration correlationId pagesLeft cancellationToken
                         caughtUp <- completePull
 
-                        if completePull
-                           && (state configuration).Baseline.IsSome then
+                        if completePull && (state configuration).Baseline.IsSome then
                             finishOnboarding configuration.GraceStatusFile (state configuration)
 
                         lastCapture <- captureSavedOutcome configuration
@@ -2451,9 +2798,11 @@ module internal LibrarySynchronization =
                             && remaining.Length > 0
                             && (submitted
                                 || lastCapture.Captured
-                                || before.AppliedCursor
-                                   <> (state configuration).AppliedCursor)
+                                || before.AppliedCursor <> (state configuration).AppliedCursor)
                     with
+                    | SubmitRetainedChild ->
+                        caughtUp <- false
+                        again <- pagesLeft.Value > 0
                     | :? LibraryCatalogAddedException when catalogSwitches < MaximumCatalogSwitchesPerRun -> catalogAdded <- true
 
                     // A Library was added while this run was working. Everything done so far is durable and idempotent,
@@ -2474,9 +2823,7 @@ module internal LibrarySynchronization =
                 setState
                     configuration.GraceStatusFile
                     current
-                    (if caughtUp
-                        && pendingCount = 0
-                        && not lastCapture.LeftForNextCapture then
+                    (if caughtUp && pendingCount = 0 && not lastCapture.LeftForNextCapture then
                          "current"
                      else
                          "catchingUp")
@@ -2506,9 +2853,8 @@ module internal LibrarySynchronization =
                         }
 
                 let! current = status configuration
-                return current, pagesLeft.Value = 0 && not caughtUp
-            with
-            | ex ->
+                return current, pagesLeft.Value = 0 && not caughtUp, watchRetryPaths caughtUp pendingCount lastCapture
+            with ex ->
                 finishFailedRun configuration submitting.Value cancellationToken ex
                 return raise ex
         }
@@ -2517,8 +2863,7 @@ module internal LibrarySynchronization =
     let private runCountedWhen proceed (configuration: GraceConfiguration) correlationId cancellationToken =
         underLeaseWhen proceed (runCountedHeld configuration correlationId cancellationToken) configuration cancellationToken
 
-    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
-    /// whether the run stopped because it used up its page budget.
+    /// Runs an unconditional sync and retains the scheduling results for its caller.
     let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
         task {
             let! result = runCountedWhen (fun _ -> true) configuration correlationId cancellationToken
@@ -2528,18 +2873,21 @@ module internal LibrarySynchronization =
     /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
     let run configuration correlationId cancellationToken =
         task {
-            let! current, _ = runCounted configuration correlationId cancellationToken
+            let! current, _, _ = runCounted configuration correlationId cancellationToken
             return current
         }
 
-    /// Lets a racing pause skip a Watch tick without terminating Watch or hiding unrelated synchronization failures.
+    /// Match Watch's full observation paths. A racing pause skips the tick and leaves nothing to retry.
     let runFromWatch configuration correlationId cancellationToken =
         task {
             try
-                let! _ = run configuration correlationId cancellationToken
-                return ()
-            with
-            | :? LibraryPausedException -> return ()
+                let! _, _, locked = runCounted configuration correlationId cancellationToken
+
+                return
+                    locked
+                    |> List.map (fun path -> Path.GetFullPath(path, configuration.RootDirectory))
+            with :? LibraryPausedException ->
+                return []
         }
 
     /// Enables or resumes populated-Library onboarding, then catches up through genuine accepted changes.
@@ -2605,10 +2953,8 @@ module internal LibrarySynchronization =
                 invalidOp "Library rename requires Windows 11."
 
             let leftBlockedByRejection current =
-                rejectedRenameLeftBlocked
-                    current
-                    (fun () -> readSyncFailure configuration.GraceStatusFile configuration.RepositoryId)
-                    (fun () -> readOperations configuration.GraceStatusFile configuration.RepositoryId)
+                rejectedRenameLeftBlocked current (fun () -> readSyncFailure configuration.GraceStatusFile configuration.RepositoryId) (fun () ->
+                    readOperations configuration.GraceStatusFile configuration.RepositoryId)
 
             // Selects under the root lease. When syncFirst allows it and a terminal rejected rename left this copy
             // blocked, it selects nothing, so the caller can run the normal sync outside the lease.
@@ -2656,8 +3002,8 @@ module internal LibrarySynchronization =
                         try
                             let! ran = sync (fun _ -> true)
                             return None, ran.Value
-                        with
-                        | ex -> return Some ex.Message, false
+                        with ex ->
+                            return Some ex.Message, false
                     }
 
                 let persisted =
@@ -2668,12 +3014,7 @@ module internal LibrarySynchronization =
                 // the rename. Nothing is obstructed; another run continues.
                 let reason =
                     match reason with
-                    | None when
-                        outOfPages
-                        && persisted.Accepted.IsSome
-                        && not persisted.Terminal
-                        ->
-                        Some renameCatchingUpDiagnostic
+                    | None when outOfPages && persisted.Accepted.IsSome && not persisted.Terminal -> Some renameCatchingUpDiagnostic
                     | _ -> reason
 
                 return renameResult persisted reason
@@ -2686,7 +3027,8 @@ module internal LibrarySynchronization =
             (fun proceed ->
                 task {
                     let! ran = runCountedWhen proceed configuration correlationId cancellationToken
-                    return ran |> Option.map snd
+
+                    return ran |> Option.map (fun (_, exhausted, _) -> exhausted)
                 })
             configuration
             sourcePath

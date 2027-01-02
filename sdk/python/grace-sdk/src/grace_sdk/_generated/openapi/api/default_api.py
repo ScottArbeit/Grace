@@ -2113,6 +2113,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': None,
             '400': None,
+            '500': None,
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -2177,6 +2178,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': None,
             '400': None,
+            '500': None,
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -2241,6 +2243,7 @@ class DefaultApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': None,
             '400': None,
+            '500': None,
         }
         response_data = self.api_client.call_api(
             *_param,

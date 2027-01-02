@@ -92,11 +92,53 @@ export interface ReferenceDefaultSentinel {
      */
     Links: Array<string>;
     /**
+     *
+     * @type {ReferenceDefaultSentinelVisibilityEnum}
+     * @memberof ReferenceDefaultSentinel
+     */
+    Visibility?: ReferenceDefaultSentinelVisibilityEnum;
+    /**
+     *
+     * @type {ReferenceDefaultSentinelOwnershipEnum}
+     * @memberof ReferenceDefaultSentinel
+     */
+    Ownership?: ReferenceDefaultSentinelOwnershipEnum;
+    /**
+     *
+     * @type {string}
+     * @memberof ReferenceDefaultSentinel
+     */
+    CreatorUserId?: string | null;
+    /**
+     *
+     * @type {string}
+     * @memberof ReferenceDefaultSentinel
+     */
+    LastRevealOperationId?: string | null;
+    /**
+     *
+     * @type {string}
+     * @memberof ReferenceDefaultSentinel
+     */
+    RevealedBy?: string | null;
+    /**
+     *
+     * @type {string}
+     * @memberof ReferenceDefaultSentinel
+     */
+    RevealedAt?: string | null;
+    /**
+     *
+     * @type {string}
+     * @memberof ReferenceDefaultSentinel
+     */
+    RevealReason?: string | null;
+    /**
      * Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
      * @type {string}
      * @memberof ReferenceDefaultSentinel
      */
-    CreatedBy?: string;
+    CreatedBy?: string | null;
     /**
      *
      * @type {ReferenceDefaultSentinelCreatedAtEnum}
@@ -108,13 +150,13 @@ export interface ReferenceDefaultSentinel {
      * @type {string}
      * @memberof ReferenceDefaultSentinel
      */
-    UpdatedAt?: string;
+    UpdatedAt?: string | null;
     /**
      * Null-only audit value from ReferenceDto.Default; non-null strings cannot match the empty-string pattern and minimum length together.
      * @type {string}
      * @memberof ReferenceDefaultSentinel
      */
-    DeletedAt?: string;
+    DeletedAt?: string | null;
     /**
      *
      * @type {ReferenceDefaultSentinelDeleteReasonEnum}
@@ -200,7 +242,7 @@ export type ReferenceDefaultSentinelBlake3HashEnum = typeof ReferenceDefaultSent
  * @export
  */
 export const ReferenceDefaultSentinelReferenceTypeEnum = {
-    Save: 'Save'
+    Save: 'save'
 } as const;
 export type ReferenceDefaultSentinelReferenceTypeEnum = typeof ReferenceDefaultSentinelReferenceTypeEnum[keyof typeof ReferenceDefaultSentinelReferenceTypeEnum];
 
@@ -211,6 +253,22 @@ export const ReferenceDefaultSentinelReferenceTextEnum = {
     Empty: ''
 } as const;
 export type ReferenceDefaultSentinelReferenceTextEnum = typeof ReferenceDefaultSentinelReferenceTextEnum[keyof typeof ReferenceDefaultSentinelReferenceTextEnum];
+
+/**
+ * @export
+ */
+export const ReferenceDefaultSentinelVisibilityEnum = {
+    Private: 'private'
+} as const;
+export type ReferenceDefaultSentinelVisibilityEnum = typeof ReferenceDefaultSentinelVisibilityEnum[keyof typeof ReferenceDefaultSentinelVisibilityEnum];
+
+/**
+ * @export
+ */
+export const ReferenceDefaultSentinelOwnershipEnum = {
+    RepositoryOwned: 'repositoryOwned'
+} as const;
+export type ReferenceDefaultSentinelOwnershipEnum = typeof ReferenceDefaultSentinelOwnershipEnum[keyof typeof ReferenceDefaultSentinelOwnershipEnum];
 
 /**
  * @export
@@ -272,6 +330,13 @@ export function ReferenceDefaultSentinelFromJSONTyped(json: any, ignoreDiscrimin
         'ReferenceType': json['ReferenceType'],
         'ReferenceText': json['ReferenceText'],
         'Links': json['Links'],
+        'Visibility': json['Visibility'] == null ? undefined : json['Visibility'],
+        'Ownership': json['Ownership'] == null ? undefined : json['Ownership'],
+        'CreatorUserId': json['CreatorUserId'] == null ? undefined : json['CreatorUserId'],
+        'LastRevealOperationId': json['LastRevealOperationId'] == null ? undefined : json['LastRevealOperationId'],
+        'RevealedBy': json['RevealedBy'] == null ? undefined : json['RevealedBy'],
+        'RevealedAt': json['RevealedAt'] == null ? undefined : json['RevealedAt'],
+        'RevealReason': json['RevealReason'] == null ? undefined : json['RevealReason'],
         'CreatedBy': json['CreatedBy'] == null ? undefined : json['CreatedBy'],
         'CreatedAt': json['CreatedAt'],
         'UpdatedAt': json['UpdatedAt'] == null ? undefined : json['UpdatedAt'],
@@ -303,6 +368,13 @@ export function ReferenceDefaultSentinelToJSONTyped(value?: ReferenceDefaultSent
         'ReferenceType': value['ReferenceType'],
         'ReferenceText': value['ReferenceText'],
         'Links': value['Links'],
+        'Visibility': value['Visibility'],
+        'Ownership': value['Ownership'],
+        'CreatorUserId': value['CreatorUserId'],
+        'LastRevealOperationId': value['LastRevealOperationId'],
+        'RevealedBy': value['RevealedBy'],
+        'RevealedAt': value['RevealedAt'],
+        'RevealReason': value['RevealReason'],
         'CreatedBy': value['CreatedBy'],
         'CreatedAt': value['CreatedAt'],
         'UpdatedAt': value['UpdatedAt'],

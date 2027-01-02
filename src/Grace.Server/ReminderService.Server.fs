@@ -29,6 +29,8 @@ module ReminderService =
 
     /// Represents reminder value used by Grace Server APIs and background services.
     type ReminderValue() =
+        /// Cosmos last-write timestamp in seconds.
+        member val Written = 0L with get, set
         /// Cosmos document id for the persisted reminder record.
         member val Id = String.Empty with get, set
         /// Cosmos partition key used when querying reminder records.
@@ -40,14 +42,48 @@ module ReminderService =
         /// Serializes the reminder value for diagnostic logging.
         override this.ToString() = serialize this
 
-    /// Delivers one due reminder, then deletes it only when its handler answers Ok; an Error leaves it stored for the
-    /// next pass. An UploadSession reminder is read from its Reminder grain and handed straight to its UploadSession
-    /// grain, so no Reminder grain call is outstanding while the session handles it and the session may write that
-    /// Reminder without waiting on itself (#1276). It is then deleted only if it is still the one delivered; a delete
-    /// that storage does not confirm propagates to the caller, which logs it, and the reminder may still be stored or
-    /// may already be cleared. Every other reminder goes through the Reminder grain's Remind. A DirectoryVersion
-    /// reminder is then deleted only if it is still the one delivered, so a reclaim requested again after Remind
-    /// answered stays stored; any other is deleted.
+    /// The timestamp and document id uniquely order writes within the Reminder partition.
+    let internal position (row: ReminderValue) = row.Written, row.Id
+
+    /// Keep only the last attempted key and the inclusive upper bound of this instance's sweep.
+    type internal Sweep = (int64 * string) * (int64 * string)
+
+    /// Start a bounded sweep or resume it. A failed delivery consumes its slot. A failed pass returns no new cursor.
+    let internal runPass
+        limit
+        (cursor: Sweep option)
+        (read: int -> (int64 * string) option -> (int64 * string) option -> Task<ReminderValue array>)
+        (attempt: ReminderValue array -> Task)
+        =
+        task {
+            let! upper =
+                task {
+                    match cursor with
+                    | Some(_, bound) -> return Some bound
+                    | None ->
+                        let! newest = read 1 None None
+                        return newest |> Array.tryHead |> Option.map position
+                }
+
+            match upper with
+            | None -> return None
+            | Some bound ->
+                let! batch = read limit (Option.map fst cursor) upper
+
+                if batch.Length > limit then
+                    invalidOp "Reminder query exceeded its batch limit."
+
+                if batch.Length > 0 then
+                    do! attempt batch
+
+                if batch.Length < limit || position (Array.last batch) = bound then
+                    return None
+                else
+                    return Some(position (Array.last batch), bound)
+        }
+
+    /// UploadSession handles delivery outside the Reminder grain to avoid waiting on itself. Other actors use Remind.
+    /// A successful delivery clears only the unchanged snapshot. Errors stay due for a later sweep.
     let internal deliverDueReminder (reminderId: ReminderId) (correlationId: CorrelationId) =
         task {
             let reminderActorProxy = Reminder.CreateActorProxy reminderId correlationId
@@ -65,16 +101,9 @@ module ReminderService =
                     reminderActorProxy.Remind correlationId
 
             match result with
-            | Ok () when
-                reminderDto.ActorName = ActorName.UploadSession
-                || reminderDto.ActorName = ActorName.DirectoryVersion
-                ->
-                // The Reminder grain was free while the session ran, so it may have been replaced under the same id. A
-                // DirectoryVersion reclaim may be requested again between Remind and this delete, after an edge its
-                // delivery saw is gone (#1401). Delete only what was delivered.
+            | Ok() ->
                 let! _ = reminderActorProxy.DeleteIfUnchanged reminderDto correlationId
                 ()
-            | Ok () -> do! reminderActorProxy.Delete correlationId
             | Error _ -> ()
 
             return result
@@ -112,9 +141,11 @@ module ReminderService =
 
             let environmentValue = Configuration()[getConfigKey EnvironmentVariables.GraceReminderIntervalSeconds]
 
-            if Int32.TryParse(environmentValue, &seconds)
-               && seconds >= 1
-               && seconds <= maximumReminderIntervalSeconds then
+            if
+                Int32.TryParse(environmentValue, &seconds)
+                && seconds >= 1
+                && seconds <= maximumReminderIntervalSeconds
+            then
                 TimeSpan.FromSeconds(float seconds)
             else
                 TimeSpan.FromSeconds(float defaultReminderIntervalSeconds)
@@ -125,29 +156,52 @@ module ReminderService =
             | Ok batchSize -> batchSize
             | Error error -> invalidOp error
 
-        /// Retrieves reminders from storage.
-        let retrieveReminders (cancellationToken: CancellationToken) =
+        // A new service instance always starts with a fresh bound. No Reminder is rewritten to move the cursor.
+        let mutable cursor: Sweep option = None
+
+        /// Read one upper key or one bounded page. Both directions use the same composite index on /_ts and /id.
+        let retrieveReminders (cancellationToken: CancellationToken) limit after upper =
             task {
-                // Grows with the reminders found: the setting has no upper limit, so it can't size the list up front.
                 let reminders = List<ReminderValue>()
 
                 match actorStateStorageProvider with
                 | Unknown -> ()
                 | AzureCosmosDb ->
+                    let lowerClause =
+                        if Option.isSome after then
+                            " AND (c._ts > @lastTime OR (c._ts = @lastTime AND c.id > @lastId))"
+                        else
+                            ""
+
+                    let order =
+                        match upper with
+                        | None -> " ORDER BY c._ts DESC, c.id DESC"
+                        | Some _ -> " AND (c._ts < @endTime OR (c._ts = @endTime AND c.id <= @endId)) ORDER BY c._ts ASC, c.id ASC"
+
+                    let sql =
+                        """SELECT TOP @maxCount c.id AS Id, c._ts AS Written, c.State.Reminder.ReminderId AS ReminderId, c.State.Reminder.CorrelationId AS CorrelationId
+                           FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                           AND c.State.Reminder.ReminderTime < GetCurrentDateTime()"""
+                        + lowerClause
+                        + order
+
                     let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.id as Id, c.State.Reminder.ReminderId AS ReminderId, c.State.Reminder.CorrelationId AS CorrelationId
-                            FROM c
-                            WHERE c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                AND c.State.Reminder.ReminderTime < GetCurrentDateTime()
-                                ORDER BY c._ts ASC
-                            """
-                        )
-                            .WithParameter("@maxCount", reminderBatchSize)
+                        QueryDefinition(sql)
+                            .WithParameter("@maxCount", limit)
                             .WithParameter("@grainType", StateName.Reminder)
                             .WithParameter("@partitionKey", StateName.Reminder)
+
+                    match after with
+                    | Some(time, id) ->
+                        queryDefinition.WithParameter("@lastTime", time).WithParameter("@lastId", id)
+                        |> ignore
+                    | None -> ()
+
+                    match upper with
+                    | Some(time, id) ->
+                        queryDefinition.WithParameter("@endTime", time).WithParameter("@endId", id)
+                        |> ignore
+                    | None -> ()
 
                     use iterator = ApplicationContext.cosmosContainer.GetItemQueryIterator<ReminderValue>(queryDefinition)
 
@@ -160,70 +214,59 @@ module ReminderService =
 
                 | MongoDB -> ()
 
-                return reminders :> IReadOnlyList<ReminderValue>
+                return reminders.ToArray()
             }
 
-        /// Processes reminders by:
-        ///   1. retrieving them,
-        ///   2. delivering each one to its source actor (see deliverDueReminder), and
-        ///   3. deleting the reminder from storage when its handler answers Ok.
+        /// Attempt each selected row once, retaining and logging failures.
+        let attemptBatch (reminders: ReminderValue array) =
+            task {
+                log.LogInformation(
+                    "{CurrentInstant}: Node: {HostName}; In ReminderService.ProcessReminders. Processing {reminderCount} reminder(s).",
+                    getCurrentInstantExtended (),
+                    getMachineName,
+                    reminders.Length
+                )
+
+                do!
+                    Parallel.ForEachAsync(
+                        reminders,
+                        ParallelOptions,
+                        (fun reminder ct ->
+                            ValueTask(
+                                task {
+                                    try
+                                        match! deliverDueReminder reminder.ReminderId reminder.CorrelationId with
+                                        | Ok() -> ()
+                                        | Error error ->
+                                            log.LogError(
+                                                "{CurrentInstant}: Node: {HostName}; Error processing reminder: {reminder.id}. {error}.",
+                                                getCurrentInstantExtended (),
+                                                getMachineName,
+                                                reminder.Id,
+                                                error
+                                            )
+                                    with ex ->
+                                        log.LogError(
+                                            "{CurrentInstant}: Node: {HostName}; Error processing reminder. Reminder: {Reminder}. Error: {error}.",
+                                            getCurrentInstantExtended (),
+                                            getMachineName,
+                                            reminder,
+                                            (ExceptionResponse.Create ex)
+                                        )
+                                }
+                                :> Task
+                            ))
+                    )
+            }
+            :> Task
+
+        /// Publish the next cursor only after the whole pass completes.
         let processReminders (cancellationToken: CancellationToken) =
             task {
-                let start = getCurrentInstant ()
-
                 try
-                    log.LogTrace(
-                        "{CurrentInstant}: Node: {HostName}; In ReminderService.ProcessReminders. Retrieving reminders.",
-                        getCurrentInstantExtended (),
-                        getMachineName
-                    )
-
-                    let! reminders = retrieveReminders cancellationToken
-
-                    if reminders.Count > 0 then
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {HostName}; In ReminderService.ProcessReminders. Processing {reminderCount} reminder(s).",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            reminders.Count
-                        )
-
-                        do!
-                            Parallel.ForEachAsync(
-                                reminders,
-                                ParallelOptions,
-                                (fun reminder ct ->
-                                    ValueTask(
-                                        task {
-                                            try
-                                                // Insert random delay to smooth out the processing load.
-                                                do! Task.Delay(Random.Shared.Next(0, timer.Milliseconds))
-
-                                                match! deliverDueReminder reminder.ReminderId reminder.CorrelationId with
-                                                | Ok () -> ()
-                                                | Error error ->
-                                                    log.LogError(
-                                                        "{CurrentInstant}: Node: {HostName}; Error processing reminder: {reminder.id}. {error}.",
-                                                        getCurrentInstantExtended (),
-                                                        getMachineName,
-                                                        reminder.Id,
-                                                        error
-                                                    )
-                                            with
-                                            | ex ->
-                                                log.LogError(
-                                                    "{CurrentInstant}: Node: {HostName}; Error processing reminder. Reminder: {Reminder}. Error: {error}.",
-                                                    getCurrentInstantExtended (),
-                                                    getMachineName,
-                                                    reminder,
-                                                    (ExceptionResponse.Create ex)
-                                                )
-                                        }
-                                        :> Task
-                                    ))
-                            )
-                with
-                | ex ->
+                    let! next = runPass reminderBatchSize cursor (retrieveReminders cancellationToken) attemptBatch
+                    cursor <- next
+                with ex ->
                     log.LogError(
                         "{CurrentInstant}: Node: {HostName}; Error processing reminder. Error: {error}.",
                         getCurrentInstantExtended (),
@@ -272,15 +315,14 @@ module ReminderService =
                     let mutable ticked = true
                     let globalLockActorProxy = GlobalLock.CreateActorProxy LockName.ReminderLock (generateCorrelationId ())
 
-                    while ticked
-                          && not (stoppingToken.IsCancellationRequested) do
+                    while ticked && not (stoppingToken.IsCancellationRequested) do
                         let! locked = globalLockActorProxy.AcquireLock(getMachineName)
 
                         if locked then
                             do! processReminders (stoppingToken)
 
                             match! globalLockActorProxy.ReleaseLock(getMachineName) with
-                            | Ok () -> ()
+                            | Ok() -> ()
                             | Error error ->
                                 log.LogError(
                                     "{CurrentInstant}: Node: {HostName}; Error releasing reminder lock: {error}.",

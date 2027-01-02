@@ -16,7 +16,10 @@ param(
     [Parameter(Mandatory)]
     [string]$TrxPath,
 
-    [switch]$ListTests
+    [switch]$ListTests,
+
+    # Require exactly the locked and unlocked Watch cases from the Windows hosted selection.
+    [switch]$WatchBranchSwitch
 )
 
 Set-StrictMode -Version Latest
@@ -30,7 +33,8 @@ if (-not (Test-Path -LiteralPath $TrxPath)) {
 $namespace = [System.Xml.XmlNamespaceManager]::new($trx.NameTable)
 $namespace.AddNamespace("t", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
 
-$tests = foreach ($result in $trx.SelectNodes("//t:Results/t:UnitTestResult", $namespace)) {
+$results = $trx.SelectNodes("//t:Results/t:UnitTestResult", $namespace)
+$tests = foreach ($result in $results) {
     # VSTest records an NUnit Ignore, Explicit, or platform exclusion as NotExecuted.
     $outcome =
         switch ($result.outcome) {
@@ -62,9 +66,23 @@ if ($tests.Count -eq 0) {
     Write-Host "A skipped test is not a pass."
 }
 
+$ok = $tests.Count -gt 0 -and $failed -eq 0 -and $skipped -eq 0
+if ($WatchBranchSwitch) {
+    $ok = $ok -and $tests.Count -eq 2
+    foreach ($case in 'True', 'False') {
+        $name = "WatchSavesOnlyOnTheSelectedBranch($case)"
+        $matching = @($results | Where-Object { $_.GetAttribute('testName') -ceq $name })
+        $definitions = $trx.SelectNodes("/t:TestRun/t:TestDefinitions/t:UnitTest[t:TestMethod[@className='Grace.Server.Tests.WatchBranchSwitchTests' and @name='$name']]", $namespace)
+        $ok = $ok -and $matching.Count -eq 1 -and $definitions.Count -eq 1 -and
+            $matching[0].GetAttribute('testId') -ne '' -and
+            $matching[0].GetAttribute('testId') -ceq $definitions[0].GetAttribute('id')
+    }
+    if (-not $ok) { Write-Host 'Expected only the locked and unlocked Watch Branch switch cases, both passing.' }
+}
+
 [pscustomobject]@{
     Passed = $passed
     Failed = $failed
     Skipped = $skipped
-    Ok = $tests.Count -gt 0 -and $failed -eq 0 -and $skipped -eq 0
+    Ok = $ok
 }

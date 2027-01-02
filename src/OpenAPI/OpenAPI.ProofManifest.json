@@ -5,31 +5,27 @@
   "canonicalSourceFiles": [
     {
       "path": "Approval.Components.OpenAPI.yaml",
-      "sha256": "71e38e251dbc6b22f693500c577190f79c779e40923f6b6f030ce0e8d43ad643"
+      "sha256": "0e0219f291184154570660f0544ab3f7b8659fac122dee381955edc312d063c9"
     },
     {
       "path": "Approval.Paths.OpenAPI.yaml",
-      "sha256": "306e9e53da0169fe76bb583a045f9e40893d97c3e26aaaf4792fd5544c99b6a1"
+      "sha256": "8613d900febec1719e3bda4629312a91cd9cece93ab870bf961e9a7d6da8d69e"
     },
     {
       "path": "Branch.Components.OpenAPI.yaml",
-      "sha256": "a3b31cafdcc5b95d3591ab09d55a2722dac4ab93bb5571da2b0e6964448735ef"
+      "sha256": "a9bef7094eba4996b71ccc340ab2e210bd12e310bd795da61a8b5adc554592c4"
     },
     {
       "path": "Branch.Paths.OpenAPI.yaml",
-      "sha256": "a5980c612c92cc8471ce1eec855efc015f4c58bf7c43c9da98587f9e01e22564"
-    },
-    {
-      "path": "Cache.Components.OpenAPI.yaml",
-      "sha256": "bf2f28d4551e923eabfcf5e3149e0485e1ea32c6aac9809a14adb1262ac59482"
+      "sha256": "b7af1d773a05d93687b0cf810d0adb3749eced025761daa1aedc606087c90899"
     },
     {
       "path": "Cache.Paths.OpenAPI.yaml",
-      "sha256": "778ae12a0414f5982afd6cc13013e08c6af9da6c8b49dd0ee92d9e4aa2ed6b1f"
+      "sha256": "1bbdb55bae9f82dfa034d4af6ffab9de7f18cedd0e129f833a4320c90bf173a9"
     },
     {
       "path": "Diff.Components.OpenAPI.yaml",
-      "sha256": "4679948da9ae78c490c0326f997035a049d14dcd119c75e643e2445db2132a19"
+      "sha256": "08d8bb6ed0bd3aacbcf154bedc0ab493ebe290e8362d354422b92f35c5bb343e"
     },
     {
       "path": "Diff.Paths.OpenAPI.yaml",
@@ -37,7 +33,7 @@
     },
     {
       "path": "Directory.Components.OpenAPI.yaml",
-      "sha256": "1394591726d97a70422406897d794d5581d16ef1276587f7ad533fa030c346d2"
+      "sha256": "a810c1d22effc3550977231a0b2dfc314b94cd41360ee00f00a034cb199617a1"
     },
     {
       "path": "Directory.Paths.OpenAPI.yaml",
@@ -45,11 +41,11 @@
     },
     {
       "path": "Dto.Components.OpenAPI.yaml",
-      "sha256": "2f934675577adae1e9377dfd62d636d03c2ec3faddddc4052b139767ec85a8bc"
+      "sha256": "5ff5ed74add8f6ff349d8a69edb914793af08fc18e2cc0ff9397bda7c491e819"
     },
     {
       "path": "Libraries.Components.OpenAPI.yaml",
-      "sha256": "9433453edfff60343a4820bc35d28512aebcdd1dae85261a8da9a7dc0a863d5e"
+      "sha256": "6c1172e6defb9c45fafbd40b8b56460f216925a9edc76f486f88ccf7b907b671"
     },
     {
       "path": "Libraries.Paths.OpenAPI.yaml",
@@ -57,59 +53,51 @@
     },
     {
       "path": "Main.OpenAPI.yaml",
-      "sha256": "36de4b1ef66c4c7a76caaa5365ce61ae1be8f334f4e013cc2e9ef780b5914dfb"
+      "sha256": "2afa9c47b9360d5036ec9f451def87fc80e7e97538be4c7fbfd4b8e51e0e2154"
     },
     {
       "path": "Organization.Components.OpenAPI.yaml",
-      "sha256": "b0992dd1bc3c591f57364884bbe3e7dd8d740a1cac374d9ff1eef61d1e97806a"
+      "sha256": "41a141e9a60bdc337708113f36736e50f032b3311ce780092da716e9d330c337"
     },
     {
       "path": "Organization.Paths.OpenAPI.yaml",
-      "sha256": "6e9ad2407b5b20d2102e625c4378eb7835abc94cec56029e2553d0c87e733a83"
-    },
-    {
-      "path": "Owner.Components.OpenAPI.yaml",
-      "sha256": "3aea1dcb6afe284a636da3b18f293fbacbb807bc98947b115fb5ca49cec4cd7f"
+      "sha256": "cf28acaf8aa93d599cc1cca5489a6af7b86c0d21b46283d5eb621b8be37a3b7a"
     },
     {
       "path": "Owner.Paths.OpenAPI.yaml",
-      "sha256": "d75a945e5534ecd0adb3a6ef497cf158d3e7c92986d27618243b7e525e9310d3"
+      "sha256": "fae0679e36fa601f01d4e5c64dc2a56abe24dbab5df7a4fce90c74e9139ac822"
     },
     {
       "path": "Reference.Components.OpenAPI.yaml",
-      "sha256": "87468e6d2b9904291e2f2b70c5bdb2f0625f246b37b6c40c0aef81bd7eabe501"
+      "sha256": "897c6909d1eb271a59048e8ba5022f618a4a0d8e4671323d38036dde907696d4"
     },
     {
       "path": "Repository.Components.OpenAPI.yaml",
-      "sha256": "d984ce039c0d7a2b7c761e4da20448d67f2171eff7a540291030d578881c42f3"
+      "sha256": "03a4dd537a32d8c82066f2c33957ccb3ac7c2b4211c7e95b3cbea1f1a5fadfbb"
     },
     {
       "path": "Repository.Paths.OpenAPI.yaml",
-      "sha256": "836ce2569daf9c06e8aedfbea644a0eb511ea3e7e8eba530158e0996b820b673"
+      "sha256": "00f23da7a3c91d3e5b9c21e1f49754cbea39f7bda250d575663bbe12a948cca5"
     },
     {
       "path": "Responses.OpenAPI.yaml",
-      "sha256": "fae3af82f3cdf48874a41fe535a5873335b49a9f7bb4207038406235675e9653"
+      "sha256": "5874c29897b69dd09d9d20468132248eb973c77b916a4b74614220722e76954c"
     },
     {
       "path": "Shared.Components.OpenAPI.yaml",
-      "sha256": "ce9a317ed948b69be5174f1859477b2c8560c9600c9ba11ddf50f2e8be491d1d"
-    },
-    {
-      "path": "Shared2.Components.OpenAPI.yaml",
-      "sha256": "c133f81d7e6e5152d2f859679fd3558ab060074dad51b5810a6bb1ddc0db8ff9"
+      "sha256": "9f3c4b7823359b0eff7b33559ef6b4f2155ee5c5017edd2df0f97f087066f430"
     },
     {
       "path": "Storage.Components.OpenAPI.yaml",
-      "sha256": "2610f167a54f8950b09e75735234a1afc9f2a0d19ed7caf7e5c2291400455f5b"
+      "sha256": "24e6aed9a842e3e17da5fc8fa8233ec1333bb92058a3e073401a869988627809"
     },
     {
       "path": "Storage.Paths.OpenAPI.yaml",
-      "sha256": "fd3c6190e7666283f49c5354db78a1bbdde3d668cef20a35bcd96a1773a04831"
+      "sha256": "9b68ef4074652785747770b330b9f6385d8a56062d52b14cae387854083268f8"
     },
     {
       "path": "Transport.Headers.OpenAPI.yaml",
-      "sha256": "ef793c1f1985f51189dee9d61ca6be6134d9c1fd808d987df88da7f769425115"
+      "sha256": "629ac65a0f2a0d052d7b557f3cd97c42738597a054de8f0386824b623253029f"
     },
     {
       "path": "Usage.Components.OpenAPI.yaml",
@@ -117,15 +105,15 @@
     },
     {
       "path": "Usage.Paths.OpenAPI.yaml",
-      "sha256": "3b00c712dec1dc9bd502ac8c53383e62c8c3cf0a48be376b29cbfff09a01a49f"
+      "sha256": "18b0c8cdd5da62c8ac70383f2e2621c4f18fbe54056a7a11a829ebd1226aa3d1"
     },
     {
       "path": "Webhook.Components.OpenAPI.yaml",
-      "sha256": "43bbd5ed2cf5c2bbd92f55ba358ad1b95eae6017d7c22fb73e36fc1ebba2af3d"
+      "sha256": "84b9522a2c607110d6557e96ee91defab3cdcd7c0752cb84b268f1a3f5341aa4"
     },
     {
       "path": "Webhook.Paths.OpenAPI.yaml",
-      "sha256": "8126a6f863187026a852a81b4ae4506da9afa849e30f015dad6a731c1574bfe2"
+      "sha256": "44ceaaafb8612e00b0872262ac826fd405de478b2fff96b78d9a7b451383c604"
     },
     {
       "path": "WorkItem.Components.OpenAPI.yaml",
@@ -140,34 +128,30 @@
     {
       "path": "Grace.OpenAPI.yaml",
       "kind": "canonical-bundle",
-      "sourceDigest": "bf7d41b50c0213d21c78f5012595646f75d93f6093158192419ca1d8dcfa9ed8",
+      "sourceDigest": "0cf069a12ebd2ab6ea6c924da4da8bfc4b92a0c81e56ea384bf6fc77e73f51cc",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
-      "sha256": "0da2f9e025ef47ba56a101730393c458ff575b5e78b20a0bb71a23fc513ed0c2"
+      "sha256": "b9aefc85d88d903469f685e3e5ac1a4251954f28f2dc75d0196d719125984e3c"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.yaml",
       "kind": "generator-projection",
-      "sourceDigest": "bf7d41b50c0213d21c78f5012595646f75d93f6093158192419ca1d8dcfa9ed8",
+      "sourceDigest": "0cf069a12ebd2ab6ea6c924da4da8bfc4b92a0c81e56ea384bf6fc77e73f51cc",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
       "lossReport": "Grace.OpenAPI.3.1.2.loss-report.json",
-      "sha256": "0b598912f29f259a8c02e4558a320585fa110700156c23403dd17fbd7aab2cf4"
+      "sha256": "b35840736b999339958e340ea9215506e4dd359c17c092919f61ac1bf26b09c3"
     },
     {
       "path": "Grace.OpenAPI.3.1.2.loss-report.json",
       "kind": "projection-loss-report",
-      "sourceDigest": "bf7d41b50c0213d21c78f5012595646f75d93f6093158192419ca1d8dcfa9ed8",
+      "sourceDigest": "0cf069a12ebd2ab6ea6c924da4da8bfc4b92a0c81e56ea384bf6fc77e73f51cc",
       "generator": "@redocly/cli",
       "generatorVersion": "2.31.6",
       "command": "pwsh ./src/OpenAPI/generate-openapi-projections.ps1",
       "sha256": "2531e2ce16a69f3b77ae58187af10cad3119a222fb54a5320bfa729f1dfd0eb8"
     }
-  ],
-  "pendingProofs": [
-    "SDK package export/import proof",
-    "Protocol vector proof"
   ]
 }
