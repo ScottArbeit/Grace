@@ -196,6 +196,20 @@ module Application =
     let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
         resourceBuilder.AddService("grace-server").AddTelemetrySdk().AddAttributes(attributes)
 
+    /// Registers each configured trace destination independently. With neither set, spans stay in process.
+    let internal configureTraceExporters tracingOtlpEndpoint azureMonitorConnectionString (traceBuilder: TracerProviderBuilder) =
+        if not <| String.IsNullOrWhiteSpace(tracingOtlpEndpoint) then
+            logToConsole $"OpenTelemetry: Configuring OTLP exporter to {tracingOtlpEndpoint}"
+
+            traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
+            |> ignore
+
+        if not <| String.IsNullOrWhiteSpace(azureMonitorConnectionString) then
+            logToConsole "OpenTelemetry: Configuring Azure Monitor trace exporter"
+
+            traceBuilder.AddAzureMonitorTraceExporter(fun options -> options.ConnectionString <- azureMonitorConnectionString)
+            |> ignore
+
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
         interface IHostedService with
@@ -2208,17 +2222,7 @@ module Application =
                     traceBuilder.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
-                    if not <| String.IsNullOrWhiteSpace(tracingOtlpEndpoint) then
-                        logToConsole $"OpenTelemetry: Configuring OTLP exporter to {tracingOtlpEndpoint}"
-
-                        traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
-                        |> ignore
-
-                    if not <| String.IsNullOrWhiteSpace(azureMonitorConnectionString) then
-                        logToConsole "OpenTelemetry: Configuring Azure Monitor trace exporter"
-
-                        traceBuilder.AddAzureMonitorTraceExporter(fun options -> options.ConnectionString <- azureMonitorConnectionString)
-                        |> ignore)
+                    configureTraceExporters tracingOtlpEndpoint azureMonitorConnectionString traceBuilder)
             |> ignore
 
             let isTesting =
