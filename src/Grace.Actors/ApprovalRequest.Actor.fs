@@ -25,9 +25,6 @@ module ApprovalRequest =
         match command with
         | ApprovalRequestCommand.Create _ -> "Create"
         | ApprovalRequestCommand.RecordDecision _ -> "RecordDecision"
-        | ApprovalRequestCommand.Expire -> "Expire"
-        | ApprovalRequestCommand.Cancel -> "Cancel"
-        | ApprovalRequestCommand.Supersede _ -> "Supersede"
 
     /// Applies events changes to the ApprovalRequest actor state.
     let private applyEvents (events: ApprovalRequestEvent list) (request: ApprovalRequest) =
@@ -58,9 +55,7 @@ module ApprovalRequest =
 
     /// Validates a ApprovalRequest command and derives the events needed for a state transition.
     let decideCommand (request: ApprovalRequest) (command: ApprovalRequestCommand) (metadata: EventMetadata) =
-        let exists =
-            request.ApprovalRequestId
-            <> ApprovalRequestId.Empty
+        let exists = request.ApprovalRequestId <> ApprovalRequestId.Empty
 
         match command with
         | ApprovalRequestCommand.Create candidate ->
@@ -79,7 +74,7 @@ module ApprovalRequest =
             elif exists then
                 Error(graceError metadata.CorrelationId "Approval request already exists with a different payload.")
             else
-                let created = { candidate with Status = ApprovalRequestStatus.Pending; Decision = None; UpdatedAt = None; SupersededByApprovalRequestId = None }
+                let created = { candidate with Status = ApprovalRequestStatus.Pending; Decision = None; UpdatedAt = None }
 
                 let event: ApprovalRequestEvent = { Event = ApprovalRequestEventType.Created created; Metadata = metadata }
                 ok request [ event ] false "Approval request created."
@@ -102,39 +97,6 @@ module ApprovalRequest =
                 | None ->
                     let event: ApprovalRequestEvent = { Event = ApprovalRequestEventType.DecisionRecorded decision; Metadata = metadata }
                     ok request [ event ] false "Approval request decision recorded."
-        | ApprovalRequestCommand.Expire ->
-            if not exists then
-                Error(graceError metadata.CorrelationId "Approval request must be created before expiring.")
-            elif request.Status = ApprovalRequestStatus.Expired then
-                ok request [] true "Approval request expiration replayed."
-            elif request.Status.IsTerminal then
-                Error(graceError metadata.CorrelationId $"Approval request is already {request.Status}.")
-            else
-                let event: ApprovalRequestEvent = { Event = ApprovalRequestEventType.Expired; Metadata = metadata }
-                ok request [ event ] false "Approval request expired."
-        | ApprovalRequestCommand.Cancel ->
-            if not exists then
-                Error(graceError metadata.CorrelationId "Approval request must be created before cancelling.")
-            elif request.Status = ApprovalRequestStatus.Cancelled then
-                ok request [] true "Approval request cancellation replayed."
-            elif request.Status.IsTerminal then
-                Error(graceError metadata.CorrelationId $"Approval request is already {request.Status}.")
-            else
-                let event: ApprovalRequestEvent = { Event = ApprovalRequestEventType.Cancelled; Metadata = metadata }
-                ok request [ event ] false "Approval request cancelled."
-        | ApprovalRequestCommand.Supersede supersededByApprovalRequestId ->
-            if not exists then
-                Error(graceError metadata.CorrelationId "Approval request must be created before superseding.")
-            elif supersededByApprovalRequestId = ApprovalRequestId.Empty then
-                Error(graceError metadata.CorrelationId "SupersededByApprovalRequestId must be a non-empty Guid.")
-            elif request.Status = ApprovalRequestStatus.Superseded
-                 && request.SupersededByApprovalRequestId = Some supersededByApprovalRequestId then
-                ok request [] true "Approval request supersede command replayed."
-            elif request.Status.IsTerminal then
-                Error(graceError metadata.CorrelationId $"Approval request is already {request.Status}.")
-            else
-                let event: ApprovalRequestEvent = { Event = ApprovalRequestEventType.Superseded supersededByApprovalRequestId; Metadata = metadata }
-                ok request [ event ] false "Approval request superseded."
 
     /// Implements the Orleans grain for approval request actor.
     type ApprovalRequestActor([<PersistentState(StateName.ApprovalRequest, GraceActorStorage)>] state: IPersistentState<List<ApprovalRequestEvent>>) =
@@ -147,7 +109,8 @@ module ApprovalRequest =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+            if isNull state.State then
+                state.State <- List<ApprovalRequestEvent>()
 
             request <-
                 state.State
@@ -158,7 +121,8 @@ module ApprovalRequest =
         /// Replays persisted ApprovalRequest events into an in-memory state snapshot.
         member private this.ApplyEvents(events: ApprovalRequestEvent list) =
             task {
-                if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+                if isNull state.State then
+                    state.State <- List<ApprovalRequestEvent>()
 
                 state.State.AddRange(events)
                 do! state.WriteStateAsync()
@@ -185,13 +149,14 @@ module ApprovalRequest =
 
                 match decideCommand currentRequest command metadata with
                 | Ok decision ->
-                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                    if not decision.Events.IsEmpty then
+                        do! this.ApplyEvents decision.Events
 
                     let returnValue =
                         (GraceReturnValue.Create decision metadata.CorrelationId)
                             .enhance(nameof ApprovalRequestId, decision.Request.ApprovalRequestId)
                             .enhance(nameof RepositoryId, decision.Request.Scope.RepositoryId)
-                            .enhance (nameof ApprovalRequestStatus, decision.Request.Status)
+                            .enhance(nameof ApprovalRequestStatus, decision.Request.Status)
 
                     return Ok returnValue
                 | Error error ->
@@ -209,10 +174,7 @@ module ApprovalRequest =
 
         interface IApprovalRequestActor with
             /// Reports whether this ApprovalRequest actor has persisted state.
-            member this.Exists correlationId =
-                (request.ApprovalRequestId
-                 <> ApprovalRequestId.Empty)
-                |> returnTask
+            member this.Exists correlationId = (request.ApprovalRequestId <> ApprovalRequestId.Empty) |> returnTask
 
             /// Returns the current ApprovalRequest actor state snapshot.
             member this.Get correlationId =
@@ -231,9 +193,7 @@ module ApprovalRequest =
                 |> returnTask
 
             /// Returns the persisted ApprovalRequest event stream for replay or audit.
-            member this.GetEvents correlationId =
-                (state.State :> IReadOnlyList<ApprovalRequestEvent>)
-                |> returnTask
+            member this.GetEvents correlationId = (state.State :> IReadOnlyList<ApprovalRequestEvent>) |> returnTask
 
             /// Serializes the approval-request event history and current state as JSON.
             member this.GetHistoryJson correlationId =
@@ -329,9 +289,7 @@ module ApprovalRequest =
 
     /// Implements the Orleans grain for approval request index actor.
     type ApprovalRequestIndexActor
-        (
-            [<PersistentState(StateName.ApprovalRequestIndex, GraceActorStorage)>] state: IPersistentState<List<ApprovalRequestIndexEvent>>
-        ) =
+        ([<PersistentState(StateName.ApprovalRequestIndex, GraceActorStorage)>] state: IPersistentState<List<ApprovalRequestIndexEvent>>) =
         inherit Grain()
 
         let mutable requestIds = HashSet<ApprovalRequestId>()
@@ -341,7 +299,8 @@ module ApprovalRequest =
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         override _.OnActivateAsync(ct) =
-            if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
+            if isNull state.State then
+                state.State <- List<ApprovalRequestIndexEvent>()
 
             requestIds <- HashSet<ApprovalRequestId>()
             requests <- Dictionary<ApprovalRequestId, ApprovalRequest>()
@@ -349,14 +308,14 @@ module ApprovalRequest =
 
             state.State
             |> Seq.iter (fun indexEvent ->
-                if isNull (box indexEvent) |> not
-                   && isNull (box indexEvent.Event) |> not then
+                if isNull (box indexEvent) |> not && isNull (box indexEvent.Event) |> not then
                     match indexEvent.Event with
                     | ApprovalRequestIndexEventType.RequestAdded approvalRequestId -> requestIds.Add approvalRequestId |> ignore
                     | ApprovalRequestIndexEventType.RequestIndexed request ->
-                        if isNull (box request) |> not
-                           && request.ApprovalRequestId
-                              <> ApprovalRequestId.Empty then
+                        if
+                            isNull (box request) |> not
+                            && request.ApprovalRequestId <> ApprovalRequestId.Empty
+                        then
                             requestIds.Add request.ApprovalRequestId |> ignore
                             requests[request.ApprovalRequestId] <- request
                             requestJsonById[request.ApprovalRequestId] <- serialize request
@@ -364,8 +323,7 @@ module ApprovalRequest =
                         if String.IsNullOrWhiteSpace requestJson |> not then
                             let request = deserialize<ApprovalRequest> requestJson
 
-                            if request.ApprovalRequestId
-                               <> ApprovalRequestId.Empty then
+                            if request.ApprovalRequestId <> ApprovalRequestId.Empty then
                                 requestIds.Add request.ApprovalRequestId |> ignore
                                 requests[request.ApprovalRequestId] <- request
                                 requestJsonById[request.ApprovalRequestId] <- requestJson)
@@ -384,7 +342,9 @@ module ApprovalRequest =
                     return Ok returnValue
                 else
                     let event: ApprovalRequestIndexEvent = { Event = ApprovalRequestIndexEventType.RequestAdded approvalRequestId; Metadata = eventMetadata }
-                    if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
+
+                    if isNull state.State then
+                        state.State <- List<ApprovalRequestIndexEvent>()
 
                     state.State.Add event
                     do! state.WriteStateAsync()
@@ -398,19 +358,20 @@ module ApprovalRequest =
             task {
                 this.correlationId <- eventMetadata.CorrelationId
 
-                if
-                    isNull (box request)
-                    || request.ApprovalRequestId = ApprovalRequestId.Empty
-                then
+                if isNull (box request) || request.ApprovalRequestId = ApprovalRequestId.Empty then
                     return Error(GraceError.Create "ApprovalRequestId must be a non-empty Guid." eventMetadata.CorrelationId)
-                elif requests.ContainsKey request.ApprovalRequestId
-                     && requests[request.ApprovalRequestId] = request then
+                elif
+                    requests.ContainsKey request.ApprovalRequestId
+                    && requests[request.ApprovalRequestId] = request
+                then
                     let returnValue = GraceReturnValue.Create (requestIds |> Seq.toArray) eventMetadata.CorrelationId
                     return Ok returnValue
                 else
                     let requestJson = serialize request
                     let event: ApprovalRequestIndexEvent = { Event = ApprovalRequestIndexEventType.RequestIndexedJson requestJson; Metadata = eventMetadata }
-                    if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
+
+                    if isNull state.State then
+                        state.State <- List<ApprovalRequestIndexEvent>()
 
                     state.State.Add event
                     do! state.WriteStateAsync()

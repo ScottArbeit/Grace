@@ -87,23 +87,10 @@ type RepositoryScopeAspireTests() =
             let repository = document.RootElement.GetProperty("ReturnValue")
             Assert.That(repository.GetProperty("RepositoryId").GetString(), Is.EqualTo repositoryId, body)
 
-            Assert.That(
-                repository
-                    .GetProperty("OrganizationId")
-                    .GetString(),
-                Is.EqualTo organizationId,
-                body
-            )
+            Assert.That(repository.GetProperty("OrganizationId").GetString(), Is.EqualTo organizationId, body)
 
             match expectedName with
-            | Some name ->
-                Assert.That(
-                    repository
-                        .GetProperty("RepositoryName")
-                        .GetString(),
-                    Is.EqualTo name,
-                    body
-                )
+            | Some name -> Assert.That(repository.GetProperty("RepositoryName").GetString(), Is.EqualTo name, body)
             | None -> ()
         }
 
@@ -118,9 +105,7 @@ type RepositoryScopeAspireTests() =
             |> List.iter (fun name -> answer.Remove name |> ignore)
         | _ -> ()
 
-        node
-            .ToJsonString()
-            .Replace(repositoryId, "<repositoryId>", StringComparison.OrdinalIgnoreCase)
+        node.ToJsonString().Replace(repositoryId, "<repositoryId>", StringComparison.OrdinalIgnoreCase)
 
     /// Calls `POST /repository/get` naming the organization and the repository's name instead of its ID.
     let getRepositoryByNameAsync (client: HttpClient) (organization: string) (repositoryName: string) (correlationId: string) =
@@ -163,10 +148,7 @@ type RepositoryScopeAspireTests() =
             task {
                 let repository = client.GetGrain<IRepositoryActor>(Guid.Parse repositoryId)
 
-                do!
-                    repository
-                        .AsReference<IGrainManagementExtension>()
-                        .DeactivateOnIdle()
+                do! repository.AsReference<IGrainManagementExtension>().DeactivateOnIdle()
             // The activation is marked for deactivation before the call returns. Orleans holds any later message
             // until it finishes, then delivers it to a new activation that loads from storage.
             })
@@ -179,7 +161,7 @@ type RepositoryScopeAspireTests() =
 
             let query =
                 QueryDefinition(
-                    "SELECT VALUE c.PartitionKey FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.created.repositoryId = @repositoryId"
+                    "SELECT VALUE c.PartitionKey FROM c WHERE c.PartitionKey2 = @grainType AND c.State[0].Event.initialized.repositoryId = @repositoryId"
                 )
                     .WithParameter("@grainType", StateName.Repository)
                     .WithParameter("@repositoryId", repositoryId)
@@ -205,9 +187,11 @@ type RepositoryScopeAspireTests() =
             // A new repository's ID isn't in the server's cache until a request finds it.
             let! repositoryId = createRepositoryInAsync organizationId
 
-            if warmCache then do! assertRepositoryReadsAsync repositoryId None
+            if warmCache then
+                do! assertRepositoryReadsAsync repositoryId None
 
-            if not loadedGrain then do! deactivateRepositoryAsync state repositoryId
+            if not loadedGrain then
+                do! deactivateRepositoryAsync state repositoryId
 
             do! assertAnswersLikeMissingAsync Client repositoryId situation
             do! assertRepositoryReadsAsync repositoryId None
@@ -219,12 +203,7 @@ type RepositoryScopeAspireTests() =
         task {
             let! connectionString, clusterId, _ = AspireTestHost.getOrleansClientConfigurationAsync state
 
-            let table =
-                Azure
-                    .Data
-                    .Tables
-                    .TableServiceClient(connectionString)
-                    .GetTableClient("OrleansSiloInstances")
+            let table = Azure.Data.Tables.TableServiceClient(connectionString).GetTableClient("OrleansSiloInstances")
 
             let rows =
                 table.Query<Azure.Data.Tables.TableEntity>(filter = $"PartitionKey eq '{clusterId}'")
@@ -304,19 +283,9 @@ type RepositoryScopeAspireTests() =
             Assert.That(right.StatusCode, Is.EqualTo HttpStatusCode.OK, rightBody)
             use reading = JsonDocument.Parse rightBody
 
-            let manifestClass =
-                reading
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("ContentClasses")[0]
+            let manifestClass = reading.RootElement.GetProperty("ReturnValue").GetProperty("ContentClasses")[0]
 
-            Assert.That(
-                manifestClass
-                    .GetProperty("RetainedLogicalBytes")
-                    .GetInt64(),
-                Is.EqualTo 0L,
-                "A new repository keeps nothing yet."
-            )
+            Assert.That(manifestClass.GetProperty("RetainedLogicalBytes").GetInt64(), Is.EqualTo 0L, "A new repository keeps nothing yet.")
         }
 
     /// Done when: creating a repository in organization B with the ID of organization A's repository, while A's grain
@@ -345,10 +314,7 @@ type RepositoryScopeAspireTests() =
             use reuseError = JsonDocument.Parse reuseBody
 
             Assert.That(
-                reuseError
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString(),
+                reuseError.RootElement.GetProperty("Error").GetString(),
                 Is.EqualTo(RepositoryError.getErrorMessage RepositoryError.RepositoryIdAlreadyExists),
                 "The create is rejected before it writes anything, not by a later collision."
             )

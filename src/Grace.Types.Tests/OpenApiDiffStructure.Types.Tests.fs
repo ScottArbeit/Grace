@@ -445,7 +445,6 @@ type OpenApiEnumWireTests() =
             OpenApiWireValues.union<Grace.Types.Visibility.ResourceOwnership> "ResourceOwnership"
             OpenApiWireValues.union<Grace.Types.UploadSession.UploadSessionLifecycleState> "UploadSessionLifecycleState"
             OpenApiWireValues.union<Grace.Types.Webhooks.OutboundUrlSafety> "OutboundUrlSafety"
-            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalTimeoutAction> "ApprovalTimeoutAction"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalPolicyStatus> "ApprovalPolicyStatus"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalRequestStatus> "ApprovalRequestStatus"
             OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalDecision> "ApprovalDecision"
@@ -512,8 +511,6 @@ type OpenApiEnumWireTests() =
     member _.``serialized responses use only enum values their schemas list``(exportFileName: string) =
         let root = loadExport exportFileName
 
-        let approvalPolicy = { Grace.Types.Webhooks.ApprovalPolicy.Default with NotificationUrl = Some Grace.Types.Webhooks.ScopedOutboundUrl.Default }
-
         let fileVersion =
             FileVersion.CreateWithHashes
                 "src/large.bin"
@@ -528,7 +525,8 @@ type OpenApiEnumWireTests() =
                 "RepositoryDto", box Grace.Types.Repository.RepositoryDto.Default
                 "ReferenceApiDto", box Grace.Types.Reference.ReferenceDto.Default
                 "ReferenceDefaultSentinel", box Grace.Types.Reference.ReferenceDto.Default
-                "ApprovalPolicy", box approvalPolicy
+                "ApprovalPolicy", box Grace.Types.Webhooks.ApprovalPolicy.Default
+                "WebhookRule", box Grace.Types.Webhooks.WebhookRule.Default
                 "UploadSessionDto", box Grace.Types.UploadSession.UploadSessionDto.Default
                 "FileVersion", box fileVersion
                 "BranchAnnotationApiDto", box (annotation ())
