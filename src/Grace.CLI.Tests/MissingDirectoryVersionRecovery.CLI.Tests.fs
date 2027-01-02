@@ -1025,8 +1025,8 @@ module MissingDirectoryVersionRecoveryTests =
             | Ok fileVersions -> fileVersions
             | Error error -> failwith error.Error
 
-        (saveWatchChangesWithPendingUpload
-            pending
+        (saveWatchChangesWithRecovery
+            (ResyncUpload pending)
             recoveryOperations
             fixture.Server.GetSavedDirectoryVersions
             (fun _ -> true)
@@ -1152,13 +1152,13 @@ module MissingDirectoryVersionRecoveryTests =
 
     /// Runs one save through Watch's background status update, the caller `grace watch` uses, against the fake server.
     /// Watch's confidence in the update follows `trusted`.
-    let private watchBackgroundSave (fixture: Fixture) (trusted: unit -> bool) =
+    let private watchBackgroundAttempt upload (fixture: Fixture) (trusted: unit -> bool) =
         let objectCacheWrites = List<LocalDirectoryVersion list>()
         let saveMessages = List<string>()
 
         let recoveryOperations =
             {
-                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                SaveDirectoryVersions = upload
                 EnsureLocalFileContent =
                     fun fileVersion ->
                         fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
@@ -1196,28 +1196,209 @@ module MissingDirectoryVersionRecoveryTests =
                         Task.FromResult(())
             }
 
+        // Watch uploads changed files before its status update runs, and records what it uploaded.
+        match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles).GetAwaiter().GetResult() with
+        | Ok fileVersions ->
+            for fileVersion in fileVersions do
+                Grace.CLI.Command.Watch.recordUploadedFileVersionForWatchTests fileVersion
+        | Error error -> failwith error.Error
+
+        try
+            let result =
+                (Grace.CLI.Command.Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests
+                    trusted
+                    clients
+                    fixture.PreviousStatus
+                    fixture.Differences
+                    correlationId)
+                    .GetAwaiter()
+                    .GetResult()
+
+            { Result = result; ObjectCacheWrites = objectCacheWrites; SaveMessages = saveMessages }
+        finally
+            Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ()
+
+    /// Runs an independent Watch Save in an isolated configuration.
+    let private watchBackgroundSave (fixture: Fixture) trusted =
+        withTemporaryConfiguration (fun () -> watchBackgroundAttempt fixture.Server.SaveDirectoryVersions fixture trusted)
+
+    /// A notification during the wait invalidates status even when the editor wrote identical bytes.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let WatchSlowDirectoryUpload (edited: bool) =
         withTemporaryConfiguration (fun () ->
-            // Watch uploads changed files before its status update runs, and records what it uploaded.
-            match (fixture.Server.UploadFileVersions fixture.LocalBytes fixture.ChangedFiles).GetAwaiter().GetResult() with
-            | Ok fileVersions ->
-                for fileVersion in fileVersions do
-                    Grace.CLI.Command.Watch.recordUploadedFileVersionForWatchTests fileVersion
-            | Error error -> failwith error.Error
+            let first, _ = siblingChangeFixture ()
+            let mutable now = TimeSpan.Zero
+            let mutable sent = List<DirectoryVersion>()
+            let finish = TimeSpan.FromSeconds 20.
+            let mutable generation = 0
+            let edit = file "c/sibling.txt" "edited while waiting"
+
+            let timeout batch =
+                sent <- batch
+                now <- TimeSpan.FromSeconds 10.
+                generation <- generation + 1
+
+                if edited then
+                    first.LocalBytes[edit.Path] <- edit.Bytes
+
+                now <- TimeSpan.FromSeconds 15.
+                Task.FromResult(Error(GraceError.Create "Timed out" correlationId))
+
+            let failed = watchBackgroundAttempt timeout first (fun () -> generation = 0)
+            failed.Result.IsNone |> should equal true
+            first.Server.ReferenceRequests.Count |> should equal 0
+            let sibling = first.NewDirectoryVersions |> Seq.find (fun dv -> string dv.RelativePath = "c")
+            let fresh = sibling.CopyForUpdate()
+            fresh.DirectoryVersionId <- Guid.NewGuid()
+
+            if edited then
+                fresh.Files[0] <- edit.Version
+
+            let root = (getRootDirectoryVersion first.UpdatedStatus).CopyForUpdate()
+            root.DirectoryVersionId <- Guid.NewGuid()
+            root.Directories[root.Directories.IndexOf sibling.DirectoryVersionId] <- fresh.DirectoryVersionId
+
+            let next =
+                { first with
+                    UpdatedStatus = statusOf root [ root; fresh ]
+                    NewDirectoryVersions = List<_>([ root; fresh ])
+                    ChangedFiles = [ fresh.Files[0] ]
+                }
+
+            now <- now + TimeSpan.FromSeconds 1.6
+            let count = first.Server.Store.Count
+            let mutable retry = List<DirectoryVersion>()
+
+            let upload batch =
+                retry <- batch
+                // The retry starts before the first request commits. Model the first writer finishing first.
+                (now < finish) |> should equal true
+                now <- finish
+
+                first.Server.SaveDirectoryVersions(sent).Result
+                |> Result.isOk
+                |> should equal true
+
+                first.Server.SaveDirectoryVersions batch
+
+            let saved = watchBackgroundAttempt upload next (fun () -> true)
+            let ids (batch: List<DirectoryVersion>) = batch |> Seq.map (fun dv -> dv.DirectoryVersionId) |> Set.ofSeq
+            (ids retry = ids sent) |> should equal (not edited)
+
+            first.Server.Store.Count
+            |> should equal (if edited then count + 4 else count + 2)
+
+            first.Server.ReferenceRequests.Count |> should equal 1
+
+            first.Server.ReferenceRequests[0]
+            |> should equal saved.Result.Value.RootDirectoryId
+
+            let stored = first.Server.Store[first.Server.ReferenceRequests[0]]
+
+            let child =
+                stored.Directories
+                |> Seq.map (fun id -> first.Server.Store[id])
+                |> Seq.find (fun dv -> string dv.RelativePath = "c")
+
+            child.Files[0].Blake3Hash |> should equal fresh.Files[0].Blake3Hash)
+
+#if !DEBUG
+    /// Exercise the Release SDK deadline against a loopback server that finishes the first write after the client times out.
+    [<Test>]
+    let WatchSlowDirectoryUploadOverHttp () =
+        withTemporaryConfiguration (fun () ->
+            let first, _ = siblingChangeFixture ()
+            let started, uri = ServerSelection.startListener ()
+            use listener = started
+            // The SDK closes its first connection before the server can reply.
+            listener.IgnoreWriteExceptions <- true
+            let key = Constants.EnvironmentVariables.GraceServerUri
+            let prior = Environment.GetEnvironmentVariable key
+            // An earlier CLI invocation may have installed the SDK token callback. Keep it from starting OIDC discovery.
+            let tokenKey = Constants.EnvironmentVariables.GraceToken
+            let priorToken = Environment.GetEnvironmentVariable tokenKey
+            let token = Grace.Types.PersonalAccessToken.formatToken "watch-loopback" (Guid.NewGuid()) (Array.zeroCreate 32)
+            let count = first.Server.Store.Count
+
+            /// Read the whole request before starting the simulated server work.
+            let receive () =
+                task {
+                    let! context = listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds 35.)
+                    use reader = new StreamReader(context.Request.InputStream)
+                    let! json = reader.ReadToEndAsync()
+
+                    context.Request.Url.AbsolutePath
+                    |> should equal "/directory/SaveDirectoryVersions"
+
+                    let request = Utilities.deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> json
+                    return context.Response, request.DirectoryVersions
+                }
+
+            /// Keep the production SDK request and error conversion on both attempts.
+            let upload (batch: List<DirectoryVersion>) =
+                task {
+                    let! result = saveDirectoryVersions batch correlationId
+                    return Result.map ignore result
+                }
 
             try
-                let result =
-                    (Grace.CLI.Command.Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests
-                        trusted
-                        clients
-                        fixture.PreviousStatus
-                        fixture.Differences
-                        correlationId)
-                        .GetAwaiter()
-                        .GetResult()
+                Environment.SetEnvironmentVariable(tokenKey, token)
+                Environment.SetEnvironmentVariable(key, uri)
 
-                { Result = result; ObjectCacheWrites = objectCacheWrites; SaveMessages = saveMessages }
+                let server =
+                    task {
+                        let! original, sent = receive ()
+                        use originalResponse = original
+                        let delay = Task.Delay(TimeSpan.FromSeconds 20.)
+                        let retry = receive ()
+                        do! delay
+                        let! stored = first.Server.SaveDirectoryVersions sent
+                        stored |> Result.isOk |> should equal true
+
+                        let payload =
+                            GraceReturnValue.Create "saved" correlationId
+                            |> Utilities.serialize
+                            |> Encoding.UTF8.GetBytes
+
+                        originalResponse.ContentType <- "application/json"
+                        originalResponse.Close(payload, false)
+                        let! response, repeated = retry
+                        use reply = response
+                        let! accepted = first.Server.SaveDirectoryVersions repeated
+                        accepted |> Result.isOk |> should equal true
+                        reply.ContentType <- "application/json"
+                        reply.Close(payload, false)
+                        return sent, repeated
+                    }
+
+                let elapsed = Diagnostics.Stopwatch.StartNew()
+                let failed = watchBackgroundAttempt upload first (fun () -> true)
+                failed.Result.IsNone |> should equal true
+                first.Server.ReferenceRequests.Count |> should equal 0
+                let timeout = elapsed.Elapsed
+                let child = (first.NewDirectoryVersions |> Seq.find (fun dv -> string dv.RelativePath = "c")).CopyForUpdate()
+                let root = (getRootDirectoryVersion first.UpdatedStatus).CopyForUpdate()
+                let index = root.Directories.IndexOf child.DirectoryVersionId
+                child.DirectoryVersionId <- Guid.NewGuid()
+                root.DirectoryVersionId <- Guid.NewGuid()
+                root.Directories[index] <- child.DirectoryVersionId
+                let next = { first with UpdatedStatus = statusOf root [ root; child ]; NewDirectoryVersions = List<_>([ root; child ]) }
+                let saved = watchBackgroundAttempt upload next (fun () -> true)
+                let sent, repeated = server.GetAwaiter().GetResult()
+                timeout |> should be (greaterThanOrEqualTo (TimeSpan.FromSeconds 14.))
+                Utilities.serialize repeated |> should equal (Utilities.serialize sent)
+                first.Server.Store.Count |> should equal (count + 2)
+
+                first.Server.ReferenceRequests
+                |> Seq.exactlyOne
+                |> should equal saved.Result.Value.RootDirectoryId
+
+                TestContext.Progress.WriteLine($"Watch timeout {timeout}, Save completed {elapsed.Elapsed}, {sent.Count} DirectoryVersions, one Reference.")
             finally
-                Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
+                Environment.SetEnvironmentVariable(key, prior)
+                Environment.SetEnvironmentVariable(tokenKey, priorToken))
+#endif
 
     /// Checks every file through the Save's Reference, including files omitted from the message.
     [<Test>]

@@ -3502,6 +3502,9 @@ module Watch =
                 resyncSaveRetry <- Some(seconds, due)
                 logToAnsiConsole Colors.Error $"Grace Watch resync Save failed. Retrying in {seconds} seconds at {due:O}.")
 
+    /// Keep at most one failed ordinary upload. A resync discards the previous observation scope.
+    let mutable private pendingWatchUpload: (WatchObservationScope * RebuiltDirectoryVersions) option = None
+
     /// Clears the direct-callback marker-completion block only after this exact resync attempt reached a clean recovery boundary.
     let private tryClearGraceWatchResyncAttemptAndMarkerCompletionConfidenceLoss attempt =
         lock graceWatchResyncTransitionLock (fun () ->
@@ -4720,6 +4723,7 @@ module Watch =
     /// Requests a scan-derived resync, retaining only file evidence selected by the caller's current recovery boundary.
     let private requestGraceWatchExplicitResyncCore reason retainPendingFile =
         lock graceWatchResyncTransitionLock (fun () ->
+            pendingWatchUpload <- None
             retainFileRecoveryEvidenceFromPendingWork retainPendingFile
 
             let startupReplayRowsDurablyTerminal = quarantinePendingWatchWork reason retainPendingFile
@@ -5238,6 +5242,7 @@ module Watch =
 
     /// Clears inherited pending watch work for tests values so explicitly scoped access commands do not target child resources accidentally.
     let internal clearPendingWatchWorkForTests () =
+        pendingWatchUpload <- None
         clearLocalObservationCandidateScheduler ()
         localCurrentBranchReferenceEchoLedger.Clear()
         setLocalObservationCandidateSchedulingActive false
@@ -8877,13 +8882,29 @@ module Watch =
                             return true
                     }
 
+                let scope = watchObservationScopeForStatus graceStatus
+
+                let ordinaryPending =
+                    lock graceWatchResyncTransitionLock (fun () ->
+                        let prior = pendingWatchUpload
+                        pendingWatchUpload <- None
+
+                        match prior with
+                        | Some(previous, batch) when previous = scope -> ref (Some batch)
+                        | _ -> ref None)
+
+                let retry =
+                    match resyncAttempt with
+                    | Some _ -> ResyncUpload pending
+                    | None -> OrdinaryUpload ordinaryPending
+
                 // If there are changes either to files or just to directories, create a save reference.
                 let! saveResult =
                     task {
                         try
                             return!
-                                saveWatchChangesWithPendingUpload
-                                    pending
+                                saveWatchChangesWithRecovery
+                                    retry
                                     clients.Recovery
                                     clients.ReadSavedTree
                                     statusSideEffectStillAllowed
@@ -8904,6 +8925,13 @@ module Watch =
                     // Once Reference creation starts, an error can mean that only the reply was lost.
                     // A new scan would generate a different ReferenceId.
                     let beforeReference = localReferenceIntent.Value.IsNone
+
+                    lock graceWatchResyncTransitionLock (fun () ->
+                        // A file notification invalidates writes for this pass even if the bytes did not change.
+                        // The next pass checks scope, prepared content and write permission again.
+                        if resyncAttempt.IsNone && not (isGraceWatchResyncPending ()) then
+                            pendingWatchUpload <- ordinaryPending.Value |> Option.map (fun batch -> scope, batch))
+
                     failLocalReferenceIntent ()
                     logToAnsiConsole Colors.Error error.Error
 

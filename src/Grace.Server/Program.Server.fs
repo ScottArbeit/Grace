@@ -566,7 +566,7 @@ module Program =
                                             new HttpClient(handler, disposeHandler = true)
 
                                 let cosmosClient =
-                                    if AzureEnvironment.useManagedIdentity then
+                                    if AzureEnvironment.useManagedIdentityForCosmos then
                                         let endpoint =
                                             AzureEnvironment.tryGetCosmosEndpointUri ()
                                             |> Option.defaultWith (fun () ->
