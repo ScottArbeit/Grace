@@ -24,9 +24,6 @@ module Constants =
         let BranchName = "BranchNameActor"
 
         [<Literal>]
-        let Checkpoint = "CheckpointActor"
-
-        [<Literal>]
         let Diff = "DiffActor"
 
         [<Literal>]
@@ -43,9 +40,6 @@ module Constants =
 
         [<Literal>]
         let GrainRepository = "GrainRepository"
-
-        [<Literal>]
-        let Notification = "NotificationActor"
 
         [<Literal>]
         let Organization = "OrganizationActor"
@@ -112,9 +106,6 @@ module Constants =
 
         [<Literal>]
         let ManifestContributionWorkflow = "ManifestContributionWorkflowActor"
-
-        [<Literal>]
-        let User = "UserActor"
 
         [<Literal>]
         let WorkItem = "WorkItemActor"
