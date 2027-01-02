@@ -359,7 +359,8 @@ module Storage =
 
                         let blockBlobClient = BlockBlobClient(blobUriWithSasToken, blobClientOptions)
 
-                        let blobUploadOptions = BlobUploadOptions(Metadata = metadata, Tags = metadata, TransferOptions = storageTransferOptions)
+                        // Don't send these as blob tags too. With a managed identity, an upload link can't write tags unless Grace Server's role can.
+                        let blobUploadOptions = BlobUploadOptions(Metadata = metadata, TransferOptions = storageTransferOptions)
                         // Setting IfNoneMatch = "*" tells Azure Storage not to upload the file if it already exists.
                         //blobUploadOptions.Conditions <- new BlobRequestConditions(IfNoneMatch = ETag.All)
 

@@ -74,29 +74,11 @@ type InMemoryBlobContentHandler() =
             Some(first, last)
         | Option.None -> Option.None
 
-    /// Whether a request's blob tags follow the limits in Azure's documentation: at most 10 tags, keys of 1 to 128
-    /// characters, values of 0 to 256, and only ASCII letters, digits, spaces and + - . / : = _ in either.
-    let tagsAreValid (request: HttpRequestMessage) =
-        let allowed (text: string) =
-            text
-            |> Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || " +-./:=_".Contains character)
-
-        match request.Headers.TryGetValues "x-ms-tags" with
-        | true, values ->
-            let tags = Web.HttpUtility.ParseQueryString(Seq.head values)
-
-            tags.Count <= 10
-            && tags.AllKeys
-               |> Seq.forall (fun key ->
-                   key.Length >= 1
-                   && key.Length <= 128
-                   && allowed key
-                   && tags[key].Length <= 256
-                   && allowed tags[key])
-        | _ -> true
-
     /// Every request, as its method and `comp` parameter, in order of arrival.
     member val Requests = ConcurrentQueue<string>()
+
+    /// The content type each stored blob was given.
+    member val ContentTypes = ConcurrentDictionary<string, string>()
 
     /// Response bytes and streams for successful GETs.
     member val Downloads = ConcurrentQueue<int * Stream>()
@@ -175,8 +157,9 @@ type InMemoryBlobContentHandler() =
         if request.Method = HttpMethod.Put then
             if body.Length > 0 && this.FailingWrites.ContainsKey path then
                 busy ()
-            elif not (tagsAreValid request) then
-                respond HttpStatusCode.BadRequest Option.None Array.empty
+            elif request.Headers.Contains "x-ms-tags" then
+                // Azure needs a separate permission to write blob tags, and Storage Blob Data Contributor doesn't include it.
+                respond HttpStatusCode.Forbidden (Some "AuthorizationPermissionMismatch") Array.empty
             else
                 match comp with
                 | "block" -> stagedBlocks[(path, queryValue request "blockid")] <- body
@@ -187,7 +170,12 @@ type InMemoryBlobContentHandler() =
                         blockIds
                         |> Seq.map (fun blockId -> stagedBlocks[(path, blockId.Value)])
                         |> Array.concat
-                | _ -> blobs[path] <- body
+                | _ ->
+                    blobs[path] <- body
+
+                    match request.Headers.TryGetValues "x-ms-blob-content-type" with
+                    | true, values -> this.ContentTypes[path] <- Seq.head values
+                    | _ -> ()
 
                 respond HttpStatusCode.Created Option.None Array.empty
         elif this.ReadFault = "container" then
@@ -972,8 +960,8 @@ type IncompleteTreeTests() =
                 Assert.That(isSaved (), Is.True, "A later read saves the listing.")
             })
 
-    /// Azure rejects a blob whose tags hold characters such as @, # or 日. A tree with such folders is still returned whole,
-    /// and the listing of every level is saved.
+    /// Azure's blob tags can't hold characters such as @, # or 日, and writing any tag needs a permission that the role
+    /// Grace's templates grant doesn't include. A tree with such folders is returned whole, and the listing of every level is saved without tags.
     [<TestCase("node_modules", "node_modules/@types")>]
     [<TestCase("src", "src/C#")>]
     [<TestCase("docs", "docs/日本語")>]
@@ -997,7 +985,9 @@ type IncompleteTreeTests() =
                 Assert.That(returned, Is.EquivalentTo [ string Constants.RootDirectoryPath; parentPath; path ])
 
                 for directoryVersionId in [ root; parent; folder ] do
-                    Assert.That((fixture.Blobs.StoredLength(fixture.ListingPath directoryVersionId)).IsSome, Is.True, "The listing is saved.")
+                    let path = fixture.ListingPath directoryVersionId
+                    Assert.That((fixture.Blobs.StoredLength path).IsSome, Is.True, "The listing is saved.")
+                    Assert.That(fixture.Blobs.ContentTypes[path], Is.EqualTo "application/msgpack")
             })
 
     /// A submitted tree names a directory that truly doesn't exist, so no read fails. Its files must not be treated as

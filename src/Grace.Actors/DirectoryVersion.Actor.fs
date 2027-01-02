@@ -2060,17 +2060,9 @@ module DirectoryVersion =
 
                                     let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                                    // Azure rejects the blob if a tag value holds characters such as @ or #, so no tag may hold a path.
-                                    let tags = Dictionary<string, string>()
-                                    tags.Add(nameof OwnerId, $"{repositoryDto.OwnerId}")
-                                    tags.Add(nameof OrganizationId, $"{repositoryDto.OrganizationId}")
-                                    tags.Add(nameof RepositoryId, $"{repositoryDto.RepositoryId}")
-                                    tags.Add(nameof DirectoryVersionId, $"{directoryVersionDto.DirectoryVersion.DirectoryVersionId}")
-                                    tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
-                                    tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
-
-                                    // Write the listing using MessagePack serialization for efficiency.
-                                    let uploadOptions = BlobUploadOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
+                                    // Write the listing using MessagePack serialization for efficiency. Don't add blob tags: writing them needs a
+                                    // permission that Storage Blob Data Contributor, the role Grace's templates grant, doesn't include.
+                                    let uploadOptions = BlobUploadOptions(HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
 
                                     let conditionsSummary =
                                         let conditionsProperty = typeof<BlobUploadOptions>.GetProperty("Conditions")

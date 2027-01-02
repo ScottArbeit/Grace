@@ -7,6 +7,7 @@ open Grace.Shared.Utilities
 open Grace.Types.Common
 open NUnit.Framework
 open System
+open System.Collections.Generic
 open System.IO
 open System.IO.Compression
 open System.Net
@@ -205,7 +206,7 @@ type StorageSdkTests() =
         Assert.That(placement.ETag, Is.EqualTo(Some "etag-standard"))
 
 /// One file upload as the loopback listener received it.
-type ReceivedUpload = { Body: byte array; ContentEncoding: string; UncompressedSize: string }
+type ReceivedUpload = { Body: byte array; ContentEncoding: string; UncompressedSize: string; Headers: Map<string, string> }
 
 /// Uploads whole files to a loopback listener and checks the bytes that object storage would keep.
 [<NonParallelizable>]
@@ -265,6 +266,7 @@ type WholeFileUploadSdkTests() =
             listener.Start()
             use stop = new CancellationTokenSource()
             let uploads = ResizeArray<ReceivedUpload>()
+            let expectedMetadata = Dictionary<string, string>()
 
             /// Reports every blob as missing and accepts every PUT.
             let serve () =
@@ -285,6 +287,10 @@ type WholeFileUploadSdkTests() =
                                         Body = body.ToArray()
                                         ContentEncoding = request.Headers["x-ms-blob-content-encoding"]
                                         UncompressedSize = request.Headers["x-ms-meta-UncompressedSize"]
+                                        Headers =
+                                            request.Headers.AllKeys
+                                            |> Array.map (fun name -> name.ToLowerInvariant(), request.Headers[name])
+                                            |> Map.ofArray
                                     }
 
                                 response.StatusCode <- int HttpStatusCode.Created
@@ -316,6 +322,14 @@ type WholeFileUploadSdkTests() =
                         isBinary
                         (int64 content.Length)
 
+                expectedMetadata["correlationid"] <- "whole-file-upload"
+                expectedMetadata["ownerid"] <- string configuration.OwnerId
+                expectedMetadata["organizationid"] <- string configuration.OrganizationId
+                expectedMetadata["repositoryname"] <- string configuration.RepositoryName
+                expectedMetadata["repositoryid"] <- string configuration.RepositoryId
+                expectedMetadata["sha256hash"] <- string fileVersion.Sha256Hash
+                expectedMetadata["blake3hash"] <- string fileVersion.Blake3Hash
+
                 let cacheDirectory = Path.Combine(configuration.ObjectDirectory, fileName)
                 Directory.CreateDirectory cacheDirectory |> ignore
                 File.WriteAllBytes(Path.Combine(cacheDirectory, Storage.getLocalObjectCacheFileName fileVersion), content)
@@ -340,7 +354,7 @@ type WholeFileUploadSdkTests() =
                         Directory.Delete(root, true)
 
             Assert.That(uploads.Count, Is.EqualTo(1), "The file should be uploaded in one request.")
-            return uploads[0]
+            return uploads[0], expectedMetadata
         }
 
     /// A text file is stored as a complete gzip file, including its trailer, even when the file is empty or needs several blocks.
@@ -350,7 +364,7 @@ type WholeFileUploadSdkTests() =
     member _.TextUploadIsACompleteGzipFile(length: int) =
         task {
             let content = WholeFileUploadSdkTests.CreateText length
-            let! upload = WholeFileUploadSdkTests.Upload "notes.txt" false content
+            let! upload, _ = WholeFileUploadSdkTests.Upload "notes.txt" false content
 
             Assert.That(upload.ContentEncoding, Is.EqualTo("gzip"))
             // A gzip file has a 10-byte header, at least 2 bytes of deflate data and an 8-byte trailer.
@@ -374,10 +388,35 @@ type WholeFileUploadSdkTests() =
     member _.BinaryUploadIsNotCompressed() =
         task {
             let content = Array.init 1000 byte
-            let! upload = WholeFileUploadSdkTests.Upload "image.bin" true content
+            let! upload, _ = WholeFileUploadSdkTests.Upload "image.bin" true content
 
             Assert.That(upload.ContentEncoding, Is.Null)
             Assert.That(upload.Body, Is.EqualTo(content))
+        }
+
+    /// With a managed identity, an upload link can't write blob tags unless Grace Server's role can, and Storage Blob Data
+    /// Contributor can't. The upload sends its details as metadata only, with its content headers and no condition.
+    [<TestCase("notes.txt", false, "text/plain")>]
+    [<TestCase("image.bin", true, "application/octet-stream")>]
+    member _.UploadSendsMetadataAndHeadersWithoutBlobTags(fileName: string, isBinary: bool, contentType: string) =
+        task {
+            let! upload, expectedMetadata = WholeFileUploadSdkTests.Upload fileName isBinary (WholeFileUploadSdkTests.CreateText 100)
+            let metadataPrefix = "x-ms-meta-"
+
+            let metadata =
+                upload.Headers
+                |> Map.toSeq
+                |> Seq.filter (fun (name, _) -> name.StartsWith(metadataPrefix, StringComparison.Ordinal))
+                |> Seq.map (fun (name, value) -> KeyValuePair(name.Substring metadataPrefix.Length, value))
+
+            Assert.Multiple(fun () ->
+                Assert.That(upload.Headers.ContainsKey "x-ms-tags", Is.False, "The upload must not write blob tags.")
+                Assert.That(metadata, Is.EquivalentTo expectedMetadata)
+                Assert.That(upload.Headers["x-ms-blob-content-type"], Is.EqualTo contentType)
+                Assert.That(upload.Headers["x-ms-blob-cache-control"], Is.EqualTo Constants.BlobCacheControl)
+                Assert.That(upload.Headers["x-ms-blob-content-disposition"], Does.StartWith "attachment; creation-date=")
+                Assert.That(upload.Headers.ContainsKey "if-none-match", Is.False)
+                Assert.That(upload.Headers.ContainsKey "if-match", Is.False))
         }
 
 /// Exercises the Blob pipeline without opening a network connection.
