@@ -20,12 +20,6 @@ pub enum ApprovalRequestStatus {
     Approved,
     #[serde(rename = "rejected")]
     Rejected,
-    #[serde(rename = "expired")]
-    Expired,
-    #[serde(rename = "cancelled")]
-    Cancelled,
-    #[serde(rename = "superseded")]
-    Superseded,
 
 }
 
@@ -35,9 +29,6 @@ impl std::fmt::Display for ApprovalRequestStatus {
             Self::Pending => write!(f, "pending"),
             Self::Approved => write!(f, "approved"),
             Self::Rejected => write!(f, "rejected"),
-            Self::Expired => write!(f, "expired"),
-            Self::Cancelled => write!(f, "cancelled"),
-            Self::Superseded => write!(f, "superseded"),
         }
     }
 }

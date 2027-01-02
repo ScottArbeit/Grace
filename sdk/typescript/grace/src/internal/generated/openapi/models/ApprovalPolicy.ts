@@ -13,13 +13,6 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { ScopedOutboundUrl } from './ScopedOutboundUrl.js';
-import {
-    ScopedOutboundUrlFromJSON,
-    ScopedOutboundUrlFromJSONTyped,
-    ScopedOutboundUrlToJSON,
-    ScopedOutboundUrlToJSONTyped,
-} from './ScopedOutboundUrl.js';
 import type { ApprovalPolicyStatus } from './ApprovalPolicyStatus.js';
 import {
     ApprovalPolicyStatusFromJSON,
@@ -27,13 +20,6 @@ import {
     ApprovalPolicyStatusToJSON,
     ApprovalPolicyStatusToJSONTyped,
 } from './ApprovalPolicyStatus.js';
-import type { ApprovalTimeoutAction } from './ApprovalTimeoutAction.js';
-import {
-    ApprovalTimeoutActionFromJSON,
-    ApprovalTimeoutActionFromJSONTyped,
-    ApprovalTimeoutActionToJSON,
-    ApprovalTimeoutActionToJSONTyped,
-} from './ApprovalTimeoutAction.js';
 import type { ApprovalScope } from './ApprovalScope.js';
 import {
     ApprovalScopeFromJSON,
@@ -92,22 +78,10 @@ export interface ApprovalPolicy {
     RequiredResponder?: string;
     /**
      *
-     * @type {ScopedOutboundUrl}
-     * @memberof ApprovalPolicy
-     */
-    NotificationUrl?: ScopedOutboundUrl;
-    /**
-     *
      * @type {number}
      * @memberof ApprovalPolicy
      */
     TimeoutSeconds?: number;
-    /**
-     *
-     * @type {ApprovalTimeoutAction}
-     * @memberof ApprovalPolicy
-     */
-    OnTimeout?: ApprovalTimeoutAction;
     /**
      *
      * @type {ApprovalPolicyStatus}
@@ -160,9 +134,7 @@ export function ApprovalPolicyFromJSONTyped(json: any, ignoreDiscriminator: bool
         'Subject': json['Subject'] == null ? undefined : json['Subject'],
         'Scope': json['Scope'] == null ? undefined : ApprovalScopeFromJSON(json['Scope']),
         'RequiredResponder': json['RequiredResponder'] == null ? undefined : json['RequiredResponder'],
-        'NotificationUrl': json['NotificationUrl'] == null ? undefined : ScopedOutboundUrlFromJSON(json['NotificationUrl']),
         'TimeoutSeconds': json['TimeoutSeconds'] == null ? undefined : json['TimeoutSeconds'],
-        'OnTimeout': json['OnTimeout'] == null ? undefined : ApprovalTimeoutActionFromJSON(json['OnTimeout']),
         'Status': json['Status'] == null ? undefined : ApprovalPolicyStatusFromJSON(json['Status']),
         'CreatedBy': json['CreatedBy'] == null ? undefined : json['CreatedBy'],
         'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
@@ -188,9 +160,7 @@ export function ApprovalPolicyToJSONTyped(value?: ApprovalPolicy | null, ignoreD
         'Subject': value['Subject'],
         'Scope': ApprovalScopeToJSON(value['Scope']),
         'RequiredResponder': value['RequiredResponder'],
-        'NotificationUrl': ScopedOutboundUrlToJSON(value['NotificationUrl']),
         'TimeoutSeconds': value['TimeoutSeconds'],
-        'OnTimeout': ApprovalTimeoutActionToJSON(value['OnTimeout']),
         'Status': ApprovalPolicyStatusToJSON(value['Status']),
         'CreatedBy': value['CreatedBy'],
         'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),

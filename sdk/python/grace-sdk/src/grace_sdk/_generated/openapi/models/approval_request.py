@@ -46,8 +46,7 @@ class ApprovalRequest(BaseModel):
     created_at: Optional[datetime] = Field(default=None, alias="CreatedAt")
     expires_at: Optional[datetime] = Field(default=None, alias="ExpiresAt")
     updated_at: Optional[datetime] = Field(default=None, alias="UpdatedAt")
-    superseded_by_approval_request_id: Optional[UUID] = Field(default=None, alias="SupersededByApprovalRequestId")
-    __properties: ClassVar[List[str]] = ["Class", "ApprovalRequestId", "ApprovalPolicyId", "ApprovalPolicyVersion", "Subject", "Scope", "RequiredResponder", "Status", "Decision", "CreatedBy", "CreatedAt", "ExpiresAt", "UpdatedAt", "SupersededByApprovalRequestId"]
+    __properties: ClassVar[List[str]] = ["Class", "ApprovalRequestId", "ApprovalPolicyId", "ApprovalPolicyVersion", "Subject", "Scope", "RequiredResponder", "Status", "Decision", "CreatedBy", "CreatedAt", "ExpiresAt", "UpdatedAt"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -118,7 +117,6 @@ class ApprovalRequest(BaseModel):
             "CreatedBy": obj.get("CreatedBy"),
             "CreatedAt": obj.get("CreatedAt"),
             "ExpiresAt": obj.get("ExpiresAt"),
-            "UpdatedAt": obj.get("UpdatedAt"),
-            "SupersededByApprovalRequestId": obj.get("SupersededByApprovalRequestId")
+            "UpdatedAt": obj.get("UpdatedAt")
         })
         return _obj

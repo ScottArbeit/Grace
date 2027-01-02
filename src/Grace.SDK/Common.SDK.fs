@@ -60,8 +60,7 @@ module Common =
                         Error graceError
                         |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
                         |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-            with
-            | ex ->
+            with ex ->
                 let exceptionResponse = Utilities.ExceptionResponse.Create ex
                 return Error(GraceError.Create (serialize exceptionResponse) parameters.CorrelationId)
         }
@@ -95,6 +94,31 @@ module Common =
                     |> ClientIdentity.enhanceWithLifecycleDiagnostics response
         }
 
+    /// Keeps dropped replies distinct from unrelated SDK errors without parsing exception text.
+    let internal postException route correlationId (ex: Exception) =
+        let error = GraceError.Create (string (Utilities.ExceptionResponse.Create ex)) correlationId
+
+        if
+            route = "directory/SaveDirectoryVersions"
+            || route = "directory/GetDirectoryVersionsRecursive"
+        then
+            let transient =
+                match ex with
+                | :? HttpRequestException as request ->
+                    match request.HttpRequestError with
+                    | HttpRequestError.NameResolutionError
+                    | HttpRequestError.ConnectionError
+                    | HttpRequestError.ResponseEnded -> true
+                    | HttpRequestError.Unknown -> request.InnerException :? IO.IOException
+                    | _ -> false
+                | :? TaskCanceledException -> ex.InnerException :? TimeoutException
+                | _ -> false
+
+            if transient then
+                error.enhance ("TransportFailure", "true") |> ignore
+
+        error
+
     /// <summary>
     /// Sends POST commands to Grace Server, waiting longer than usual for the response.
     /// </summary>
@@ -118,10 +142,8 @@ module Common =
                 let endTime = getCurrentInstant ()
 
                 return! readPostResponse<'U> parameters.CorrelationId route (endTime - startTime) response
-            with
-            | ex ->
-                let exceptionResponse = Utilities.ExceptionResponse.Create ex
-                return Error(GraceError.Create ($"{exceptionResponse}") parameters.CorrelationId)
+            with ex ->
+                return Error(postException route parameters.CorrelationId ex)
         }
 
     /// <summary>
@@ -144,23 +166,23 @@ module Common =
 type AgentSession() =
     /// Starts an agent session for a work item.
     static member public Start(parameters: StartAgentSessionParameters) =
-        Common.postServer<StartAgentSessionParameters, AgentSessionOperationResult> (parameters |> Common.ensureCorrelationIdIsSet, "agent/session/start")
+        Common.postServer<StartAgentSessionParameters, AgentSessionOperationResult>(parameters |> Common.ensureCorrelationIdIsSet, "agent/session/start")
 
     /// Stops an active agent session.
     static member public Stop(parameters: StopAgentSessionParameters) =
-        Common.postServer<StopAgentSessionParameters, AgentSessionOperationResult> (parameters |> Common.ensureCorrelationIdIsSet, "agent/session/stop")
+        Common.postServer<StopAgentSessionParameters, AgentSessionOperationResult>(parameters |> Common.ensureCorrelationIdIsSet, "agent/session/stop")
 
     /// Gets status for a specific or current agent session.
     static member public Status(parameters: GetAgentSessionStatusParameters) =
-        Common.postServer<GetAgentSessionStatusParameters, AgentSessionOperationResult> (parameters |> Common.ensureCorrelationIdIsSet, "agent/session/status")
+        Common.postServer<GetAgentSessionStatusParameters, AgentSessionOperationResult>(parameters |> Common.ensureCorrelationIdIsSet, "agent/session/status")
 
     /// Gets the active agent session for the current context.
     static member public Active(parameters: GetActiveAgentSessionParameters) =
-        Common.postServer<GetActiveAgentSessionParameters, AgentSessionOperationResult> (parameters |> Common.ensureCorrelationIdIsSet, "agent/session/active")
+        Common.postServer<GetActiveAgentSessionParameters, AgentSessionOperationResult>(parameters |> Common.ensureCorrelationIdIsSet, "agent/session/active")
 
     /// Lists active agent sessions for the current context.
     static member public ListActive(parameters: ListActiveAgentSessionsParameters) =
-        Common.postServer<ListActiveAgentSessionsParameters, AgentSessionListResult> (parameters |> Common.ensureCorrelationIdIsSet, "agent/session/listActive")
+        Common.postServer<ListActiveAgentSessionsParameters, AgentSessionListResult>(parameters |> Common.ensureCorrelationIdIsSet, "agent/session/listActive")
 
     /// Alias for Start, named to match CLI `agent work start`.
     static member public StartWork(parameters: StartAgentSessionParameters) = AgentSession.Start(parameters)

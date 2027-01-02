@@ -17,7 +17,6 @@ export * from './ApprovalRequestDecision.js';
 export * from './ApprovalRequestParameters.js';
 export * from './ApprovalRequestStatus.js';
 export * from './ApprovalScope.js';
-export * from './ApprovalTimeoutAction.js';
 export * from './ApproveApprovalRequestParameters.js';
 export * from './ArtifactDeletionResult.js';
 export * from './AssignParameters.js';

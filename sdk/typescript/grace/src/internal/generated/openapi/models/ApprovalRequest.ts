@@ -119,12 +119,6 @@ export interface ApprovalRequest {
      * @memberof ApprovalRequest
      */
     UpdatedAt?: Date;
-    /**
-     *
-     * @type {string}
-     * @memberof ApprovalRequest
-     */
-    SupersededByApprovalRequestId?: string;
 }
 
 
@@ -159,7 +153,6 @@ export function ApprovalRequestFromJSONTyped(json: any, ignoreDiscriminator: boo
         'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
         'ExpiresAt': json['ExpiresAt'] == null ? undefined : (new Date(json['ExpiresAt'])),
         'UpdatedAt': json['UpdatedAt'] == null ? undefined : (new Date(json['UpdatedAt'])),
-        'SupersededByApprovalRequestId': json['SupersededByApprovalRequestId'] == null ? undefined : json['SupersededByApprovalRequestId'],
     };
 }
 
@@ -187,6 +180,5 @@ export function ApprovalRequestToJSONTyped(value?: ApprovalRequest | null, ignor
         'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),
         'ExpiresAt': value['ExpiresAt'] == null ? value['ExpiresAt'] : value['ExpiresAt'].toISOString(),
         'UpdatedAt': value['UpdatedAt'] == null ? value['UpdatedAt'] : value['UpdatedAt'].toISOString(),
-        'SupersededByApprovalRequestId': value['SupersededByApprovalRequestId'],
     };
 }

@@ -16,8 +16,7 @@ type ServicesRepositoryNameUniquenessTests() =
     /// Builds the stored event history of the given repository, created with the given name.
     let created (repositoryId: RepositoryId) (repositoryName: string) =
         [|
-            repositoryEvent (Created(repositoryName, repositoryId, Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage))
-            repositoryEvent Initialized
+            repositoryEvent (Initialized(repositoryName, repositoryId, Guid.NewGuid(), Guid.NewGuid(), ObjectStorageProvider.AzureBlobStorage))
         |]
 
     /// Builds the stored event history of a new repository created with the given name.
@@ -55,12 +54,7 @@ type ServicesRepositoryNameUniquenessTests() =
 
     [<Test>]
     member _.``a logically deleted repository still holds its name``() =
-        let deleted =
-            Array.append
-                (createdAs "n")
-                [|
-                    repositoryEvent (LogicalDeleted(false, "test"))
-                |]
+        let deleted = Array.append (createdAs "n") [| repositoryEvent (LogicalDeleted(false, "test")) |]
 
         Assert.That(heldForCreate "n" [ deleted ], Is.True)
         Assert.That(heldForCreate "N" [ deleted ], Is.True)
@@ -82,11 +76,7 @@ type ServicesRepositoryNameUniquenessTests() =
     member _.``a repository renamed to its own name or a case-only variant doesn't collide with itself``() =
         let renamedId = Guid.NewGuid()
 
-        let histories =
-            [
-                created renamedId "myrepo"
-                createdAs "other"
-            ]
+        let histories = [ created renamedId "myrepo"; createdAs "other" ]
 
         Assert.That(Services.repositoryNameIsHeld (Some renamedId) "myrepo" histories, Is.False)
         Assert.That(Services.repositoryNameIsHeld (Some renamedId) "MyRepo" histories, Is.False)
@@ -95,19 +85,9 @@ type ServicesRepositoryNameUniquenessTests() =
     member _.``a repository renamed to another repository's name still collides``() =
         let renamedId = Guid.NewGuid()
 
-        let deletedOther =
-            Array.append
-                (createdAs "deleted")
-                [|
-                    repositoryEvent (LogicalDeleted(false, "test"))
-                |]
+        let deletedOther = Array.append (createdAs "deleted") [| repositoryEvent (LogicalDeleted(false, "test")) |]
 
-        let histories =
-            [
-                created renamedId "myrepo"
-                createdAs "other"
-                deletedOther
-            ]
+        let histories = [ created renamedId "myrepo"; createdAs "other"; deletedOther ]
 
         Assert.That(Services.repositoryNameIsHeld (Some renamedId) "other" histories, Is.True)
         Assert.That(Services.repositoryNameIsHeld (Some renamedId) "OTHER" histories, Is.True)
