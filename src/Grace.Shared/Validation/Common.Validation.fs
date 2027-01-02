@@ -5,8 +5,6 @@ open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open System
 open System.Collections.Generic
-open System.Text.RegularExpressions
-open System.Threading.Tasks
 
 /// Contains common helpers.
 module Common =
@@ -52,10 +50,7 @@ module Common =
 
         /// Checks that the provided string is a valid Grace name (i.e. it matches GraceNameRegex).
         let isValidGraceName<'T when 'T :> IErrorDiscriminatedUnion> (name: string) (error: 'T) =
-            if
-                String.IsNullOrEmpty(name)
-                || Constants.GraceNameRegex.IsMatch(name)
-            then
+            if String.IsNullOrEmpty(name) || Constants.GraceNameRegex.IsMatch(name) then
                 Ok() |> returnValueTask
             else
                 Error error |> returnValueTask
@@ -71,10 +66,7 @@ module Common =
         ///
         /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isEmptyOrValidSha256Hash<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
-            if
-                String.IsNullOrEmpty(s)
-                || Constants.Sha256Regex.IsMatch(s)
-            then
+            if String.IsNullOrEmpty(s) || Constants.Sha256Regex.IsMatch(s) then
                 Ok() |> returnValueTask
             else
                 Error error |> returnValueTask
@@ -120,10 +112,7 @@ module Common =
         ///
         /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isEmptyOrValidBlake3HashPrefix<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
-            if
-                String.IsNullOrEmpty(s)
-                || Constants.Blake3HashPrefixRegex.IsMatch(s)
-            then
+            if String.IsNullOrEmpty(s) || Constants.Blake3HashPrefixRegex.IsMatch(s) then
                 Ok() |> returnValueTask
             else
                 Error error |> returnValueTask
@@ -149,7 +138,7 @@ module Common =
 
         /// Validates that a string is a member of the supplied discriminated union type.
         let isMemberOf<'T, 'U when 'U :> IErrorDiscriminatedUnion> (s: string) (error: 'U) =
-            match Utilities.discriminatedUnionFromString<'T> (s) with
+            match Utilities.discriminatedUnionFromString<'T>(s) with
             | Some _ -> Ok() |> returnValueTask
             | None -> Error error |> returnValueTask
 
@@ -158,10 +147,7 @@ module Common =
 
         /// Validates that we have a value for either the supplied id, or the supplied name.
         let eitherIdOrNameMustBeProvided<'T when 'T :> IErrorDiscriminatedUnion> id name (error: 'T) =
-            if
-                String.IsNullOrEmpty(id)
-                && String.IsNullOrEmpty(name)
-            then
+            if String.IsNullOrEmpty(id) && String.IsNullOrEmpty(name) then
                 Error error |> returnValueTask
             else
                 Ok() |> returnValueTask
@@ -175,13 +161,14 @@ module Common =
 
         /// Validates that one of the values passed in the array is not null, if it's a string, it's not empty, and if it's a Guid, it's not Guid.Empty.
         let oneOfTheseValuesMustBeProvided<'T when 'T :> IErrorDiscriminatedUnion> (values: Object array) (error: 'T) =
-            match values
-                  |> Array.tryFind (fun value ->
-                      match value with
-                      | null -> false
-                      | :? string as s -> not <| String.IsNullOrEmpty(s)
-                      | :? Guid as g -> g <> Guid.Empty
-                      | _ -> true)
-                with
+            match
+                values
+                |> Array.tryFind (fun value ->
+                    match value with
+                    | null -> false
+                    | :? string as s -> not <| String.IsNullOrEmpty(s)
+                    | :? Guid as g -> g <> Guid.Empty
+                    | _ -> true)
+            with
             | Some _ -> Ok() |> returnValueTask
             | None -> Error error |> returnValueTask

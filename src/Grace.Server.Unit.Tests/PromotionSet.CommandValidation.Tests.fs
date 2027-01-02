@@ -16,6 +16,144 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 
+/// Exercise shutdown without a host, credentials, or Azure requests.
+type RecomputeCompletionTests() =
+    /// The CLI must receive the restart token exactly when termination is confirmed.
+    [<Test>]
+    member _.StatusWireIncludesOnlyTheRestartableToken() =
+        for status in
+            [
+                RecomputeStatus.Running
+                RecomputeStatus.Unconfirmed
+                RecomputeStatus.NotComputing
+                RecomputeStatus.Restartable
+            ] do
+            let ready = status = RecomputeStatus.Restartable
+            let id = if ready then Some(Guid.NewGuid()) else Option.None
+            let value = { RecomputeStatus = status; RestartAttemptId = System.Text.Json.Serialization.Skippable.ofOption id }
+            let json = System.Text.Json.JsonSerializer.Serialize(value, Constants.JsonSerializerOptions)
+            Assert.That(json.Contains("RestartAttemptId"), Is.EqualTo(ready))
+            let decoded = System.Text.Json.JsonSerializer.Deserialize<RecomputeStatusDto>(json, Constants.JsonSerializerOptions)
+            Assert.That(decoded, Is.EqualTo(value))
+
+    /// A live coordinator overrides even a positive lookup. A released reservation alone proves nothing.
+    [<Test>]
+    member _.RestartRequiresTheExactReceiptAndAttempt() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            use active = registry.TryEnter().Value
+            let identity = active.Identity
+            let mutable reads = 0
+
+            let lookup id =
+                reads <- reads + 1
+                Task.FromResult((id = identity.ProcessId))
+
+            let inspect = RecomputeCompletion.inspect registry lookup
+            let! running = inspect (Some identity)
+            Assert.That(running.RecomputeStatus, Is.EqualTo(RecomputeStatus.Running))
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption running.RestartAttemptId).IsNone)
+            let! legacy = inspect Option.None
+            Assert.That(legacy.RecomputeStatus, Is.EqualTo(RecomputeStatus.Unconfirmed))
+            Assert.That(reads, Is.Zero)
+            active.Dispose()
+            let! missing = inspect (Some { identity with ProcessId = Guid.NewGuid() })
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption missing.RestartAttemptId).IsNone)
+            let! ready = inspect (Some identity)
+            Assert.That(ready.RecomputeStatus, Is.EqualTo(RecomputeStatus.Restartable))
+            Assert.That((System.Text.Json.Serialization.Skippable.toOption ready.RestartAttemptId).Value, Is.EqualTo(identity.AttemptId))
+            Assert.That(reads, Is.EqualTo(2))
+        }
+
+    /// Releasing the last coordinator after cancellation must not write a receipt or reopen admission.
+    [<Test>]
+    member _.CancelledDrainStaysClosedWithoutWriting() =
+        task {
+            use cancel = new System.Threading.CancellationTokenSource()
+            let registry = RecomputeCompletion.Registry()
+            let active = registry.TryEnter().Value
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, cancel.Token)
+            cancel.Cancel()
+
+            try
+                do! pending
+                Assert.Fail("Shutdown ignored cancellation.")
+            with :? OperationCanceledException ->
+                ()
+
+            active.Dispose()
+            Assert.That(writes, Is.Zero)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
+    /// Sealing is permanent even if the shutdown caller stops waiting.
+    [<Test>]
+    member _.DrainsAllAttemptsBeforeRecordingCompletion() =
+        task {
+            let registry = RecomputeCompletion.Registry()
+            let first = registry.TryEnter().Value
+            let second = registry.TryEnter().Value
+            Assert.That(first.AttemptId, Is.Not.EqualTo second.AttemptId)
+            Assert.That(first.ProcessId, Is.EqualTo second.ProcessId)
+            let mutable writes = 0
+
+            let save _ =
+                writes <- writes + 1
+                Task.CompletedTask
+
+            let pending = registry.Complete(save, System.Threading.CancellationToken.None)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+            first.Dispose()
+            first.Dispose()
+            Assert.That(pending.IsCompleted, Is.False)
+            Assert.That(writes, Is.Zero)
+            second.Dispose()
+            do! pending
+            Assert.That(writes, Is.EqualTo 1)
+            Assert.That(registry.TryEnter().IsNone, Is.True)
+        }
+
+    /// Missing, conflicting, and inaccessible receipts cannot prove completion.
+    [<Test>]
+    member _.OnlyExactCreateOrReadbackConfirmsCompletion() =
+        task {
+            let id = Guid.NewGuid()
+            let receipt = RecomputeCompletion.Receipt("deployment", id)
+            let mutable reads = 0
+            let mutable stored: string option = Option.None
+
+            let read (name: string) =
+                Assert.That(name, Is.EqualTo $"recompute-completion/v1/deployment/{id:N}.json")
+                reads <- reads + 1
+                Task.FromResult stored
+
+            let create _ body =
+                stored <- Some body
+                Task.CompletedTask
+
+            let lost _ _ = Task.FromException(TimeoutException())
+            let! absent = receipt.Confirm(lost, read)
+            Assert.That(absent, Is.False)
+            let! saved = receipt.Confirm(create, read)
+            Assert.That(saved, Is.True)
+            Assert.That(reads, Is.EqualTo 1)
+            let! replay = receipt.Confirm(lost, read)
+            Assert.That(replay, Is.True)
+            let! wrong = RecomputeCompletion.Receipt("other", id).Exists(fun _ -> Task.FromResult stored)
+            Assert.That(wrong, Is.False)
+            stored <- Some "{}"
+            let! malformed = receipt.Confirm(lost, read)
+            Assert.That(malformed, Is.False)
+            let! unavailable = receipt.Exists(fun _ -> Task.FromException<_>(TimeoutException()))
+            Assert.That(unavailable, Is.False)
+        }
+
 /// Covers private behavior in no-Aspire server unit tests.
 type private FixedApprovalPolicySnapshotResolver(policies: PromotionSetApprovalPolicySnapshot list) =
     interface IApprovalPolicySnapshotResolver with
@@ -124,12 +262,7 @@ type PromotionSetCommandValidationTests() =
         let hiddenNotBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenNotBlocked correlationId
         let missingError = PromotionSet.tryGetConflictResolutionPrecheckError false PromotionSetDto.Default correlationId
 
-        for error in
-            [
-                hiddenBlockedError
-                hiddenNotBlockedError
-                missingError
-            ] do
+        for error in [ hiddenBlockedError; hiddenNotBlockedError; missingError ] do
             match error with
             | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet does not exist."))
             | Option.None -> Assert.Fail("Expected hidden or missing conflict resolution to return the missing-equivalent error.")
@@ -184,7 +317,12 @@ type PromotionSetCommandValidationTests() =
 
         let resolutions =
             [
-                { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None }
+                {
+                    FilePath = "src/app.fs"
+                    Accepted = true
+                    OverrideContentArtifactId = Option.None
+                    SelectedVersion = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
         match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), "blocked", resolutions)) metadata with
@@ -202,6 +340,7 @@ type PromotionSetCommandValidationTests() =
                 {
                     Event = PromotionSetEventType.ApplyStarted
                     Metadata = createMetadata duplicateCorrelationId
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
                     BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
                 }
             ]
@@ -221,16 +360,7 @@ type PromotionSetCommandValidationTests() =
 
         let wrongScopePolicy = { approvalPolicyFor dto (Guid.Parse("00000000-0000-0000-0000-000000000002")) 1 with RepositoryId = Guid.NewGuid() }
 
-        match
-            PromotionSet.selectApprovalPolicy
-                dto
-                [
-                    laterPolicy
-                    wrongScopePolicy
-                    nonPromotionPolicy
-                    earlierPolicy
-                ]
-            with
+        match PromotionSet.selectApprovalPolicy dto [ laterPolicy; wrongScopePolicy; nonPromotionPolicy; earlierPolicy ] with
         | Option.Some selected -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(earlierPolicy.ApprovalPolicyId))
         | Option.None -> Assert.Fail("Expected a matching approval policy.")
 
@@ -242,7 +372,7 @@ type PromotionSetCommandValidationTests() =
         let validPolicy = approvalPolicyFor dto (Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")) 1
 
         match PromotionSet.selectApprovalPolicyOrInvalid dto [ validPolicy; invalidPolicy ] with
-        | Error (PromotionSet.InvalidMatchingApprovalPolicy selected) -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(invalidPolicy.ApprovalPolicyId))
+        | Error(PromotionSet.InvalidMatchingApprovalPolicy selected) -> Assert.That(selected.ApprovalPolicyId, Is.EqualTo(invalidPolicy.ApprovalPolicyId))
         | Ok _ -> Assert.Fail("Expected invalid matching approval policy to block apply gate selection.")
         | Error _ -> Assert.Fail("Expected the invalid matching approval policy to be reported.")
 
@@ -254,7 +384,7 @@ type PromotionSetCommandValidationTests() =
         let secondPolicy = approvalPolicyFor dto (Guid.Parse("22222222-2222-2222-2222-222222222222")) 1
 
         match PromotionSet.selectApprovalPolicyOrInvalid dto [ secondPolicy; firstPolicy ] with
-        | Error (PromotionSet.MultipleMatchingApprovalPolicies matchingPolicies) ->
+        | Error(PromotionSet.MultipleMatchingApprovalPolicies matchingPolicies) ->
             Assert.That(matchingPolicies.Length, Is.EqualTo(2))
             Assert.That(matchingPolicies[0].ApprovalPolicyId, Is.EqualTo(firstPolicy.ApprovalPolicyId))
         | Ok _ -> Assert.Fail("Expected multiple matching approval policies to block apply gate selection.")
@@ -471,7 +601,7 @@ type PromotionSetCommandValidationTests() =
         let parameters = CreatePromotionSetParameters()
 
         match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
-        | Ok (visibility, ownership) ->
+        | Ok(visibility, ownership) ->
             Assert.That(visibility, Is.EqualTo(ResourceVisibility.Public))
             Assert.That(ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
         | Error errorMessage -> Assert.Fail($"Expected default visibility resolution, got {errorMessage}.")
@@ -483,7 +613,7 @@ type PromotionSetCommandValidationTests() =
         parameters.Visibility <- "Private"
 
         match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
-        | Ok (visibility, ownership) ->
+        | Ok(visibility, ownership) ->
             Assert.That(visibility, Is.EqualTo(ResourceVisibility.Private))
             Assert.That(ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
         | Error errorMessage -> Assert.Fail($"Expected private visibility resolution, got {errorMessage}.")
@@ -504,7 +634,7 @@ type PromotionSetCommandValidationTests() =
     member _.HiddenDuplicateCreateReturnValueMatchesCreateSuccessEnvelopeShape() =
         let promotionSetId: PromotionSetId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")
         let context = DefaultHttpContext()
-        context.Items[ Constants.CorrelationId ] <- "corr-hidden-duplicate-create"
+        context.Items[Constants.CorrelationId] <- "corr-hidden-duplicate-create"
         context.Request.Path <- PathString("/promotionSet/create")
 
         let parameters = CreatePromotionSetParameters()

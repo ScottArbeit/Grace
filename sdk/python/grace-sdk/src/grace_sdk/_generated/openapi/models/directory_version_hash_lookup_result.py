@@ -45,7 +45,7 @@ class DirectoryVersionHashLookupResult(BaseModel):
     size: StrictInt = Field(alias="Size")
     recursive_size: Optional[StrictInt] = Field(default=None, alias="RecursiveSize")
     created_at: datetime = Field(alias="CreatedAt")
-    hashes_validated: StrictBool = Field(alias="HashesValidated")
+    hashes_validated: Optional[StrictBool] = Field(default=False, alias="HashesValidated")
     __properties: ClassVar[List[str]] = ["Class", "DirectoryVersionId", "OwnerId", "OrganizationId", "RepositoryId", "RelativePath", "Sha256Hash", "Blake3Hash", "Directories", "Files", "Size", "RecursiveSize", "CreatedAt", "HashesValidated"]
 
     @field_validator('sha256_hash')
@@ -139,6 +139,6 @@ class DirectoryVersionHashLookupResult(BaseModel):
             "Size": obj.get("Size"),
             "RecursiveSize": obj.get("RecursiveSize"),
             "CreatedAt": obj.get("CreatedAt"),
-            "HashesValidated": obj.get("HashesValidated")
+            "HashesValidated": obj.get("HashesValidated") if obj.get("HashesValidated") is not None else False
         })
         return _obj

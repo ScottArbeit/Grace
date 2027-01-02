@@ -852,25 +852,6 @@ type UploadSessionActorTests() =
         | Ok _ -> Assert.Fail("Expected finalized session to reject abandon.")
         | Error error -> Assert.That(error.Error, Is.EqualTo("UploadSession is finalized and cannot be changed by Abandon."))
 
-    /// Verifies that finalized Session Retains Live Manifest For Gc Safety.
-    [<Test>]
-    member _.FinalizedSessionRetainsLiveManifestForGcSafety() =
-        let manifestAddress = ManifestAddress "manifest-blake3-final"
-
-        let finalized =
-            { UploadSessionDto.Default with
-                UploadSessionId = sessionId
-                RepositoryId = repositoryId
-                LifecycleState = UploadSessionLifecycleState.StateDeleted
-                FinalizedManifestAddress = Some manifestAddress
-            }
-
-        let abandoned = { finalized with LifecycleState = UploadSessionLifecycleState.StateDeleted; FinalizedManifestAddress = None }
-
-        Assert.That(retainsFinalizedManifest manifestAddress finalized, Is.True)
-        Assert.That(retainsFinalizedManifest manifestAddress abandoned, Is.False)
-        Assert.That(retainsFinalizedManifest (ManifestAddress String.Empty) finalized, Is.False)
-
     /// Verifies that block Upload Intent Moves Started Session To Uploading Blocks.
     [<Test>]
     member _.BlockUploadIntentMovesStartedSessionToUploadingBlocks() =

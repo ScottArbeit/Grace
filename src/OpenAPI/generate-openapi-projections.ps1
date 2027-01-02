@@ -204,10 +204,6 @@ $manifest = [ordered]@{
     canonicalOpenApiVersion = '3.2.0'
     canonicalSourceFiles = $canonicalSourceFiles
     generatedArtifacts = $generatedArtifacts
-    pendingProofs = @(
-        'SDK package export/import proof',
-        'Protocol vector proof'
-    )
 }
 
 $manifestJson = $manifest | ConvertTo-Json -Depth 10

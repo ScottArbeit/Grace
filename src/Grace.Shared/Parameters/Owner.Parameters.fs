@@ -5,13 +5,11 @@ open Grace.Shared.Parameters.Common
 open Grace.Types.Common
 open System
 open System.ComponentModel.DataAnnotations
-open Orleans
 
 /// Contains owner helpers.
 module Owner =
 
     /// Common parameters for endpoints in the /owner path.
-    [<GenerateSerializer>]
     type OwnerParameters() =
         inherit CommonParameters()
 
@@ -23,7 +21,6 @@ module Owner =
         member val public OwnerName: string = String.Empty with get, set
 
     /// Parameters for the /owner/create endpoint.
-    [<GenerateSerializer>]
     type CreateOwnerParameters() =
         inherit OwnerParameters()
 

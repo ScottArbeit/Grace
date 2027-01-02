@@ -4,6 +4,7 @@ open Grace.Shared.Utilities
 open Grace.Types.Annotation
 open Grace.Types.Common
 open System
+open System.Collections.Generic
 open System.Text
 
 /// Contains annotation line core helpers.
@@ -20,12 +21,7 @@ module AnnotationLineCore =
 
     /// Represents effective history document.
     type EffectiveHistoryDocument =
-        {
-            Document: AnnotationHistoryDocument
-            BasedOnReferenceId: ReferenceId option
-            IsAuthorized: bool
-            BoundaryKind: string option
-        }
+        { Document: AnnotationHistoryDocument; BasedOnReferenceId: ReferenceId option; IsAuthorized: bool; BoundaryKind: string option }
 
     /// Represents the effective history traversal result contract.
     type EffectiveHistoryTraversalResult = { History: AnnotationHistoryDocument array; BoundaryKind: string option }
@@ -43,21 +39,12 @@ module AnnotationLineCore =
 
     /// Represents annotation line core result.
     type AnnotationLineCoreResult =
-        {
-            Lines: AnnotationLine array
-            Boundaries: AnnotationBoundary array
-            Spans: AnnotationSpan array
-            SourceRows: AnnotationSourceRow array
-        }
+        { Lines: AnnotationLine array; Boundaries: AnnotationBoundary array; Spans: AnnotationSpan array; SourceRows: AnnotationSourceRow array }
 
     let private strictUtf8 = UTF8Encoding(false, true)
 
     /// Detects the UTF-8 byte-order mark so visible text can be normalized before line attribution.
-    let private hasUtf8Bom (bytes: byte array) =
-        bytes.Length >= 3
-        && bytes[0] = 0xEFuy
-        && bytes[1] = 0xBBuy
-        && bytes[2] = 0xBFuy
+    let private hasUtf8Bom (bytes: byte array) = bytes.Length >= 3 && bytes[0] = 0xEFuy && bytes[1] = 0xBBuy && bytes[2] = 0xBFuy
 
     /// Normalizes line endings.
     let private normalizeLineEndings (text: string) = text.Replace("\r\n", "\n").Replace('\r', '\n')
@@ -68,9 +55,7 @@ module AnnotationLineCore =
             let decoded = strictUtf8.GetString(content)
 
             let withoutBom =
-                if hasUtf8Bom content
-                   && decoded.Length > 0
-                   && decoded[0] = '\uFEFF' then
+                if hasUtf8Bom content && decoded.Length > 0 && decoded[0] = '\uFEFF' then
                     decoded.Substring(1)
                 else
                     decoded
@@ -89,8 +74,8 @@ module AnnotationLineCore =
                         split
 
             Ok { Text = normalized; Lines = lines }
-        with
-        | :? DecoderFallbackException as ex -> Error(InvalidUtf8 ex.Message)
+        with :? DecoderFallbackException as ex ->
+            Error(InvalidUtf8 ex.Message)
 
     /// Gets requested lines.
     let getRequestedLines (lineRange: AnnotationLineRange) (document: VisibleTextDocument) =
@@ -116,8 +101,7 @@ module AnnotationLineCore =
         let mutable currentReferenceId = Some targetReferenceId
         let mutable visited = Set.empty<ReferenceId>
 
-        while Option.isNone boundary
-              && currentReferenceId.IsSome do
+        while Option.isNone boundary && currentReferenceId.IsSome do
             let referenceId = currentReferenceId.Value
 
             if visited.Contains referenceId then
@@ -172,7 +156,7 @@ module AnnotationLineCore =
     /// Converts a reference type union case to the public filter name accepted by annotation requests.
     let private referenceTypeName (referenceType: ReferenceType) = getDiscriminatedUnionCaseName referenceType
 
-    let private knownReferenceTypeNames = listCases<ReferenceType> () |> Set.ofArray
+    let private knownReferenceTypeNames = listCases<ReferenceType>() |> Set.ofArray
 
     /// Converts a reference type union case to the public filter name accepted by annotation requests.
     let private isKnownReferenceTypeName referenceTypeName = knownReferenceTypeNames.Contains referenceTypeName
@@ -219,42 +203,6 @@ module AnnotationLineCore =
         boundary.SourceRows
         |> Array.map (fun source -> appendSourceRow rows source.Path source.SourceReferenceId (lineRange source.LineNumber source.LineNumber))
 
-    /// Coalesces per-line attribution states into contiguous target-line segments.
-    let private segmentStates requestedLineRange states =
-        let expectedLineCount =
-            requestedLineRange.EndLine
-            - requestedLineRange.StartLine
-            + 1
-
-        if expectedLineCount <> Array.length states then
-            invalidArg (nameof states) "States must cover every requested line exactly once."
-
-        if expectedLineCount = 0 then
-            Array.empty
-        else
-            let segments = ResizeArray<int * int * AnnotationLineState>()
-            let mutable segmentStart = requestedLineRange.StartLine
-            let mutable segmentState = states[0]
-            let mutable previousLine = requestedLineRange.StartLine
-            let mutable previousState = states[0]
-
-            for offset in 1 .. states.Length - 1 do
-                let currentLine = requestedLineRange.StartLine + offset
-                let currentState = states[offset]
-
-                if canAppend previousState currentState previousLine currentLine then
-                    previousLine <- currentLine
-                    previousState <- currentState
-                else
-                    segments.Add(segmentStart, previousLine, segmentState)
-                    segmentStart <- currentLine
-                    segmentState <- currentState
-                    previousLine <- currentLine
-                    previousState <- currentState
-
-            segments.Add(segmentStart, previousLine, segmentState)
-            segments.ToArray()
-
     /// Builds components from segments.
     let private buildComponentsFromSegments lines segments =
         let sourceRows = ResizeArray<AnnotationSourceRow>()
@@ -284,12 +232,6 @@ module AnnotationLineCore =
 
         { Lines = lines; Boundaries = boundaries.ToArray(); Spans = spans.ToArray(); SourceRows = sourceRows.ToArray() }
 
-    /// Builds components.
-    let buildComponents requestedLineRange lines states =
-        let segments = segmentStates requestedLineRange states
-
-        buildComponentsFromSegments lines segments
-
     let private missingTargetLine = { BoundaryKind = "TargetLineMissing"; SourceRows = Array.empty }
 
     let private shiftedAlignmentBudgetExceeded = { BoundaryKind = "ShiftedAlignmentBudgetExceeded"; SourceRows = Array.empty }
@@ -306,8 +248,46 @@ module AnnotationLineCore =
 
     let private unknownAlignment = -1
 
-    /// Represents the line alignment contract.
-    type private LineAlignment = { FirstLineNumber: int; Values: int array }
+    /// A run starts at a zero-based index. Positive previous line numbers advance by one, while new and unknown stay constant.
+    [<Struct>]
+    type private AlignmentRun = { Start: int; Value: int }
+
+    /// Completed maps are shared across occurrences of the same ordered document pair.
+    type private LineAlignment =
+        | Dense of values: int array
+        | Uniform of firstLineNumber: int * count: int * value: int
+        | Runs of count: int * runs: AlignmentRun array
+
+    /// Check whether the previous mapping continues at the next line.
+    let inline private continuesRun previous current = if previous > 0 then current = previous + 1 else current = previous
+
+    /// Keep the original array when two integers per run would not save space. Allocate only the final run array.
+    let private compactAlignment (mapping: int array) =
+        let length = mapping.Length
+        let mutable count = 1
+        let mutable i = 1
+
+        while i < length && count * 2 < length do
+            if not (continuesRun mapping[i - 1] mapping[i]) then
+                count <- count + 1
+
+            i <- i + 1
+
+        if count * 2 >= length then
+            Dense mapping
+        elif count = 1 then
+            Uniform(1, length, mapping[0])
+        else
+            let runs = Array.zeroCreate<AlignmentRun> count
+            runs[0] <- { Start = 0; Value = mapping[0] }
+            let mutable next = 1
+
+            for index in 1 .. length - 1 do
+                if not (continuesRun mapping[index - 1] mapping[index]) then
+                    runs[next] <- { Start = index; Value = mapping[index] }
+                    next <- next + 1
+
+            Runs(length, runs)
 
     /// Represents common block search result.
     type private CommonBlockSearchResult =
@@ -331,8 +311,7 @@ module AnnotationLineCore =
 
         oldLength > 0L
         && newLength > 0L
-        && oldLength * newLength
-           <= maxShiftedAlignmentPairScans
+        && oldLength * newLength <= maxShiftedAlignmentPairScans
 
     /// Determines whether a common text block can anchor line attribution across an edit.
     let private canAnchorBlock oldStart oldEnd newStart newEnd oldBlockStart newBlockStart blockLength =
@@ -344,9 +323,7 @@ module AnnotationLineCore =
         let leftIsInsertionOrDeletion = leftOldLength = 0 || leftNewLength = 0
         let rightIsInsertionOrDeletion = rightOldLength = 0 || rightNewLength = 0
 
-        let blockStayedInPlace =
-            leftOldLength = leftNewLength
-            && rightOldLength = rightNewLength
+        let blockStayedInPlace = leftOldLength = leftNewLength && rightOldLength = rightNewLength
 
         let editsStayOnOneSide =
             (leftOldLength = 0 && rightOldLength = 0)
@@ -355,15 +332,10 @@ module AnnotationLineCore =
             || rightOldLength = rightNewLength
 
         blockStayedInPlace
-        || (leftIsInsertionOrDeletion
-            && rightIsInsertionOrDeletion
-            && editsStayOnOneSide)
+        || (leftIsInsertionOrDeletion && rightIsInsertionOrDeletion && editsStayOnOneSide)
 
     /// Finds an anchorable common line block between old and new ranges, or reports that the scan budget was exceeded.
     let private findLongestCommonBlock oldStart oldEnd newStart newEnd (oldLines: string array) (newLines: string array) =
-        let mutable bestOldStart = 0
-        let mutable bestNewStart = 0
-        let mutable bestLength = 0
         let mutable bestAnchorOldStart = 0
         let mutable bestAnchorNewStart = 0
         let mutable bestAnchorLength = 0
@@ -382,11 +354,6 @@ module AnnotationLineCore =
                         length > 0
                         && canAnchorBlock oldStart oldEnd newStart newEnd oldIndex newIndex length
 
-                    if length > bestLength then
-                        bestOldStart <- oldIndex
-                        bestNewStart <- newIndex
-                        bestLength <- length
-
                     if canAnchor && length > bestAnchorLength then
                         bestAnchorOldStart <- oldIndex
                         bestAnchorNewStart <- newIndex
@@ -394,15 +361,13 @@ module AnnotationLineCore =
 
             if bestAnchorLength > 0 then
                 CommonBlock(bestAnchorOldStart, bestAnchorNewStart, bestAnchorLength)
-            elif bestLength = 0 then
-                NoCommonBlock
             else
-                CommonBlock(bestOldStart, bestNewStart, bestLength)
+                NoCommonBlock
         else
             SearchExceededBudget
 
-    /// Builds line alignment range.
-    let private buildLineAlignmentRange firstLineNumber lineCount (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
+    /// Build the full mapping before choosing its retained representation.
+    let private buildLineAlignment (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
         let mapping = Array.zeroCreate<int> newDocument.Lines.Length
 
         /// Recursively maps unchanged or anchorable new lines back to their previous line numbers.
@@ -433,28 +398,16 @@ module AnnotationLineCore =
                     | SearchExceededBudget ->
                         for newIndex in newFirst..newLast do
                             mapping[newIndex] <- unknownAlignment
-                    | CommonBlock (oldBlockStart, newBlockStart, blockLength) when
-                        canAnchorBlock oldFirst oldLast newFirst newLast oldBlockStart newBlockStart blockLength
-                        ->
+                    | CommonBlock(oldBlockStart, newBlockStart, blockLength) ->
                         for offset in 0 .. blockLength - 1 do
                             mapping[newBlockStart + offset] <- oldBlockStart + offset + 1
 
                         alignRange oldFirst (oldBlockStart - 1) newFirst (newBlockStart - 1)
                         alignRange (oldBlockStart + blockLength) oldLast (newBlockStart + blockLength) newLast
-                    | _ -> ()
+                    | NoCommonBlock -> ()
 
         alignRange 0 (oldDocument.Lines.Length - 1) 0 (newDocument.Lines.Length - 1)
-        let startIndex = max 0 (firstLineNumber - 1)
-        let boundedLineCount = max 0 (min lineCount (mapping.Length - startIndex))
-
-        {
-            FirstLineNumber = startIndex + 1
-            Values =
-                if boundedLineCount = 0 then
-                    Array.empty
-                else
-                    mapping[startIndex .. startIndex + boundedLineCount - 1]
-        }
+        compactAlignment mapping
 
     /// Builds line alignment for request.
     let private buildLineAlignmentForRequest requestedLineRange (oldDocument: VisibleTextDocument) (newDocument: VisibleTextDocument) =
@@ -468,66 +421,44 @@ module AnnotationLineCore =
                 else
                     0
 
-            { FirstLineNumber = firstExistingLine; Values = Array.create lineCount unknownAlignment }
+            Uniform(firstExistingLine, lineCount, unknownAlignment)
         else
-            let lineCount = if newDocument.Lines.Length = 0 then 0 else newDocument.Lines.Length
+            buildLineAlignment oldDocument newDocument
 
-            buildLineAlignmentRange 1 lineCount oldDocument newDocument
+    /// Return the mapping at an offset within a run, preserving both nonpositive states.
+    let inline private runValue value offset = if value > 0 then value + offset else value
 
-    /// Attempts to get previous line number.
-    let private tryGetPreviousLineNumber lineNumber (alignment: LineAlignment) =
-        let alignmentIndex = lineNumber - alignment.FirstLineNumber
+    /// Find the last run starting at or before the requested line.
+    let private tryGetPreviousLineNumber lineNumber alignment =
+        let index = lineNumber - 1
 
-        if alignmentIndex >= 0
-           && alignmentIndex < alignment.Values.Length
-           && alignment.Values[alignmentIndex] > 0 then
-            Some alignment.Values[alignmentIndex], false
-        elif alignmentIndex >= 0
-             && alignmentIndex < alignment.Values.Length
-             && alignment.Values[alignmentIndex] = unknownAlignment then
-            None, true
-        else
-            None, false
+        let value =
+            match alignment with
+            | Dense values when index >= 0 && index < values.Length -> values[index]
+            | Uniform(first, count, value) when lineNumber >= first && lineNumber - first < count -> runValue value (lineNumber - first)
+            | Runs(count, runs) when index >= 0 && index < count ->
+                let mutable low = 0
+                let mutable high = runs.Length
 
-    /// Attempts to get next line number.
-    let private tryGetNextLineNumber lineNumber (alignment: LineAlignment) =
-        alignment.Values
-        |> Array.tryFindIndex (fun previousLineNumber -> previousLineNumber = lineNumber)
-        |> Option.map (fun index -> alignment.FirstLineNumber + index)
+                while high - low > 1 do
+                    let mid = (low + high) / 2
+                    if runs[mid].Start <= index then low <- mid else high <- mid
+
+                runValue runs[low].Value (index - runs[low].Start)
+            | _ -> 0
+
+        (if value > 0 then Some value else None), value = unknownAlignment
 
     /// Creates an annotation source coordinate from a history document and one-based line number.
     let private lineSourceFromDocument lineNumber document =
         { SourceReferenceId = document.SourceReference.SourceReferenceId; Path = document.Path; LineNumber = lineNumber }
-
-    /// Attempts to project attribution source.
-    let private tryProjectAttributionSource sourceIndex sourceLineNumber documents (lineAlignments: LineAlignment array) referenceTypeNames =
-        let mutable projected = None
-        let mutable index = sourceIndex
-        let mutable lineNumber = sourceLineNumber
-
-        while Option.isNone projected
-              && index < Array.length documents do
-            let document, _ = documents[index]
-
-            if matchesReferenceTypeFilter referenceTypeNames document then
-                projected <- Some(index, lineNumber)
-
-            if Option.isNone projected
-               && index < lineAlignments.Length then
-                match tryGetNextLineNumber lineNumber lineAlignments[index] with
-                | Some nextLineNumber -> lineNumber <- nextLineNumber
-                | None -> index <- Array.length documents
-
-            index <- index + 1
-
-        projected
 
     /// Traces one target line backward through aligned history until it resolves to a source or boundary.
     let private traceLineSource
         lineNumber
         (documents: (AnnotationHistoryDocument * VisibleTextDocument) array)
         (lineAlignments: LineAlignment array)
-        referenceTypeNames
+        (matchesFilter: bool array)
         traversalBoundaryKind
         =
         let targetDocument = documents[documents.Length - 1] |> snd
@@ -539,11 +470,13 @@ module AnnotationLineCore =
             let mutable sourceLineNumber = lineNumber
             let mutable keepSearching = true
             let mutable alignmentWasUnknown = false
+            let mutable projected = ValueNone
 
             while keepSearching && sourceIndex > 0 do
                 let previousLineNumber, wasUnknown = tryGetPreviousLineNumber sourceLineNumber lineAlignments[sourceIndex - 1]
 
-                if wasUnknown then alignmentWasUnknown <- true
+                if wasUnknown then
+                    alignmentWasUnknown <- true
 
                 match previousLineNumber with
                 | Some previousLine ->
@@ -551,6 +484,11 @@ module AnnotationLineCore =
 
                     match lineAt previousLine previousDocument with
                     | Some previousText when String.Equals(previousText, targetText, StringComparison.Ordinal) ->
+                        // Alignment maps each old line at most once. Remember the earliest matching Reference
+                        // and its line number as we pass it, so we never have to search the alignments forward.
+                        if matchesFilter[sourceIndex] then
+                            projected <- ValueSome(struct (sourceIndex, sourceLineNumber))
+
                         sourceIndex <- sourceIndex - 1
                         sourceLineNumber <- previousLine
                     | _ -> keepSearching <- false
@@ -562,14 +500,13 @@ module AnnotationLineCore =
                 let sourceDocument, _ = documents[sourceIndex]
                 let sourceLine = lineSourceFromDocument sourceLineNumber sourceDocument
 
-                match traversalBoundaryKind with
-                | Some boundaryKind when sourceIndex = 0 -> Boundary(traversalBoundaryReached boundaryKind sourceLine)
-                | _ ->
-                    match tryProjectAttributionSource sourceIndex sourceLineNumber documents lineAlignments referenceTypeNames with
-                    | Some (projectedIndex, projectedLineNumber) ->
-                        let projectedDocument, _ = documents[projectedIndex]
-                        Resolved(lineSourceFromDocument projectedLineNumber projectedDocument)
-                    | None -> Boundary(referenceTypeFiltered sourceLine)
+                match traversalBoundaryKind, projected with
+                | Some boundaryKind, _ when sourceIndex = 0 -> Boundary(traversalBoundaryReached boundaryKind sourceLine)
+                | _ when matchesFilter[sourceIndex] -> Resolved sourceLine
+                | _, ValueSome(struct (projectedIndex, projectedLineNumber)) ->
+                    let projectedDocument, _ = documents[projectedIndex]
+                    Resolved(lineSourceFromDocument projectedLineNumber projectedDocument)
+                | _, ValueNone -> Boundary(referenceTypeFiltered sourceLine)
 
     /// Traces the requested target range into contiguous resolved and boundary segments.
     let private traceRequestedSegments
@@ -588,14 +525,18 @@ module AnnotationLineCore =
             segments.Add(requestedLineRange.StartLine, firstExistingLine - 1, Boundary missingTargetLine)
 
         if firstExistingLine <= lastExistingLine then
+            let matchesFilter =
+                traceDocuments
+                |> Array.map (fst >> matchesReferenceTypeFilter referenceTypeNames)
+
             let mutable segmentStart = firstExistingLine
-            let mutable segmentState = traceLineSource firstExistingLine traceDocuments lineAlignments referenceTypeNames traversalBoundaryKind
+            let mutable segmentState = traceLineSource firstExistingLine traceDocuments lineAlignments matchesFilter traversalBoundaryKind
 
             let mutable previousLine = firstExistingLine
             let mutable previousState = segmentState
 
             for lineNumber in firstExistingLine + 1 .. lastExistingLine do
-                let currentState = traceLineSource lineNumber traceDocuments lineAlignments referenceTypeNames traversalBoundaryKind
+                let currentState = traceLineSource lineNumber traceDocuments lineAlignments matchesFilter traversalBoundaryKind
 
                 if canAppend previousState currentState previousLine lineNumber then
                     previousLine <- lineNumber
@@ -616,6 +557,53 @@ module AnnotationLineCore =
 
         segments.ToArray()
 
+    /// Decode each shared array once. Only the text is shared, so every Reference keeps its position.
+    let private decodeHistory (history: AnnotationHistoryDocument array) =
+        let firstOccurrences = Dictionary<byte array, int>(HashIdentity.Reference)
+        let documentIds = Array.zeroCreate<int> history.Length
+        let documents = Array.zeroCreate<AnnotationHistoryDocument * VisibleTextDocument> history.Length
+        let errors = ResizeArray<string>()
+
+        for i = 0 to history.Length - 1 do
+            let document = history[i]
+
+            match firstOccurrences.TryGetValue document.Content with
+            | true, first ->
+                documentIds[i] <- first
+                documents[i] <- document, snd documents[first]
+            | false, _ ->
+                match decodeVisibleText document.Content with
+                | Ok visible ->
+                    firstOccurrences.Add(document.Content, i)
+                    documentIds[i] <- i
+                    documents[i] <- document, visible
+                | Error(InvalidUtf8 message) -> errors.Add $"SourceReference '{document.SourceReference.SourceReferenceId}' contains invalid UTF-8: {message}"
+
+        if errors.Count > 0 then
+            Error(List.ofSeq errors)
+        else
+            Ok(documents, documentIds, firstOccurrences.Count)
+
+    /// The range is fixed for this request. Reversing a pair changes the direction of its line mapping.
+    let private alignHistory requestedLineRange (documents: (AnnotationHistoryDocument * VisibleTextDocument) array) (documentIds: int array) distinctCount =
+        /// Align the original adjacent occurrences, including equal texts that may exceed the alignment limit.
+        let align i = buildLineAlignmentForRequest requestedLineRange (snd documents[i]) (snd documents[i + 1])
+
+        if distinctCount = documents.Length then
+            Array.init (documents.Length - 1) align
+        else
+            let alignments = Dictionary<struct (int * int), LineAlignment>()
+
+            Array.init (documents.Length - 1) (fun i ->
+                let pair = struct (documentIds[i], documentIds[i + 1])
+
+                match alignments.TryGetValue pair with
+                | true, alignment -> alignment
+                | false, _ ->
+                    let alignment = align i
+                    alignments.Add(pair, alignment)
+                    alignment)
+
     /// Builds annotation with traversal boundary.
     let private buildAnnotationWithTraversalBoundary
         (
@@ -631,22 +619,17 @@ module AnnotationLineCore =
         =
         let lineRangeErrors =
             match validateLineRange requestedLineRange with
-            | Ok () -> []
+            | Ok() -> []
             | Error errors -> errors
 
         let maxReferenceErrors =
             match validateMaxReferences maxReferences with
-            | Ok () -> []
+            | Ok() -> []
             | Error errors -> errors
 
-        let referenceTypeNames =
-            referenceTypeFilter
-            |> Array.map referenceTypeName
-            |> Set.ofArray
+        let referenceTypeNames = referenceTypeFilter |> Array.map referenceTypeName |> Set.ofArray
 
-        let traversalWasBudgetBounded =
-            maxReferences > 0
-            && history.Length > maxReferences
+        let traversalWasBudgetBounded = maxReferences > 0 && history.Length > maxReferences
 
         let traceHistory =
             if traversalWasBudgetBounded then
@@ -665,20 +648,14 @@ module AnnotationLineCore =
                     if not (String.Equals(document.Path, path, StringComparison.Ordinal)) then
                         $"Annotation history path '{document.Path}' must match annotation path '{path}'."
 
-                if history.Length > 0
-                   && history[history.Length - 1]
-                       .SourceReference
-                       .ReferenceId
-                      <> targetReferenceId then
-                    $"Target SourceReference '{history[history.Length - 1]
-                                                   .SourceReference
-                                                   .SourceReferenceId}' must match TargetReferenceId."
+                if
+                    history.Length > 0
+                    && history[history.Length - 1].SourceReference.ReferenceId <> targetReferenceId
+                then
+                    $"Target SourceReference '{history[history.Length - 1].SourceReference.SourceReferenceId}' must match TargetReferenceId."
             ]
 
-        match lineRangeErrors
-              @ maxReferenceErrors
-                @ historyErrors @ sourceReferenceErrors
-            with
+        match lineRangeErrors @ maxReferenceErrors @ historyErrors @ sourceReferenceErrors with
         | _ :: _ as errors -> Error errors
         | [] ->
             let effectiveTraversalBoundaryKind =
@@ -687,38 +664,11 @@ module AnnotationLineCore =
                 else
                     traversalBoundaryKind
 
-            let decoded =
-                traceHistory
-                |> Array.map (fun document ->
-                    match decodeVisibleText document.Content with
-                    | Ok visible -> Ok(document, visible)
-                    | Error (InvalidUtf8 message) -> Error $"SourceReference '{document.SourceReference.SourceReferenceId}' contains invalid UTF-8: {message}")
-
-            let errors =
-                decoded
-                |> Array.choose (function
-                    | Ok _ -> None
-                    | Error error -> Some error)
-                |> Array.toList
-
-            match errors with
-            | _ :: _ -> Error errors
-            | [] ->
-                let documents =
-                    decoded
-                    |> Array.choose (function
-                        | Ok document -> Some document
-                        | Error _ -> None)
-
-                let traceDocuments = documents
-
-                let targetDocument = documents[documents.Length - 1] |> snd
-
-                let lineAlignments =
-                    traceDocuments
-                    |> Array.pairwise
-                    |> Array.map (fun ((_, previousDocument), (_, currentDocument)) ->
-                        buildLineAlignmentForRequest requestedLineRange previousDocument currentDocument)
+            match decodeHistory traceHistory with
+            | Error errors -> Error errors
+            | Ok(traceDocuments, documentIds, distinctCount) ->
+                let targetDocument = traceDocuments[traceDocuments.Length - 1] |> snd
+                let lineAlignments = alignHistory requestedLineRange traceDocuments documentIds distinctCount
 
                 let lines =
                     if includeLineText then
@@ -742,7 +692,10 @@ module AnnotationLineCore =
                     |> Array.filter (fun reference -> usedSourceReferenceIds.Contains reference.SourceReferenceId)
 
                 if sourceReferences.Length > maxReferences then
-                    Error [ $"SourceReferences must contain no more than MaxReferences ({maxReferences}) entries." ]
+                    Error
+                        [
+                            $"SourceReferences must contain no more than MaxReferences ({maxReferences}) entries."
+                        ]
                 else
                     Ok(
                         BranchAnnotationDto.Create(

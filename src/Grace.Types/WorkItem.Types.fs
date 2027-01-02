@@ -11,6 +11,22 @@ open System.Runtime.Serialization
 
 /// Contains work item helpers.
 module WorkItem =
+    /// The successful response to work/create exposes the assigned ID and the original command message.
+    type CreateWorkItemResult =
+        {
+            WorkItemId: WorkItemId
+            Message: string
+        }
+
+        /// Preserve the command envelope while exposing both fields to ordinary JSON selectors.
+        static member FromSuccess (workItemId: WorkItemId) (reply: GraceReturnValue<string>) : GraceReturnValue<CreateWorkItemResult> =
+            {
+                ReturnValue = { WorkItemId = workItemId; Message = reply.ReturnValue }
+                EventTime = reply.EventTime
+                CorrelationId = reply.CorrelationId
+                Properties = reply.Properties
+            }
+
     /// Defines the status of a work item.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type WorkItemStatus =
@@ -216,7 +232,7 @@ module WorkItem =
         static member UpdateDto workItemEvent currentWorkItemDto =
             let newWorkItemDto =
                 match workItemEvent.Event with
-                | Created (workItemId, workItemNumber, ownerId, organizationId, repositoryId, title, _description) ->
+                | Created(workItemId, workItemNumber, ownerId, organizationId, repositoryId, title, _description) ->
                     { WorkItemDto.Default with
                         WorkItemId = workItemId
                         WorkItemNumber = workItemNumber
@@ -234,12 +250,7 @@ module WorkItem =
                 | DescriptionCleared _description -> { currentWorkItemDto with Description = String.Empty }
                 | StatusSet status -> { currentWorkItemDto with Status = status }
                 | ParticipantAdded userId ->
-                    { currentWorkItemDto with
-                        Participants =
-                            currentWorkItemDto.Participants
-                            |> List.append [ userId ]
-                            |> List.distinct
-                    }
+                    { currentWorkItemDto with Participants = currentWorkItemDto.Participants |> List.append [ userId ] |> List.distinct }
                 | ParticipantRemoved userId ->
                     { currentWorkItemDto with
                         Participants =
@@ -251,12 +262,7 @@ module WorkItem =
                     let sameTag existing = String.Equals(existing, tag, StringComparison.OrdinalIgnoreCase)
 
                     match currentWorkItemDto.Tags |> List.tryFind sameTag with
-                    | Some original ->
-                        { currentWorkItemDto with
-                            Tags =
-                                original
-                                :: List.filter (sameTag >> not) currentWorkItemDto.Tags
-                        }
+                    | Some original -> { currentWorkItemDto with Tags = original :: List.filter (sameTag >> not) currentWorkItemDto.Tags }
                     | None -> { currentWorkItemDto with Tags = tag :: currentWorkItemDto.Tags }
                 | TagRemoved tag ->
                     { currentWorkItemDto with
@@ -269,25 +275,14 @@ module WorkItem =
                 | ArchitecturalNotesSet notes -> { currentWorkItemDto with ArchitecturalNotes = notes }
                 | MigrationNotesSet notes -> { currentWorkItemDto with MigrationNotes = notes }
                 | ExternalRefAdded reference ->
-                    { currentWorkItemDto with
-                        ExternalRefs =
-                            currentWorkItemDto.ExternalRefs
-                            |> List.append [ reference ]
-                            |> List.distinct
-                    }
+                    { currentWorkItemDto with ExternalRefs = currentWorkItemDto.ExternalRefs |> List.append [ reference ] |> List.distinct }
                 | ExternalRefRemoved reference ->
                     { currentWorkItemDto with
                         ExternalRefs =
                             currentWorkItemDto.ExternalRefs
                             |> List.filter (fun existing -> existing <> reference)
                     }
-                | BranchLinked branchId ->
-                    { currentWorkItemDto with
-                        BranchIds =
-                            currentWorkItemDto.BranchIds
-                            |> List.append [ branchId ]
-                            |> List.distinct
-                    }
+                | BranchLinked branchId -> { currentWorkItemDto with BranchIds = currentWorkItemDto.BranchIds |> List.append [ branchId ] |> List.distinct }
                 | BranchUnlinked branchId ->
                     { currentWorkItemDto with
                         BranchIds =
@@ -295,12 +290,7 @@ module WorkItem =
                             |> List.filter (fun existing -> existing <> branchId)
                     }
                 | ReferenceLinked referenceId ->
-                    { currentWorkItemDto with
-                        ReferenceIds =
-                            currentWorkItemDto.ReferenceIds
-                            |> List.append [ referenceId ]
-                            |> List.distinct
-                    }
+                    { currentWorkItemDto with ReferenceIds = currentWorkItemDto.ReferenceIds |> List.append [ referenceId ] |> List.distinct }
                 | ReferenceUnlinked referenceId ->
                     { currentWorkItemDto with
                         ReferenceIds =
@@ -308,12 +298,7 @@ module WorkItem =
                             |> List.filter (fun existing -> existing <> referenceId)
                     }
                 | ArtifactLinked artifactId ->
-                    { currentWorkItemDto with
-                        ArtifactIds =
-                            currentWorkItemDto.ArtifactIds
-                            |> List.append [ artifactId ]
-                            |> List.distinct
-                    }
+                    { currentWorkItemDto with ArtifactIds = currentWorkItemDto.ArtifactIds |> List.append [ artifactId ] |> List.distinct }
                 | ArtifactUnlinked artifactId ->
                     { currentWorkItemDto with
                         ArtifactIds =
@@ -395,7 +380,7 @@ module WorkItem =
         static member UpdateState workItemEvent currentState =
             let description =
                 match workItemEvent.Event with
-                | Created (_, _, _, _, _, _, description) -> description
+                | Created(_, _, _, _, _, _, description) -> description
                 | DescriptionSet nextDescription -> Some nextDescription
                 | DescriptionCleared nextDescription -> Some nextDescription
                 | _ -> currentState.Description

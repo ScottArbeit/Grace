@@ -43,15 +43,16 @@ type InMemoryBlobHandler() =
             if request.Method = HttpMethod.Put then
                 // A staged block becomes part of the blob only when its block list is committed.
                 if
-                    not
-                        (
-                            request.RequestUri.Query.EndsWith("comp=block", StringComparison.Ordinal)
-                            || request.RequestUri.Query.Contains("comp=block&", StringComparison.Ordinal)
-                        )
+                    not (
+                        request.RequestUri.Query.EndsWith("comp=block", StringComparison.Ordinal)
+                        || request.RequestUri.Query.Contains("comp=block&", StringComparison.Ordinal)
+                    )
                 then
                     this.Blobs.Add path |> ignore
 
                 HttpStatusCode.Created, None
+            elif request.Method = HttpMethod.Get && not (this.Blobs.Contains path) then
+                HttpStatusCode.NotFound, Some "BlobNotFound"
             elif request.Method = HttpMethod.Head then
                 if this.Blobs.Contains path then
                     HttpStatusCode.OK, None
@@ -155,7 +156,7 @@ type DirectoryVersionCacheCleanupActorTests() =
 
         // Nothing reaches this DirectoryVersion, and it reaches nothing.
         let noRelationships =
-            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "EnumerateAsync" -> box (Task.FromResult { Relationships = Array.empty; ContinuationToken = None })
                 | name -> failwith $"Unexpected relationship call {name}.")
@@ -166,9 +167,7 @@ type DirectoryVersionCacheCleanupActorTests() =
         let activate (grain: Grain) (kind: string) (key: Guid) =
             ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create kind, GrainIdKeyExtensions.CreateGuidKey key)) factory.Value ignore
 
-            (grain.OnActivateAsync CancellationToken.None)
-                .GetAwaiter()
-                .GetResult()
+            (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
             grain
 
@@ -181,7 +180,7 @@ type DirectoryVersionCacheCleanupActorTests() =
         let onNextRepositoryRead = ref ignore
 
         let repositoryGrain =
-            ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<IRepositoryActor>(fun methodInfo _ ->
                 match methodInfo.Name with
                 | "Get" ->
                     let run = onNextRepositoryRead.Value
@@ -200,11 +199,9 @@ type DirectoryVersionCacheCleanupActorTests() =
 
                 if grainInterface = typeof<IReminderActor> then
                     box (activate (Grace.Actors.Reminder.ReminderActor((reminderDocument key).Activate())) "reminder" key)
-                elif grainInterface = typeof<IDirectoryVersionActor>
-                     && key = directoryVersionId then
+                elif grainInterface = typeof<IDirectoryVersionActor> && key = directoryVersionId then
                     box (activateDirectoryVersion ())
-                elif grainInterface = typeof<IRepositoryActor>
-                     && key = repository.RepositoryId then
+                elif grainInterface = typeof<IRepositoryActor> && key = repository.RepositoryId then
                     box repositoryGrain
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}.")
@@ -219,15 +216,10 @@ type DirectoryVersionCacheCleanupActorTests() =
                 let container = BlobContainerClient(Uri $"http://blobs.invalid/{repository.RepositoryId}", options)
                 let containerKey = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
 
-                Utilities.memoryCache.Set(containerKey, container)
-                |> ignore
+                Utilities.memoryCache.Set(containerKey, container) |> ignore
 
                 try
-                    let! listed =
-                        (activateDirectoryVersion ())
-                            .GetRecursiveDirectoryVersions
-                            false
-                            "read"
+                    let! listed = (activateDirectoryVersion ()).GetRecursiveDirectoryVersions false "read"
 
                     Assert.That(listed.Value, Has.Length.EqualTo 1, "The recursive read answered with the live DirectoryVersion.")
                     Assert.That(blobs.Blobs, Does.Contain cachePath, "The read wrote its cache.")
@@ -248,9 +240,7 @@ type DirectoryVersionCacheCleanupActorTests() =
                             (ReminderState.DirectoryVersionPhysicalDeletion { DeleteReason = "unreachable"; CorrelationId = "reclaim"; ReclaimPosition = 0 })
                             "reclaim"
 
-                    let! reclaimed =
-                        (activateDirectoryVersion ())
-                            .ReceiveReminderAsync reclaim
+                    let! reclaimed = (activateDirectoryVersion ()).ReceiveReminderAsync reclaim
 
                     Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
                     Assert.That(directoryVersionDocument.Document.IsNone, Is.True, "Reclaim cleared the DirectoryVersion.")
@@ -279,8 +269,8 @@ type DirectoryVersionCacheCleanupActorTests() =
                             try
                                 let! answer = Grace.Server.ReminderService.deliverDueReminder reminderId "first-delivery"
                                 return Choice1Of2 answer
-                            with
-                            | ex -> return Choice2Of2 ex
+                            with ex ->
+                                return Choice2Of2 ex
                         }
 
                     match first with
@@ -356,13 +346,16 @@ type DirectoryVersionCacheCleanupActorTests() =
             document
 
         let repositoryDocuments =
-            dict [ owningRepositoryId, repositoryRecord owningRepositoryId
-                   otherRepositoryId, repositoryRecord otherRepositoryId
-                   unusableRepositoryId,
-                   (if unusable = "another Repository's record" then
-                        repositoryRecord otherRepositoryId
-                    else
-                        eventDocument ()) ]
+            dict
+                [
+                    owningRepositoryId, repositoryRecord owningRepositoryId
+                    otherRepositoryId, repositoryRecord otherRepositoryId
+                    unusableRepositoryId,
+                    (if unusable = "another Repository's record" then
+                         repositoryRecord otherRepositoryId
+                     else
+                         eventDocument ())
+                ]
 
         let directoryVersionDocument: StoredGrainDocument<List<DirectoryVersionEvent>> = eventDocument ()
 
@@ -388,7 +381,7 @@ type DirectoryVersionCacheCleanupActorTests() =
 
         // Cleanup neither reads nor changes relationships.
         let noRelationships =
-            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                 failwith $"Unexpected relationship call {methodInfo.Name}.")
 
         let factory = ref Unchecked.defaultof<IGrainFactory>
@@ -397,9 +390,7 @@ type DirectoryVersionCacheCleanupActorTests() =
         let activate (grain: Grain) (kind: string) (key: Guid) =
             ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create kind, GrainIdKeyExtensions.CreateGuidKey key)) factory.Value ignore
 
-            (grain.OnActivateAsync CancellationToken.None)
-                .GetAwaiter()
-                .GetResult()
+            (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
             box grain
 
@@ -407,14 +398,12 @@ type DirectoryVersionCacheCleanupActorTests() =
             ActorTestHarness.grainFactory (fun grainInterface key ->
                 let key = unbox<Guid> key
 
-                if grainInterface = typeof<IReminderActor>
-                   && key = reminderId then
+                if grainInterface = typeof<IReminderActor> && key = reminderId then
                     activate (Grace.Actors.Reminder.ReminderActor(reminderDocument.Activate())) "reminder" key
-                elif grainInterface = typeof<IDirectoryVersionActor>
-                     && key = directoryVersionId then
+                elif grainInterface = typeof<IDirectoryVersionActor> && key = directoryVersionId then
                     activate (Grace.Actors.DirectoryVersion.DirectoryVersionActor(directoryVersionDocument.Activate(), noRelationships)) "directoryversion" key
                 elif grainInterface = typeof<IRepositoryActor> then
-                    activate (Grace.Actors.Repository.RepositoryActor(repositoryDocuments[ key ].Activate(), factory.Value)) "repository" key
+                    activate (Grace.Actors.Repository.RepositoryActor(repositoryDocuments[key].Activate(), factory.Value)) "repository" key
                 else
                     failwith $"Unexpected grain {grainInterface.Name} {key}.")
 
@@ -427,12 +416,7 @@ type DirectoryVersionCacheCleanupActorTests() =
                 // Every container a wrong delivery could reach answers and holds a cache with this DirectoryVersion's file
                 // name, so a wrong delete succeeds here and shows up instead of failing for lack of a container.
                 let repositoryIds =
-                    [
-                        owningRepositoryId
-                        otherRepositoryId
-                        unusableRepositoryId
-                        Guid.Empty
-                    ]
+                    [ owningRepositoryId; otherRepositoryId; unusableRepositoryId; Guid.Empty ]
                     |> List.distinct
 
                 let containerKeys =
@@ -448,8 +432,7 @@ type DirectoryVersionCacheCleanupActorTests() =
                         |> List.map (fun account ->
                             let containerKey = $"Con:{account}-{repositoryId}"
 
-                            Utilities.memoryCache.Set(containerKey, container)
-                            |> ignore
+                            Utilities.memoryCache.Set(containerKey, container) |> ignore
 
                             containerKey))
 
@@ -460,7 +443,7 @@ type DirectoryVersionCacheCleanupActorTests() =
                     let! refused = Grace.Server.ReminderService.deliverDueReminder reminderId "unusable-delivery"
                     TestContext.Out.WriteLine $"The delivery answered %A{refused}"
 
-                    Assert.Multiple (fun () ->
+                    Assert.Multiple(fun () ->
                         Assert.That(Result.isError refused, Is.True, "A cleanup that deleted nothing is not reported as done.")
                         Assert.That(blobs.Deletes, Is.Empty, "No delete was sent to any Repository's container.")
                         Assert.That(blobs.Blobs, Is.EquivalentTo(repositoryIds |> List.map cachePath), "Every cache is still there.")
@@ -471,11 +454,10 @@ type DirectoryVersionCacheCleanupActorTests() =
                     reminderDocument.Document <- Some(box { stored with RepositoryId = owningRepositoryId })
                     let! cleaned = Grace.Server.ReminderService.deliverDueReminder reminderId "usable-delivery"
 
-                    Assert.Multiple (fun () ->
+                    Assert.Multiple(fun () ->
                         Assert.That(Result.isOk cleaned, Is.True, $"The delivery with the owning RepositoryId answered {cleaned}.")
                         Assert.That(blobs.Deletes, Is.EqualTo([ cachePath owningRepositoryId ]), "Only the owning Repository's cache was deleted.")
                         Assert.That(reminderDocument.Document.IsNone, Is.True, "The Reminder is deleted after the cache."))
                 finally
-                    containerKeys
-                    |> List.iter Utilities.memoryCache.Remove
+                    containerKeys |> List.iter Utilities.memoryCache.Remove
             })

@@ -61,7 +61,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 #if DEBUG
             let middlewareTraceHeader = context.Request.Headers["X-MiddlewareTraceIn"]
 
-            context.Request.Headers[ "X-MiddlewareTraceIn" ] <- $"{middlewareTraceHeader}{nameof ValidateIdsMiddleware} --> "
+            context.Request.Headers["X-MiddlewareTraceIn"] <- $"{middlewareTraceHeader}{nameof ValidateIdsMiddleware} --> "
 #endif
 
             try
@@ -86,21 +86,39 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 
                     // Deserialize the request body to the type for this endpoint.
                     match! deserializeToType requestBodyType context with
+                    | None when
+                        requestBodyType = typeof<Grace.Shared.Parameters.Validation.CreateValidationSetParameters>
+                        || requestBodyType = typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
+                        ->
+                        // The F# converter reports unknown union cases at the JSON root. Read just the submitted
+                        // mode names on binding failure so unrelated errors retain their usual handling.
+                        context.Request.Body.Position <- 0L
+
+                        match! deserializeToType typeof<{| Validations: {| ExecutionMode: string |} list |}> context with
+                        | Some body ->
+                            let request = unbox<{| Validations: {| ExecutionMode: string |} list |}> body
+
+                            if
+                                not (isNull (box request.Validations))
+                                && request.Validations
+                                   |> List.exists (fun v ->
+                                       not (isNull (box v))
+                                       && String.Equals(v.ExecutionMode, "Synchronous", StringComparison.OrdinalIgnoreCase))
+                            then
+                                let error = GraceError.Create "Invalid ExecutionMode. The accepted mode is AsyncCallback." correlationId
+                                refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest error)
+                        | None -> ()
                     | None -> ()
                     | Some requestBody ->
                         let mutable entityProperties = EntityProperties.Default
 
                         // Get the available entity properties for this endpoint from the cache.
                         //   If we don't already have them, figure out which properties are available for this type, and cache that.
-                        if
-                            not
-                            <| propertyLookup.TryGetValue(requestBodyType, &entityProperties)
-                        then
+                        if not <| propertyLookup.TryGetValue(requestBodyType, &entityProperties) then
                             entityProperties <- ValidateIdsDecisions.discoverEntityProperties requestBodyType
 
                             // Cache the property list for this request body type.
-                            propertyLookup.TryAdd(requestBodyType, entityProperties)
-                            |> ignore
+                            propertyLookup.TryAdd(requestBodyType, entityProperties) |> ignore
 
                         // Every route decision below uses the selected endpoint, not the raw request path, so a trailing slash can't change it (#1220, #1763).
                         let gatePath = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path
@@ -186,8 +204,10 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                                         )
 
                         // Block a request that names a deleted repository, before anything under it is resolved (#1220).
-                        if refusal.IsNone
-                           && ValidateIdsDecisions.deletedRepositoryGateApplies gatePath gatedProperties then
+                        if
+                            refusal.IsNone
+                            && ValidateIdsDecisions.deletedRepositoryGateApplies gatePath gatedProperties
+                        then
                             let requestedRepositoryId =
                                 match gatedProperties.RepositoryId.Value.GetValue(requestBody) with
                                 | :? string as repositoryId -> repositoryId
@@ -198,7 +218,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                                 match!
                                     ValidateIdsDecisions.deletedRepositoryErrorMessage context.Request.Method gatePath (fun () ->
                                         isRepositoryDeleted repositoryId correlationId)
-                                    with
+                                with
                                 | Some error -> refusal <- Some(ValidateIdsDecisions.ValidateIdsRefusal.BadRequest(GraceError.Create error correlationId))
                                 | None -> ()
                             | None -> ()
@@ -216,8 +236,9 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                                 graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch branchIdString graceIds
                             else
                                 // Resolve the BranchId based on the provided Id and Name.
-                                match! resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId branchIdString branchName correlationId
-                                    with
+                                match!
+                                    resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId branchIdString branchName correlationId
+                                with
                                 | Some resolvedBranchId ->
                                     graceIds <- ValidateIdsDecisions.withEntityId ValidateIdsDecisions.EntityKind.Branch $"{resolvedBranchId}" graceIds
                                 | None ->
@@ -228,8 +249,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                     context.Items.Add(nameof GraceIds, graceIds)
 
                     // Reset Request.Body to position 0 so it can be read again by endpoints.
-                    context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                    |> ignore
+                    context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let duration_ms = getDurationRightAligned_ms startTime
 
@@ -320,7 +340,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
 #if DEBUG
                     let middlewareTraceOutHeader = context.Request.Headers["X-MiddlewareTraceOut"]
 
-                    context.Request.Headers[ "X-MiddlewareTraceOut" ] <- $"{middlewareTraceOutHeader}{nameof ValidateIdsMiddleware} --> "
+                    context.Request.Headers["X-MiddlewareTraceOut"] <- $"{middlewareTraceOutHeader}{nameof ValidateIdsMiddleware} --> "
 
                     if not <| ValidateIdsDecisions.isIgnoredPath path then
                         log.LogDebug(
@@ -333,8 +353,7 @@ type ValidateIdsMiddleware(next: RequestDelegate) =
                         )
 #endif
                     do! nextTask
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     // Everything after this middleware can throw here, so the text names no one component.

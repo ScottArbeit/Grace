@@ -28,7 +28,7 @@ open System.Threading.Tasks
 module LibrarySynchronizationWindowsServerTests =
 
     /// Captures one external Grace CLI process result without hiding its diagnostics.
-    type private ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
+    type internal ProcessResult = { ExitCode: int; StandardOutput: string; StandardError: string }
 
     /// Forwards real SDK requests through Kestrel with the fixture principal and bounded failure injection.
     type private AuthenticatedProxy(serverBaseAddress: string, principalId: string) =
@@ -513,7 +513,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Runs one real CLI process from the selected working copy and preserves bounded failure output.
-    let private runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
+    let internal runGraceWithTokenAsync token workingDirectory serverUri arguments = runGraceWithEnvironmentAsync [] token workingDirectory serverUri arguments
 
     /// Runs the fixture-authenticated CLI without changing the parent test process authentication.
     let private runGraceAsync workingDirectory serverUri arguments = runGraceWithTokenAsync None workingDirectory serverUri arguments
@@ -743,7 +743,7 @@ module LibrarySynchronizationWindowsServerTests =
         }
 
     /// Starts `grace watch` in a working copy with real credentials and collects its output lines.
-    let private startWatch (copyA: string) (token: string) =
+    let internal startWatch (copyA: string) (token: string) =
         let startInfo = ProcessStartInfo("dotnet")
         startInfo.WorkingDirectory <- copyA
         startInfo.UseShellExecute <- false
@@ -793,6 +793,545 @@ module LibrarySynchronizationWindowsServerTests =
             Assert.That(watch.HasExited, Is.False, String.Join(Environment.NewLine, output))
             Assert.That(condition (), Is.True, String.Join(Environment.NewLine, output))
         }
+
+    /// Creates a child with its own Commit and a newer Promotion on its parent.
+    let private prepareRebaseAsync repositoryId =
+        task {
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! parent = BranchServerTestHelpers.createBranchAsync repositoryId main $"Parent{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId parent
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId parent
+            let! common = BranchServerTestHelpers.uploadTextFileAsync repositoryId "base.txt" "base"
+            let! initial = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common ]
+            let! baseId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" parent initial
+            let! updated = BranchServerTestHelpers.getBranchAsync repositoryId (string parent.BranchId)
+            let! child = BranchServerTestHelpers.createBranchAsync repositoryId updated $"Child{Guid.NewGuid():N}"
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(baseId))
+
+            for route in [ "/branch/enableSave"; "/branch/enableCheckpoint"; "/branch/enableCommit" ] do
+                do! BranchServerTestHelpers.enableBranchFeatureAsync repositoryId child route (generateCorrelationId ())
+
+            let! local = BranchServerTestHelpers.uploadTextFileAsync repositoryId "child.txt" "local"
+            let! childRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common; local ]
+            let! commit = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" child childRoot
+            let! promoted = BranchServerTestHelpers.uploadTextFileAsync repositoryId "parent.txt" "promoted"
+            let! parentRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ common; promoted ]
+            let! promotion = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" updated parentRoot
+            return child, commit, promotion
+        }
+
+    /// Reads the exact root named by the new Reference, even when Watch has since created another Save.
+    let private checkPostRebaseRootAsync repositoryId childContent (reference: Grace.Types.Reference.ReferenceDto) =
+        task {
+            let request =
+                Parameters.DirectoryVersion.GetParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    DirectoryVersionId = string reference.DirectoryId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! response = Client.PostAsync("/directory/get", createJsonContent request)
+            let! result = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto> response
+            let root = result.DirectoryVersion
+            Assert.That(root.DirectoryVersionId, Is.EqualTo(reference.DirectoryId))
+
+            let expected =
+                [|
+                    "base.txt", "base"
+                    "child.txt", childContent
+                    "parent.txt", "promoted"
+                    "after.txt", "after rebase"
+                |]
+                |> Array.map (fun (path, content) ->
+                    let bytes = System.Text.Encoding.UTF8.GetBytes(content)
+                    path, BranchServerTestHelpers.sha256Hex bytes, BranchServerTestHelpers.blake3Hex bytes)
+
+            let actual =
+                root.Files
+                |> Seq.map (fun file -> string file.RelativePath, string file.Sha256Hash, string file.Blake3Hash)
+                |> Seq.toArray
+
+            Assert.That(actual, Is.EquivalentTo(expected))
+        }
+
+    /// Runs each command first after its own Rebase so Diff's implicit Save cannot supply another case's edit.
+    [<TestCase("save", false); TestCase("checkpoint", false); TestCase("commit", false); TestCase("diff", false); TestCase("commit", true)>]
+    let ``first command after Rebase includes the new file`` (command: string, withWatch: bool) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! child, commit, promotion = prepareRebaseAsync repositoryId
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+            let root = Directory.CreateTempSubdirectory("grace-post-rebase-").FullName
+            let ipc = Grace.CLI.Services.IpcFileNameForRootDirectory root
+            let mutable running: (Process * ConcurrentQueue<string>) option = None
+
+            /// Uses the shared disposable-profile child launcher for every command.
+            let run args =
+                task {
+                    let! result = runGraceWithTokenAsync (Some token) root graceServerBaseAddress args
+                    Assert.That(result.ExitCode, Is.Zero, result.StandardOutput + result.StandardError)
+                    return result.StandardOutput
+                }
+
+            /// Check Watch's mode and work queue along with the root it reports.
+            let hasCleanRoot matchesRoot =
+                try
+                    let status = deserialize<Grace.CLI.Services.GraceWatchStatus>(File.ReadAllText ipc)
+
+                    status.BranchId = child.BranchId
+                    && matchesRoot status
+                    && status.Mode = Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental
+                    && status.IsWorkingTreeClean
+                    && not status.HasPendingWatchWork
+                with
+                | :? IOException
+                | :? System.Text.Json.JsonException -> false
+
+            try
+                let! _ =
+                    run
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string commit
+                        |]
+
+                let! _ = run [| "branch"; "checkpoint"; "-m"; "before rebase" |]
+                let! before = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(before.LatestCheckpoint.ReferenceId, Is.Not.EqualTo(Guid.Empty))
+
+                if withWatch then
+                    let watch, output = startWatch root token
+                    running <- Some(watch, output)
+
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = before.LatestCheckpoint.DirectoryId))
+
+                let elapsed = Stopwatch.StartNew()
+                let! _ = run [| "branch"; "rebase" |]
+                let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo(promotion))
+                Assert.That(File.ReadAllText(Path.Combine(root, "parent.txt")), Is.EqualTo("promoted"))
+
+                match running with
+                | None -> Assert.That(File.Exists(ipc), Is.False)
+                | Some(watch, output) ->
+                    Assert.That(rebased.LatestSave.DirectoryId, Is.Not.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    do! waitWhileWatchRuns watch output (fun () -> hasCleanRoot (fun status -> status.RootDirectoryId = rebased.LatestSave.DirectoryId))
+
+                File.WriteAllText(Path.Combine(root, "after.txt"), "after rebase")
+
+                if command = "diff" then
+                    let! output = run [| "diff"; "checkpoint"; "--output"; "Json" |]
+                    use document = System.Text.Json.JsonDocument.Parse(output)
+
+                    let diff =
+                        document.RootElement.GetProperty("ReturnValue").GetRawText()
+                        |> deserialize<Grace.Types.Diff.DiffDto>
+
+                    // The server echoes request order in Properties. The cached Diff uses the actor key's GUID order.
+                    let requestedRoot name =
+                        let property =
+                            document.RootElement.GetProperty("Properties").EnumerateArray()
+                            |> Seq.filter (fun item -> item.GetProperty("Key").GetString() = name)
+                            |> Seq.exactlyOne
+
+                        property.GetProperty("Value").GetGuid()
+
+                    let checkpointRoot = requestedRoot "DirectoryVersionId1"
+                    let savedRoot = requestedRoot "DirectoryVersionId2"
+                    Assert.That(checkpointRoot, Is.EqualTo(before.LatestCheckpoint.DirectoryId))
+                    Assert.That(savedRoot, Is.Not.EqualTo(Guid.Empty))
+                    Assert.That(savedRoot, Is.Not.EqualTo(checkpointRoot))
+                    Assert.That(savedRoot, Is.Not.EqualTo(rebased.LatestSave.DirectoryId))
+                    Assert.That([| diff.DirectoryVersionId1; diff.DirectoryVersionId2 |], Is.EquivalentTo([| checkpointRoot; savedRoot |]))
+
+                    let additions =
+                        diff.Differences
+                        |> Seq.filter (fun change ->
+                            change.DifferenceType = DifferenceType.Add
+                            && change.FileSystemEntryType = FileSystemEntryType.File)
+                        |> Seq.map (fun change -> string change.RelativePath)
+                        |> Seq.toArray
+
+                    Assert.That(additions, Is.EquivalentTo([| "parent.txt"; "after.txt" |]))
+                else
+                    let id = Guid.NewGuid()
+                    let! _ = run [| "branch"; command; "-m"; "after rebase"; "--reference-id"; string id |]
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId id
+                    Assert.That(reference.ReferenceId, Is.EqualTo(id))
+
+                    let expectedType =
+                        match command with
+                        | "save" -> ReferenceType.Save
+                        | "checkpoint" -> ReferenceType.Checkpoint
+                        | "commit" -> ReferenceType.Commit
+                        | _ -> invalidArg (nameof command) command
+
+                    Assert.That(reference.ReferenceType, Is.EqualTo(expectedType))
+                    do! checkPostRebaseRootAsync repositoryId "local" reference
+
+                    match running with
+                    | None -> ()
+                    | Some(watch, output) ->
+                        // A concurrent Watch Save can name a different DirectoryVersion for the same files.
+                        do!
+                            waitWhileWatchRuns watch output (fun () ->
+                                hasCleanRoot (fun status ->
+                                    status.RootDirectorySha256Hash = reference.Sha256Hash
+                                    && status.RootDirectoryBlake3Hash = reference.Blake3Hash))
+
+                if not withWatch then
+                    Assert.That(File.Exists(ipc), Is.False, $"The {command} command left a Watch status file.")
+
+                Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromMinutes(5.0)))
+
+                running
+                |> Option.iter (fun (watch, _) -> Assert.That(watch.HasExited, Is.False))
+            finally
+                running
+                |> Option.iter (fun (watch, _) ->
+                    use owned = watch
+
+                    if not owned.HasExited then
+                        owned.Kill(true)
+
+                    owned.WaitForExit())
+
+                Directory.Delete(root, true)
+        }
+
+    /// Hold Watch's lock and leave its upload queue undrained while the CLI rebases the same working copy.
+    [<Test>]
+    let ``Rebase refreshes the root while Watch has a pending edit and Commit includes both edits`` () =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! child, commit, promotion = prepareRebaseAsync repositoryId
+            let! token = BranchServerTestHelpers.createPublicCliTokenAsync ()
+            let originalDirectory = Environment.CurrentDirectory
+            let originalParseResult = Grace.CLI.Services.parseResult
+            let root = Directory.CreateTempSubdirectory("grace-watch-pending-").FullName
+            let path = Path.Combine(root, "child.txt")
+            let edited = "child edit waiting for Watch"
+
+            /// Use a separate CLI process so only Watch owns the lock and the pending queue.
+            let run args =
+                task {
+                    let! result = runGraceWithTokenAsync (Some token) root graceServerBaseAddress args
+                    Assert.That(result.ExitCode, Is.Zero, result.StandardOutput + result.StandardError)
+                }
+
+            /// Check the queued path and the state visible to other commands without draining or republishing it.
+            let assertPending (expectedRoot: DirectoryVersionId) =
+                task {
+                    let work = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
+                    Assert.That(work.FilesToProcess, Does.Contain(path))
+                    let! inspection = Grace.CLI.Services.inspectGraceWatchStatus ()
+                    Assert.That(inspection.WatchIsRunning, Is.True)
+                    Assert.That(inspection.EffectiveMode, Is.EqualTo(Some Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental))
+
+                    let status =
+                        inspection.Status
+                        |> Option.defaultWith (fun () -> failwith "Missing Watch status.")
+
+                    Assert.That(status.BranchId, Is.EqualTo(child.BranchId))
+                    Assert.That(status.RootDirectoryId, Is.EqualTo(expectedRoot))
+                    Assert.That(status.HasPendingWatchWork, Is.True)
+                    Assert.That(status.IsWorkingTreeClean, Is.False)
+                }
+
+            try
+                do!
+                    run
+                        [|
+                            "connect"
+                            "--owner-id"
+                            ownerId
+                            "--organization-id"
+                            organizationId
+                            "--repository-id"
+                            repositoryId
+                            "--branch-id"
+                            string child.BranchId
+                            "--server-address"
+                            graceServerBaseAddress
+                            "--reference-id"
+                            string commit
+                        |]
+
+                Environment.CurrentDirectory <- root
+                resetConfiguration ()
+                Assert.That((Current()).BranchId, Is.EqualTo(child.BranchId))
+                Grace.CLI.Services.parseResult <- Grace.CLI.GraceCommand.fullRootCommand.Value.Parse([| "watch" |])
+                Watch.clearPendingWatchWorkForTests ()
+                Watch.resetWatchIgnoreSnapshotForWatchTests ()
+                let! claim = Grace.CLI.Services.claimGraceWatchInterprocessFile ()
+                Assert.That(claim.Claimed, Is.True)
+
+                try
+                    match Watch.tryActivateWatchIgnoreSnapshotForWatchTests () with
+                    | Error error -> failwith $"{error}"
+                    | Ok() -> ()
+
+                    let! initial = Grace.CLI.Services.readGraceStatusFile ()
+                    Watch.setGraceStatusForWatchTests initial
+                    Watch.updateGraceStatusDirectoryIds initial
+                    File.WriteAllText(path, edited)
+                    let! scan = Watch.tryScanForDifferencesWithWatchIgnoreSnapshotForWatchTests initial
+                    let differences = scan |> Result.defaultWith (fun error -> failwith $"{error}")
+
+                    for difference in differences do
+                        Watch.queueStartupDifferenceForWatch difference
+
+                    Watch.publishPendingWatchWorkTransitionIfNeededForWatchTests ()
+                    do! assertPending initial.RootDirectoryId
+                    let elapsed = Stopwatch.StartNew()
+                    do! run [| "branch"; "rebase" |]
+                    let! rebased = BranchServerTestHelpers.getBranchAsync repositoryId (string child.BranchId)
+                    Assert.That(rebased.BasedOn.ReferenceId, Is.EqualTo(promotion))
+                    Assert.That(rebased.LatestSave.DirectoryId, Is.Not.EqualTo(initial.RootDirectoryId))
+                    do! assertPending rebased.LatestSave.DirectoryId
+                    Assert.That(File.ReadAllText(path), Is.EqualTo(edited))
+                    File.WriteAllText(Path.Combine(root, "after.txt"), "after rebase")
+                    let id = Guid.NewGuid()
+
+                    do!
+                        run
+                            [|
+                                "branch"
+                                "commit"
+                                "-m"
+                                "while Watch has work"
+                                "--reference-id"
+                                string id
+                            |]
+
+                    let! reference = BranchServerTestHelpers.getReferenceAsync repositoryId child.BranchId id
+                    Assert.That(reference.ReferenceId, Is.EqualTo(id))
+                    Assert.That(reference.ReferenceType, Is.EqualTo(ReferenceType.Commit))
+                    do! checkPostRebaseRootAsync repositoryId edited reference
+                    do! assertPending rebased.LatestSave.DirectoryId
+                    Assert.That(elapsed.Elapsed, Is.LessThan(TimeSpan.FromMinutes(5.0)))
+                finally
+                    Grace.CLI.Services.releaseGraceWatchLock ()
+                    Watch.clearPendingWatchWorkForTests ()
+                    Watch.resetWatchIgnoreSnapshotForWatchTests ()
+            finally
+                Grace.CLI.Services.parseResult <- originalParseResult
+                Environment.CurrentDirectory <- originalDirectory
+                resetConfiguration ()
+                // Release the pooled handle from readGraceStatusFile before Windows deletes the working copy.
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+        }
+
+    /// Reads the complete tree from the Save's root, independently of Watch's working copy and object cache.
+    let private savedFilesAsync (repositoryId: Guid) (rootId: DirectoryVersionId) =
+        task {
+            let request = Parameters.DirectoryVersion.GetParameters()
+            request.OwnerId <- ownerId
+            request.OrganizationId <- organizationId
+            request.RepositoryId <- string repositoryId
+            request.DirectoryVersionId <- string rootId
+            request.CorrelationId <- generateCorrelationId ()
+            use! response = Client.PostAsync("/directory/getDirectoryVersionsRecursive", createJsonContent request)
+            let! tree = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto array> response
+
+            return
+                tree
+                |> Seq.collect (fun dto -> dto.DirectoryVersion.Files)
+                |> Seq.map (fun file -> string file.RelativePath, string file.Blake3Hash)
+                |> Seq.sort
+                |> Seq.toArray
+        }
+
+    /// Watches a single bulk addition, checks the resulting Save, then proves Watch still accepts another change.
+    [<Test>]
+    let ``live Watch saves all 200 long paths and continues after shortening the message`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! repositoryId = createRepositoryAsync ()
+            let root = Path.Combine(Path.GetTempPath(), $"bulk-{Guid.NewGuid():N}")
+            let copy = Path.Combine(root, "copy")
+            let! branch, initialRoot, token = connectWatchedCopyAsync repositoryId copy
+
+            // Move a complete subtree into the watched copy so a timer tick cannot split the writes into small batches.
+            let staging = Directory.CreateDirectory(Path.Combine(root, "staging"))
+            let padding = String('x', 87)
+
+            let expected =
+                [|
+                    for index in 1..200 do
+                        let name = $"{index:D3}-{padding}.txt"
+                        let bytes = System.Text.Encoding.UTF8.GetBytes($"contents of file {index}")
+                        File.WriteAllBytes(Path.Combine(staging.FullName, name), bytes)
+                        yield $"bulk/{name}", BranchServerTestHelpers.blake3Hex bytes
+                |]
+
+            let clock = Stopwatch.StartNew()
+
+            /// Capture only this test's identifiers and paths in the NUnit result, including on assertion failure.
+            let record (message: string) = TestContext.Out.WriteLine($"{clock.ElapsedMilliseconds}ms {message}")
+
+            /// Read the connected copy without initializing or updating Watch's SQLite database.
+            let readBoundary () =
+                let settings = SqliteConnectionStringBuilder(DataSource = localDb copy, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1)
+                use connection = new SqliteConnection(settings.ConnectionString)
+                connection.Open()
+                use command = connection.CreateCommand()
+
+                command.CommandText <-
+                    "SELECT event_cursor, root_directory_version_id FROM remote_reference_boundaries WHERE repository_id = $repo AND branch_id = $branch"
+
+                command.Parameters.AddWithValue("$repo", string repositoryId) |> ignore
+                command.Parameters.AddWithValue("$branch", string branch.BranchId) |> ignore
+                use reader = command.ExecuteReader()
+                if reader.Read() then Some(reader.GetString(0), reader.GetString(1)) else None
+
+            let initialCursor, initialDirectory =
+                readBoundary ()
+                |> Option.defaultWith (fun () -> failwith "Connect did not persist a replay cursor.")
+
+            record $"Connected cursor={initialCursor} root={initialDirectory}"
+            let paths = Array.append (Array.map fst expected) [| "next.txt" |]
+            let mutable previous = None
+
+            /// Sample only generated paths. A cursor read and a filesystem scan are separate observations.
+            let observeCopy () =
+                let boundary =
+                    try
+                        readBoundary ()
+                    with :? SqliteException as ex ->
+                        record $"Cursor read unavailable code={ex.SqliteErrorCode}"
+                        None
+
+                let present = paths |> Array.filter (fun path -> File.Exists(Path.Combine(copy, path)))
+                let snapshot = boundary, Directory.Exists(Path.Combine(copy, "bulk")), present
+
+                if previous <> Some snapshot then
+                    let _, bulkExists, _ = snapshot
+                    let names = if present.Length = paths.Length then "all" else String.concat "," present
+                    record $"Copy cursor/root={boundary} bulk={bulkExists} count={present.Length} paths={names}"
+                    previous <- Some snapshot
+
+            /// Recover server order from Connect's cursor, including Saves missed by LatestSave polling.
+            let recordReplay () =
+                task {
+                    let request = Parameters.Branch.ReplayReferenceEventsParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- string repositoryId
+                    request.BranchId <- string branch.BranchId
+                    request.CursorRepositoryId <- request.RepositoryId
+                    request.CursorBranchId <- request.BranchId
+                    request.EventCursor <- initialCursor
+                    request.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/branch/replayReferenceEvents", createJsonContent request)
+
+                    if response.StatusCode <> HttpStatusCode.OK then
+                        record $"Replay unavailable HTTP {int response.StatusCode}"
+                    else
+                        let! body = response.Content.ReadAsStringAsync()
+                        let replay = (deserialize<GraceReturnValue<Grace.Types.Reference.ReferenceReplayDto>> body).ReturnValue
+
+                        for entry in replay.Events do
+                            record $"Server cursor={entry.EventCursor} reference={entry.Reference.ReferenceId} root={entry.Reference.DirectoryId}"
+
+                        record $"Scanned through {replay.ScannedThroughCursor}"
+                }
+
+            let watch, output = startWatch copy token
+            use _watchProcess = watch
+
+            /// Ignore earlier Saves while waiting for one Reference that reaches every expected file.
+            let waitForSave previousRoot (files: (string * string) array) =
+                task {
+                    let timer = Stopwatch.StartNew()
+                    let mutable observedRoot = previousRoot
+                    let mutable observed = Array.empty<string * string>
+                    let mutable found = None
+
+                    while found.IsNone && not watch.HasExited && timer.Elapsed < TimeSpan.FromMinutes(5.0) do
+                        observeCopy ()
+                        let! current = BranchServerTestHelpers.getBranchAsync (string repositoryId) (string branch.BranchId)
+                        let save = current.LatestSave
+
+                        if save.DirectoryId <> observedRoot then
+                            observedRoot <- save.DirectoryId
+                            let! actual = savedFilesAsync repositoryId observedRoot
+                            observed <- actual
+
+                            let names =
+                                actual
+                                |> Array.map fst
+                                |> Array.filter (fun path -> Array.contains path paths)
+                                |> String.concat ","
+
+                            record $"Save reference={save.ReferenceId} root={observedRoot} count={actual.Length} paths={names}"
+
+                            if actual = files then
+                                found <- Some save
+
+                        if found.IsNone then
+                            do! Task.Delay(1000)
+
+                    observeCopy ()
+                    // Avoid delaying the follow-up edit with a server round trip. Keep the original failure if replay is unavailable.
+                    if found.IsNone || previousRoot <> initialRoot.DirectoryVersionId then
+                        try
+                            do! recordReplay ()
+                        with ex ->
+                            record $"Replay unavailable: {ex.GetType().Name}"
+
+                    Assert.That(watch.HasExited, Is.False, "Watch exited while waiting for the Save.")
+                    Assert.That(observed, Is.EqualTo(files), $"Unexpected paths or BLAKE3 hashes at root {observedRoot}.")
+                    return Option.get found
+                }
+
+            try
+                do! waitWhileWatchRuns watch output (fun () -> output |> Seq.exists (fun line -> line.Contains("Starting timer.")))
+                Directory.Move(staging.FullName, Path.Combine(copy, "bulk"))
+                let! bulk = waitForSave initialRoot.DirectoryVersionId expected
+                let message = string bulk.ReferenceText
+                Assert.That(message.Length, Is.LessThanOrEqualTo(4096))
+                let lines = message.Split(Environment.NewLine)
+                let listed = lines.Length - 1
+                Assert.That(listed, Is.InRange(1, expected.Length - 1))
+                let additions = expected |> Array.map (fun (path, _) -> $"Add {path}")
+                Assert.That(lines[0 .. listed - 1], Is.Unique)
+                Assert.That(lines[0 .. listed - 1], Is.SubsetOf(additions))
+                Assert.That(lines[listed], Is.EqualTo($"and {expected.Length - listed} more files"))
+
+                let probe = System.Text.Encoding.UTF8.GetBytes("after the bulk Save")
+                File.WriteAllBytes(Path.Combine(copy, "next.txt"), probe)
+                record $"Verified bulk Save {bulk.ReferenceId} and message, wrote next.txt"
+                let finalFiles = Array.append expected [| "next.txt", BranchServerTestHelpers.blake3Hex probe |]
+                let! next = waitForSave bulk.DirectoryId finalFiles
+                Assert.That(next.ReferenceId, Is.Not.EqualTo(bulk.ReferenceId))
+
+                TestContext.Progress.WriteLine(
+                    $"Verified 200 files at Save {bulk.ReferenceId}, root {bulk.DirectoryId}, and follow-up Save {next.ReferenceId}."
+                )
+            finally
+                if not watch.HasExited then
+                    watch.Kill(true)
+
+                Assert.That(watch.WaitForExit(10000), Is.True, "Watch did not exit after termination.")
+        }
+
 
     /// Exercises a running Watch process with real authentication while CLI pause/resume races its periodic work.
     [<Test>]
@@ -3366,6 +3905,166 @@ module LibrarySynchronizationWindowsServerTests =
 
             Directory.CreateDirectory(Path.Combine(copy, "Library")) |> ignore
         }
+
+    /// Issue #1682. Only the writer changes files. The receiver must fetch each version, including both missed Saves.
+    [<Test>]
+    let ``Watch downloads unfamiliar Branch files and catches up after restart`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Windows filesystem contract.")
+
+            let! repository = BranchServerTestHelpers.createRepositoryAsync "WatchDownload"
+            let repositoryId = Guid.Parse repository
+            let root = Directory.CreateTempSubdirectory("watch-download-")
+            let writer = Path.Combine(root.FullName, "writer")
+            let receiver = Path.Combine(root.FullName, "receiver")
+            let processes = ResizeArray<Process>()
+
+            /// Stop only a child created here, and wait for its redirected output to drain.
+            let stop (child: Process) =
+                if not child.HasExited then
+                    child.Kill(true)
+
+                child.WaitForExit()
+
+            try
+                let! branch, seed, token = connectWatchedCopyAsync repositoryId writer
+                do! connectAnotherWatchedCopyAsync repositoryId branch token receiver
+
+                // The shared connection helpers create an empty Library path outside the seed.
+                for copy in [ writer; receiver ] do
+                    Directory.Delete(Path.Combine(copy, "Library"))
+
+                let branchId = string branch.BranchId
+                let! initial = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+
+                /// Wait for the process to publish the expected clean root, including after replay on restart.
+                let waitClean copy (child, output: ConcurrentQueue<string>) directoryId =
+                    let ipc = Grace.CLI.Services.IpcFileNameForRootDirectory copy
+
+                    waitWhileWatchRuns child output (fun () ->
+                        try
+                            let status = File.ReadAllText(ipc) |> deserialize<Grace.CLI.Services.GraceWatchStatus>
+
+                            output |> Seq.exists (fun line -> line.Contains("Starting timer."))
+                            && status.RepositoryId = repositoryId
+                            && status.BranchId = branch.BranchId
+                            && status.Mode = Grace.CLI.Services.GraceWatchRuntimeMode.HealthyIncremental
+                            && status.IsWorkingTreeClean
+                            && not status.HasPendingWatchWork
+                            && status.RootDirectoryId = directoryId
+                        with
+                        | :? IOException
+                        | :? System.Text.Json.JsonException -> false)
+
+                /// Register the child for cleanup before waiting for startup.
+                let start copy directoryId =
+                    task {
+                        let child, output = startWatch copy token
+                        processes.Add child
+                        do! waitClean copy (child, output) directoryId
+                        return child, output
+                    }
+
+                let! source = start writer seed.DirectoryVersionId
+                let! destination = start receiver seed.DirectoryVersionId
+
+                /// Read the Branch history until the writer's next automatic Save is visible.
+                let waitSave count =
+                    task {
+                        let timer = Stopwatch.StartNew()
+                        let mutable history = initial
+
+                        while history.Length < initial.Length + count
+                              && timer.Elapsed < TimeSpan.FromSeconds(60.0) do
+                            do! Task.Delay(250)
+                            let! current = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+                            history <- current
+
+                        Assert.That(history.Length, Is.EqualTo(initial.Length + count))
+                        let! current = BranchServerTestHelpers.getBranchAsync repository branchId
+                        return current.LatestSave.DirectoryId
+                    }
+
+                /// Compute the exact object name before creating the file, so a warm receiver cannot pass.
+                let publish count (name: string) (bytes: byte array) (manifest: bool) =
+                    task {
+                        use stream = new MemoryStream(bytes)
+                        let relative = RelativePath name
+                        let! sha = Grace.Shared.Services.computeSha256ForFile stream relative
+                        stream.Position <- 0L
+                        let! blake = Grace.Shared.Services.computeBlake3ForFile stream
+                        let objectName = Grace.CLI.Services.getLocalObjectCacheFileName relative sha blake
+                        /// Resolve the cache under each independent working copy.
+                        let cache copy = Path.Combine(copy, Constants.GraceConfigDirectory, Constants.GraceObjectsDirectory, name, objectName)
+                        Assert.That(File.Exists(cache receiver), Is.False)
+                        File.WriteAllBytes(Path.Combine(writer, name), bytes)
+                        let! id = waitSave count
+                        do! waitClean writer source id
+                        let request = Parameters.DirectoryVersion.GetParameters()
+                        request.OwnerId <- ownerId
+                        request.OrganizationId <- organizationId
+                        request.RepositoryId <- repository
+                        request.DirectoryVersionId <- string id
+                        request.CorrelationId <- generateCorrelationId ()
+                        use! response = Client.PostAsync("/directory/get", createJsonContent request)
+                        let! dto = requireReturnValueAsync<Grace.Types.DirectoryVersion.DirectoryVersionDto> response
+
+                        let file =
+                            dto.DirectoryVersion.Files
+                            |> Seq.find (fun file -> file.RelativePath = relative)
+
+                        Assert.That(file.Sha256Hash, Is.EqualTo sha)
+                        Assert.That(file.Blake3Hash, Is.EqualTo blake)
+                        Assert.That(file.ContentReference.Manifest.IsSome, Is.EqualTo manifest)
+                        Assert.That(File.ReadAllBytes(cache writer), Is.EqualTo bytes)
+                        TestContext.Progress.WriteLine($"Save {count} root {id}, {name}, {bytes.Length} bytes, manifest {manifest}")
+                        return id, cache receiver
+                    }
+
+                /// Read both copies of the bytes only after Watch reports the new root as clean.
+                let deliver count name bytes manifest =
+                    task {
+                        let! id, cached = publish count name bytes manifest
+                        do! waitClean receiver destination id
+                        Assert.That(File.ReadAllBytes(cached), Is.EqualTo bytes)
+                        Assert.That(File.ReadAllBytes(Path.Combine(receiver, name)), Is.EqualTo bytes)
+                    }
+
+                let path = Path.Combine(receiver, "note.txt")
+                Assert.That(File.Exists path, Is.False)
+                do! deliver 1 "note.txt" "new"B false
+                do! deliver 2 "note.txt" "changed"B false
+                let binary = Array.zeroCreate<byte>(2 * 1024 * 1024)
+                Random(1682).NextBytes(binary)
+                binary[0] <- 0uy
+                do! deliver 3 "blocks.bin" binary true
+
+                stop (fst destination)
+                let! _, middle = publish 4 "note.txt" "missed"B false
+                let! last, final = publish 5 "note.txt" "latest"B false
+                Assert.That(File.ReadAllText path, Is.EqualTo "changed")
+                Assert.That(File.Exists middle || File.Exists final, Is.False)
+                let! restarted = start receiver last
+                Assert.That(File.ReadAllText middle, Is.EqualTo "missed")
+                Assert.That(File.ReadAllText final, Is.EqualTo "latest")
+                Assert.That(File.ReadAllText path, Is.EqualTo "latest")
+                Assert.That(File.ReadAllBytes(Path.Combine(receiver, "blocks.bin")), Is.EqualTo binary)
+
+                // Give both processes several timer passes to expose a Save caused by replay.
+                do! Task.Delay(TimeSpan.FromSeconds(10.0))
+                do! waitClean writer source last
+                do! waitClean receiver restarted last
+                let! history = BranchServerTestHelpers.getBranchReferencesAsync repository branchId
+                Assert.That(history.Length, Is.EqualTo(initial.Length + 5))
+            finally
+                for child in processes do
+                    stop child
+                    child.Dispose()
+
+                root.Delete(true)
+        }
+
 
     /// #1081: copies A and B both run Watch. An administrator runs `grace library add`. Both copies create the empty
     /// folder within seconds, with no restart and no extra command, and a file A then saves in the new Library reaches B.

@@ -25,3 +25,27 @@ impl Default for TypedReferenceApiDto {
         Self::ReferenceDefaultSentinel(Default::default())
     }
 }
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Visibility {
+    #[serde(rename = "private")]
+    Private,
+}
+
+impl Default for Visibility {
+    fn default() -> Visibility {
+        Self::Private
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Ownership {
+    #[serde(rename = "repositoryOwned")]
+    RepositoryOwned,
+}
+
+impl Default for Ownership {
+    fn default() -> Ownership {
+        Self::RepositoryOwned
+    }
+}
