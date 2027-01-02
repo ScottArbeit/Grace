@@ -17,6 +17,8 @@ open Grace.Types.Reference
 open Grace.Types.Repository
 open Grace.Types.Visibility
 open Grace.Types.Webhooks
+open Grace.Types.Validation
+open Grace.Types.Queue
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open NodaTime
@@ -139,14 +141,20 @@ type ApprovalRequestSerializationTests() =
         check "ApprovalRequestCommand.Create" (ApprovalRequestCommand.Create request)
         check "ApprovalRequestCommand.RecordDecision" (ApprovalRequestCommand.RecordDecision decision)
 
+/// The CLI test supplies its own isolated executable and forwards only its parsed Apply request.
+type private ApplyPath =
+    | Handler
+    | QueueHead
+    | Cli of (Guid -> (PromotionSet.ApplyPromotionSetParameters -> Task<int * string>) -> Task<int * string>)
+
 /// Issue #1562: Apply on a Branch with one matching approval policy saves a pending ApprovalRequest, the responder that the
 /// policy names approves it, and the next Apply succeeds.
 ///
 /// Real: the PromotionSet Apply and ApprovalRequest Approve handlers with Approve's permission check, the approval policy
 /// lookup, and the PromotionSet, ApprovalRequest, Branch, Reference, PromotionQueue and AccessControl
 /// grains in two Orleans silos over loopback with shared JSON storage.
-/// Substituted: the Repository and DirectoryVersion grains, and Cosmos queries, which are answered from stored Reference
-/// documents. There is no broker, so this shows nothing about publication.
+/// Substituted: Repository and DirectoryVersion grains, Cosmos query pages for References and validation grain IDs,
+/// and the caller's identity. There is no broker, so this shows nothing about broker publication.
 [<NonParallelizable>]
 type ApprovalRequestSiloTests() =
     let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
@@ -203,8 +211,19 @@ type ApprovalRequestSiloTests() =
 
     /// `applier` applies, Alice approves and `applier` applies again, with the PromotionSet on `home` and the
     /// ApprovalRequest on `destination`.
-    let applyWithApproval (silos: InProcessSilo array) (home: InProcessSilo) (destination: InProcessSilo) (applier: string) (applierName: string option) =
+    let applyWithApproval (silos: InProcessSilo array) (home: InProcessSilo) (destination: InProcessSilo) (applier: string) (applierName: string option) path =
         task {
+            let grouped =
+                match path with
+                | Handler -> false
+                | _ -> true
+
+            let queued =
+                match path with
+                | QueueHead -> true
+                | _ -> false
+
+            let processor = { PrincipalType = PrincipalType.Service; PrincipalId = "test-queue" }
             let repositoryId, branchId, promotionSetId, rootId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
             let grains, storage = home.GrainFactory, home.Storage
 
@@ -254,7 +273,24 @@ type ApprovalRequestSiloTests() =
                     Metadata = metadata
                 }
 
-            storage.Seed(grains.GetGrain<IBranchActor>(branchId).GetGrainId(), List<BranchEvent>([ branchCreated ]))
+            let branch = grains.GetGrain<IBranchActor>(branchId)
+
+            storage.Seed(
+                branch.GetGrainId(),
+                List<BranchEvent>(
+                    [
+                        branchCreated
+                        if grouped then
+                            { Event = BranchEventType.PromotionModeSet BranchPromotionMode.GroupOnly; Metadata = EventMetadata.New "mode" "admin" }
+                    ]
+                )
+            )
+
+            let queue = grains.GetGrain<IPromotionQueueActor>(branchId)
+
+            if queued then
+                let seed event : PromotionQueueEvent = { Event = event; Metadata = EventMetadata.New (generateCorrelationId ()) "seed" }
+                storage.Seed(queue.GetGrainId(), List<PromotionQueueEvent>([ seed (Initialized branchId); seed (PromotionSetEnqueued promotionSetId) ]))
 
             let step =
                 {
@@ -321,7 +357,12 @@ type ApprovalRequestSiloTests() =
                     Scope.System, []
                     Scope.Owner ownerId, []
                     Scope.Organization(ownerId, organizationId), []
-                    repositoryScope, [ grant applier "RepositoryAdmin" repositoryScope ]
+                    repositoryScope,
+                    [
+                        grant applier "RepositoryAdmin" repositoryScope
+                        if queued then
+                            { grant processor.PrincipalId "QueueProcessor" repositoryScope with Principal = processor }
+                    ]
                     branchScope,
                     [
                         grant "alice" "BranchApprovalResponder" branchScope
@@ -387,6 +428,8 @@ type ApprovalRequestSiloTests() =
                     elif
                         [
                             typeof<IApprovalPoliciesActor>
+                            typeof<IValidationSetActor>
+                            typeof<IValidationResultActor>
                             typeof<IApprovalRequestActor>
                             typeof<IBranchActor>
                             typeof<IReferenceActor>
@@ -401,12 +444,26 @@ type ApprovalRequestSiloTests() =
 
             let storedReference id = storage.Stored<List<ReferenceEvent>>(referenceGrainId id)
 
+            let validationId, resultId = Guid.NewGuid(), Guid.NewGuid()
+            let mutable required = false
+            let mutable passed = false
+
             /// Answers the Branch's Promotion queries from committed documents, newest first.
             let container =
                 Grace.Server.Unit.Tests.RecordingReferenceContainer(fun query _ ->
                     let types = RecordedReferenceStorage.queriedTypes query
 
-                    if
+                    let grainType =
+                        query.GetQueryParameters()
+                        |> Seq.tryPick (fun struct (k, v) -> if k = "@grainType" then Some(string v) else Option.None)
+
+                    let row id = [ [| box (Grace.Actors.Services.ActorIdValue(id = string id)) |] ]
+
+                    if required && grainType = Some Grace.Actors.Constants.StateName.ValidationSet then
+                        row validationId
+                    elif passed && grainType = Some Grace.Actors.Constants.StateName.ValidationResult then
+                        row resultId
+                    elif
                         query.QueryText.Contains("created.BranchId")
                         && (types.Length = 0
                             || Array.contains (getDiscriminatedUnionCaseName ReferenceType.Promotion) types)
@@ -419,21 +476,42 @@ type ApprovalRequestSiloTests() =
                     else
                         [ Array.empty ])
 
-            use services =
+            let registrations =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                     .AddSingleton<IGracePermissionEvaluator>(GracePermissionEvaluator())
                     .AddSingleton<IBranchScopeRoleReader>(BranchScopeRoleReader())
                     .AddSingleton<Grace.Actors.IApprovalPolicySnapshotResolver>(PromotionSet.ApprovalPolicySnapshotResolver())
-                    .BuildServiceProvider()
+
+            if queued then
+                registrations.AddSingleton(PromotionSet.QueueProcessorIdentity processor)
+                |> ignore
+
+            use services = registrations.BuildServiceProvider()
 
             let post caller callerName handler parameters = post services repositoryId branchId caller callerName handler parameters
 
-            let apply () = post applier applierName PromotionSet.Apply (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string promotionSetId))
+            let route parameters = post applier applierName PromotionSet.Apply parameters
+            let direct () = route (PromotionSet.ApplyPromotionSetParameters(PromotionSetId = string promotionSetId))
+
+            let apply () =
+                match path with
+                | QueueHead ->
+                    task {
+                        match! PromotionSet.applyQueuedHead repositoryId branchId promotionSetId with
+                        | Ok answer -> return 200, serialize answer
+                        | Error error -> return 400, serialize error
+                    }
+                | Cli invoke -> invoke promotionSetId route
+                | Handler -> direct ()
 
             // Only CreatedBy names the Grace user. Events keep the name the server records for every other request.
-            let eventPrincipal = applierName |> Option.defaultValue "http"
+            let eventPrincipal =
+                if queued then
+                    processor.PrincipalId
+                else
+                    applierName |> Option.defaultValue "http"
 
             let storedSetEvents () = storage.Stored<List<StoredPromotionSetEvent>>(promotionSet.GetGrainId()).Value
 
@@ -465,11 +543,16 @@ type ApprovalRequestSiloTests() =
             let previousContainer = Grace.Actors.Context.cosmosContainer
             let previousServices = Grace.Actors.Context.hostServiceProvider
             let previousLogger = ApplicationContext.loggerFactory
+            let previousProviderForQueue = ApplicationContext.serviceProvider
 
             try
                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
                 Grace.Actors.Context.setCosmosContainer container
                 Grace.Actors.Context.setHostServiceProvider services
+
+                if queued then
+                    ApplicationContext.serviceProvider <- services
+
                 ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
 
                 do!
@@ -487,7 +570,7 @@ type ApprovalRequestSiloTests() =
                                         failwith "policy read unavailable"
 
                             // Orleans can cache the first address even after a failed activation. Place that first call too.
-                            let! unavailable, failure = ColdGrainPlacement.onSilo destination.Address apply
+                            let! unavailable, failure = ColdGrainPlacement.onSilo destination.Address direct
                             storage.BeforeRead <- ignore
                             Assert.That(unavailable, Is.EqualTo 503, failure)
                             Assert.That((deserialize<GraceError> failure).Error, Does.Contain "retry")
@@ -529,6 +612,84 @@ type ApprovalRequestSiloTests() =
                             Assert.That(policy.Status, Is.EqualTo ApprovalPolicyStatus.Enabled)
                             writing <- false
                             policyReads.Clear()
+
+                            let! initialBranch = if grouped then branch.Get "mode" else Task.FromResult BranchDto.Default
+                            let! initialQueue = if queued then queue.GetForRoute "before" else Task.FromResult ""
+
+                            /// A pending ApprovalRequest is expected. Neither refusal may publish or dequeue the set.
+                            let checkRefusal () =
+                                task {
+                                    Assert.That(setEvents (), Is.EqualTo before)
+                                    Assert.That((storedReference terminalId).IsNone, Is.True)
+                                    let! latest = branch.GetLatestPromotion "unchanged"
+                                    Assert.That(latest.ReferenceId, Is.EqualTo earlier.ReferenceId)
+                                    let! current = branch.Get "unchanged"
+                                    Assert.That(current, Is.EqualTo initialBranch)
+
+                                    if queued then
+                                        let! snapshot = queue.GetForRoute "unchanged"
+                                        Assert.That(snapshot, Is.EqualTo initialQueue)
+                                }
+
+                            if grouped then
+                                Assert.That(initialBranch.PromotionMode, Is.EqualTo BranchPromotionMode.GroupOnly)
+
+                                let validation =
+                                    { Name = "compile"; Version = "1"; RequiredForApply = true; ExecutionMode = ValidationExecutionMode.AsyncCallback }
+
+                                let definition =
+                                    { ValidationSetDto.Default with
+                                        OwnerId = ownerId
+                                        OrganizationId = organizationId
+                                        RepositoryId = repositoryId
+                                        TargetBranchId = branchId
+                                        ValidationSetId = validationId
+                                        Validations = [ validation ]
+                                    }
+
+                                storage.Seed(
+                                    grains.GetGrain<IValidationSetActor>(validationId).GetGrainId(),
+                                    List<ValidationSetEvent>(
+                                        [
+                                            ({ Event = ValidationSetEventType.Created definition; Metadata = EventMetadata.New "validation" "admin" }
+                                            : ValidationSetEvent)
+                                        ]
+                                    )
+                                )
+
+                                required <- true
+                                let! status, body = apply ()
+                                Assert.That(status, Is.EqualTo 400, body)
+                                Assert.That((deserialize<GraceError> body).Error, Does.Contain "compile:1")
+                                Assert.That(creates, Is.Empty)
+                                Assert.That(policyReads, Is.Empty)
+                                do! checkRefusal ()
+
+                                let result =
+                                    { ValidationResultDto.Default with
+                                        OwnerId = ownerId
+                                        OrganizationId = organizationId
+                                        RepositoryId = repositoryId
+                                        ValidationResultId = resultId
+                                        ValidationSetId = Some validationId
+                                        PromotionSetId = Some promotionSetId
+                                        StepsComputationAttempt = Some warm.StepsComputationAttempt
+                                        ValidationName = validation.Name
+                                        ValidationVersion = validation.Version
+                                        Output = { Status = ValidationStatus.Pass; Summary = "ok"; ArtifactIds = [] }
+                                    }
+
+                                storage.Seed(
+                                    grains.GetGrain<IValidationResultActor>(resultId).GetGrainId(),
+                                    List<ValidationResultEvent>(
+                                        [
+                                            ({ Event = ValidationResultEventType.Recorded result; Metadata = EventMetadata.New "passed" "builder" }
+                                            : ValidationResultEvent)
+                                        ]
+                                    )
+                                )
+
+                                passed <- true
 
                             // The hint puts the new ApprovalRequest on `destination`. The PromotionSet is already active on `home`.
                             let! firstStatus, firstBody = ColdGrainPlacement.onSilo destination.Address apply
@@ -573,7 +734,7 @@ type ApprovalRequestSiloTests() =
                                             ApprovalPolicyVersion = Some policy.Version
                                         }
                                     RequiredResponder = policy.RequiredResponder
-                                    CreatedBy = UserId applier
+                                    CreatedBy = UserId(if queued then processor.PrincipalId else applier)
                                 }
 
                             let expected = { expected with ApprovalRequestId = ApprovalStore.buildGeneratedApprovalRequestId expected }
@@ -602,6 +763,9 @@ type ApprovalRequestSiloTests() =
                             Assert.That(firstBody, Does.Contain(string expected.ApprovalRequestId), "Apply must name the saved ApprovalRequest.")
                             Assert.That(setEvents().Length, Is.EqualTo 2, "Apply must not start before approval.")
                             Assert.That((storedReference terminalId).IsNone, Is.True)
+
+                            if grouped then
+                                do! checkRefusal ()
 
                             let approve caller =
                                 post
@@ -633,6 +797,29 @@ type ApprovalRequestSiloTests() =
                             Assert.That(requestEvents().Length, Is.EqualTo 2, "The second Apply must reuse the approved request.")
                             Assert.That(creates.Count, Is.EqualTo 1)
 
+                            if grouped then
+                                Assert.That(policyReads.Count, Is.EqualTo 2)
+
+                                Assert.That(
+                                    setEvents ()
+                                    |> Array.filter ((=) PromotionSetEventType.ApplyStarted)
+                                    |> Array.length,
+                                    Is.EqualTo 1
+                                )
+
+                                let! terminal = branch.GetLatestPromotion "terminal"
+                                Assert.That(terminal.ReferenceId, Is.EqualTo terminalId)
+                                Assert.That(terminal.DirectoryId, Is.EqualTo rootId)
+                                let! applied = promotionSet.Get "applied"
+                                Assert.That(applied.Status, Is.EqualTo PromotionSetStatus.Succeeded)
+                                let! finalBranch = branch.Get "applied"
+                                Assert.That(finalBranch.PromotionMode, Is.EqualTo BranchPromotionMode.GroupOnly)
+                                Assert.That(finalBranch.LatestPromotion.ReferenceId, Is.EqualTo terminalId)
+
+                                if queued then
+                                    let! snapshot = queue.GetForRoute "terminal"
+                                    Assert.That((deserialize<PromotionQueue> snapshot).PromotionSetIds, Is.Empty)
+
                             TestContext.Out.WriteLine(
                                 $"PromotionSet {promotionSetId} on {home.Address} created ApprovalRequest {expected.ApprovalRequestId} on {createSilo}; Alice approved it; Apply then stored Promotion {terminalId}."
                             )
@@ -646,6 +833,7 @@ type ApprovalRequestSiloTests() =
                 Grace.Actors.Context.setCosmosContainer previousContainer
                 Grace.Actors.Context.setHostServiceProvider previousServices
                 ApplicationContext.loggerFactory <- previousLogger
+                ApplicationContext.serviceProvider <- previousProviderForQueue
         }
 
     /// Both permission checks must reject a missing Repository before asking about access or loading any actor.
@@ -773,7 +961,7 @@ type ApprovalRequestSiloTests() =
 
                         do! Task.Delay 50
 
-                    do! applyWithApproval silos first (if acrossSilos then second else first) applier (Option.ofObj applierName)
+                    do! applyWithApproval silos first (if acrossSilos then second else first) applier (Option.ofObj applierName) Handler
 
                     return addresses |> Array.map (fun address -> address.Endpoint.Port)
                 }
@@ -785,4 +973,19 @@ type ApprovalRequestSiloTests() =
             Assert.That(ports |> Array.filter (fun port -> Array.contains port listening), Is.Empty, "Both silos must stop listening.")
 
             TestContext.Out.WriteLine($"Silo ports {ports[0]} and {ports[1]} stopped listening.")
+        }
+
+    /// The CLI assembly owns its isolated working copy and startup hook.
+    member _.RunGroupOnlyCli(invoke) =
+        task {
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.)
+            do! applyWithApproval [| silo |] silo silo "reviewer" Option.None (Cli invoke)
+        }
+
+    /// Dispatch only the service bound in this silo, without starting a scheduler.
+    [<Test; Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.QueueHeadRequiresValidationAndStoredApproval() =
+        task {
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.)
+            do! applyWithApproval [| silo |] silo silo "reviewer" Option.None QueueHead
         }

@@ -226,7 +226,7 @@ type ManifestContributionGroupedMeasurementTests() =
 
                     do!
                         invoke [| "server-restart" |] (fun () ->
-                            ManifestContributionServerRestartMeasurementTests()
+                            Grace.Server.Measurements.ManifestContributionServerRestartMeasurementTests()
                                 .``isolated persisted envelope completes after Grace Server restart`` ())
 
                     do!
@@ -236,7 +236,7 @@ type ManifestContributionGroupedMeasurementTests() =
 
                     do!
                         invoke [| "dead-letter" |] (fun () ->
-                            ManifestContributionDeadLetterMeasurementTests()
+                            Grace.Server.Measurements.ManifestContributionDeadLetterMeasurementTests()
                                 .``isolated broker witness reaches dead-letter delivery eleven`` ())
                 with
                 | ex -> failures.Add($"grouped-session: {ex}")
