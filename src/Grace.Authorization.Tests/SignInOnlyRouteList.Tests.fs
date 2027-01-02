@@ -141,19 +141,7 @@ type SignInOnlyRouteListTests() =
         List.concat
             [
                 // #1253's table of routes not yet filed.
-                gaps
-                    "/promotion-set"
-                    [
-                        "get"
-                        "get-events"
-                        "update-input-promotions"
-                        "recompute"
-                        "recompute-status"
-                        "restart-recompute"
-                        "apply"
-                        "%O/resolve-conflicts"
-                        "delete"
-                    ]
+                gaps "/promotion-set" [ "recompute-status"; "restart-recompute" ]
                 gaps
                     "/review"
                     [
@@ -210,6 +198,26 @@ type SignInOnlyRouteListTests() =
     /// route is in the manifest once with it.
     [<Test>]
     member _.SignInOnlyListMatchesTheManifest() = SignInOnlyRouteList.compare signInOnlyRoutes definitions |> assertNoFindings
+
+    /// Check the permissions that replace the seven sign-in-only entries from Issue #1661.
+    [<Test>]
+    member _.PromotionSetRoutesRequireTheirApprovedPermissions() =
+        let read = Authorized(Operation.RepositoryRead, ResourceKind.Repository)
+        let write = Authorized(Operation.BranchWrite, ResourceKind.Branch)
+
+        for route, expected in
+            [
+                "get", read
+                "get-events", read
+                "apply", write
+                "recompute", write
+                "update-input-promotions", write
+                "%O/resolve-conflicts", write
+                "delete", write
+            ] do
+            let path = "/promotion-set/" + route
+            let entry = definitions |> List.find (fun item -> item.Method = "POST" && item.Path = path)
+            Assert.That(entry.Security, Is.EqualTo expected, path)
 
     /// A listed route missing from the manifest, or in it twice, is reported.
     [<Test>]

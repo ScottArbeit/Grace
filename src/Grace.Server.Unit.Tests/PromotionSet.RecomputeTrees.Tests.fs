@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open Azure.Storage
+open Grace.Types.Authorization
 open Grace.Server.Security
 open Giraffe
 open Giraffe.EndpointRouting
@@ -469,7 +470,17 @@ type RecomputeRepository
                 ActorTestHarness.dispatchProxy<IBranchActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "GetLatestPromotion" -> box (Task.FromResult ReferenceDto.Default)
-                    | "Get" -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = this.Main })
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { Grace.Types.Branch.BranchDto.Default with
+                                    BranchId = key
+                                    OwnerId = repository.OwnerId
+                                    OrganizationId = repository.OrganizationId
+                                    RepositoryId = repository.RepositoryId
+                                    BasedOn = this.Main
+                                }
+                        )
                     | name -> failwith $"Unexpected Branch call {name}.")
                 |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                 |> box
@@ -617,7 +628,7 @@ type RecomputeRepository
                     Grace.Actors.Context.setHostServiceProvider previousServices
             })
 
-    /// Submit a serialized decision list through the real handler with a public PromotionSet and no admin rights.
+    /// Submit decisions as a writer on the receiving Branch without Repository administration.
     member _.ResolveThroughHttp(actor: IPromotionSetActor, id: string, stepId: Guid, blockedId: string, decisions, expectedStatus: int) =
         task {
             use activity = new Diagnostics.Activity("resolve")
@@ -630,14 +641,26 @@ type RecomputeRepository
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup"
 
                     member _.CheckAsync(_, _, op, resource) =
-                        Assert.That(op, Is.EqualTo Grace.Types.Authorization.Operation.RepositoryAdmin)
+                        match op with
+                        | Grace.Types.Authorization.Operation.RepositoryAdmin ->
+                            Assert.That(
+                                resource,
+                                Is.EqualTo(
+                                    Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId)
+                                )
+                            )
 
-                        Assert.That(
-                            resource,
-                            Is.EqualTo(Grace.Types.Authorization.Resource.Repository(repository.OwnerId, repository.OrganizationId, repository.RepositoryId))
-                        )
+                            Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                        | Grace.Types.Authorization.Operation.BranchWrite ->
+                            Assert.That(
+                                resource,
+                                Is.EqualTo(
+                                    Grace.Types.Authorization.Resource.Branch(repository.OwnerId, repository.OrganizationId, repository.RepositoryId, branchId)
+                                )
+                            )
 
-                        Task.FromResult(Decided(Grace.Types.Authorization.Denied "Not an administrator"))
+                            Task.FromResult(Decided(Grace.Types.Authorization.Allowed "Receiving Branch writer"))
+                        | _ -> failwith $"Unexpected permission {op}"
                 }
 
             use services =
@@ -1075,11 +1098,9 @@ type PromotionSetRecomputeTreesTests() =
                             let outsider = "report-outsider"
                             let readerId = grant.Principal.PrincipalId
                             let! denied = inspect outsider
-                            Assert.That(denied.Status, Is.EqualTo 200)
+                            Assert.That(denied.Status, Is.EqualTo 403)
                             Assert.That(policyReads, Is.Empty)
-                            let concealed = Utilities.deserialize<GraceReturnValue<PromotionSetDto>> denied.Body
-                            Assert.That(concealed.ReturnValue.PromotionSetId, Is.EqualTo Guid.Empty)
-                            Assert.That(concealed.Properties.ContainsKey "ConflictInspection", Is.False)
+                            Assert.That(Utilities.deserialize<string> denied.Body, Is.EqualTo "Forbidden.")
                             Assert.That(denied.Body, Does.Not.Contain("private.bin").And.Not.Contain(string reportId))
                             let! hidden = download outsider reportId
                             let! absent = download outsider missingId
@@ -1121,6 +1142,267 @@ type PromotionSetRecomputeTreesTests() =
                         :> Task)
             finally
                 Grace.Server.ApplicationContext.loggerFactory <- previousLogger
+        }
+
+    /// Verify the three SDK writes against saved PromotionSet events after fresh activation.
+    [<Test; NonParallelizable; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ReceivingBranchWriterSavesInputsResolvesConflictsAndDeletesThroughSdk() =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+            repository.AllowConflicts false
+            let path = "notes.bin"
+            let promote basedOn text = repository.Promote(repository.SaveTree(Map.ofList [ path, text ], true), basedOn)
+            let original = promote Option.None "binary original"
+            repository.Main <- promote (Some original) "binary main"
+            let incoming = promote (Some repository.Main) "binary next"
+            let conflict = promote (Some original) "binary conflict"
+            let point (r: ReferenceDto) : PromotionPointer = { BranchId = r.BranchId; ReferenceId = r.ReferenceId; DirectoryVersionId = r.DirectoryId }
+            let pointer = point incoming
+
+            do!
+                repository.Run(fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let! dto = actor.Get "initial"
+                        let id, owner, organization, repo = dto.PromotionSetId, dto.OwnerId, dto.OrganizationId, dto.RepositoryId
+                        let scope = Scope.Branch(owner, organization, repo, dto.TargetBranchId)
+
+                        let assignment: RoleAssignment =
+                            {
+                                Principal = { PrincipalType = PrincipalType.User; PrincipalId = "receiving-branch-writer" }
+                                Scope = scope
+                                RoleId = "BranchWriter"
+                                Source = "test"
+                                SourceDetail = Option.None
+                                CreatedAt = NodaTime.Instant.FromUtc(2026, 1, 1, 0, 0)
+                            }
+
+                        let real =
+                            GracePermissionEvaluator((fun (s, _) -> Task.FromResult(if s = scope then [ assignment ] else [])), (fun _ -> Task.FromResult []))
+                            :> IGracePermissionEvaluator
+
+                        let writes = ConcurrentQueue<_>()
+
+                        let evaluator =
+                            { new IGracePermissionEvaluator with
+                                member _.CheckForRouteAsync(_, _, _, _) = failwith "unexpected route lookup"
+                                member _.CheckWithCallerVisibilityAsync(a, b, c, d, e) = real.CheckWithCallerVisibilityAsync(a, b, c, d, e)
+                                member _.ReadScopeAssignmentsAsync(a, b) = real.ReadScopeAssignmentsAsync(a, b)
+
+                                member _.CheckAsync(a, b, op, res) =
+                                    task {
+                                        let! answer = real.CheckAsync(a, b, op, res)
+
+                                        match op, answer with
+                                        | Operation.BranchWrite, Decided(Allowed _) -> writes.Enqueue res
+                                        | Operation.RepositoryAdmin, Decided(Allowed _) -> failwith "unexpected admin"
+                                        | _ -> ()
+
+                                        return answer
+                                    }
+                            }
+
+                        let builder = WebApplication.CreateBuilder(Array.empty<string>)
+                        let responses = ConcurrentQueue<string * int * string>()
+
+                        builder.Services.AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                        |> ignore
+
+                        builder.Services.AddGiraffe().AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                        |> ignore
+
+                        use app = builder.Build()
+                        let token = Guid.NewGuid().ToString("N")
+
+                        let ids =
+                            { GraceIds.Default with
+                                OwnerId = owner
+                                OwnerIdString = string owner
+                                OrganizationId = organization
+                                OrganizationIdString = string organization
+                                RepositoryId = repo
+                                RepositoryIdString = string repo
+                                BranchId = dto.TargetBranchId
+                                BranchIdString = string dto.TargetBranchId
+                                HasOwner = true
+                                HasOrganization = true
+                                HasRepository = true
+                                HasBranch = true
+                            }
+
+                        app.Run(
+                            RequestDelegate(fun context ->
+                                task {
+                                    if context.Request.Headers.Authorization.ToString() <> $"Bearer {token}" then
+                                        context.Response.StatusCode <- 401
+                                    else
+                                        context.User <-
+                                            System.Security.Claims.ClaimsPrincipal(
+                                                System.Security.Claims.ClaimsIdentity(
+                                                    [
+                                                        System.Security.Claims.Claim("grace_user_id", "receiving-branch-writer")
+                                                        System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, "receiving-branch-writer")
+                                                    ],
+                                                    "local"
+                                                )
+                                            )
+
+                                        context.Items[nameof GraceIds] <- ids
+
+                                        context.Items[Grace.Shared.Constants.CorrelationId] <-
+                                            context.Request.Headers[Grace.Shared.Constants.CorrelationIdHeaderKey].ToString()
+
+                                        let requested = context.Request.Path.Value.ToLowerInvariant()
+
+                                        let handler =
+                                            match requested with
+
+                                            | "/promotion-set/update-input-promotions" -> Grace.Server.PromotionSet.UpdateInputPromotions
+                                            | "/promotion-set/delete" -> Grace.Server.PromotionSet.Delete
+                                            | value when value = $"/promotion-set/{id}/resolve-conflicts" ->
+                                                Grace.Server.PromotionSet.ResolveConflicts(Guid.Parse(value.Split('/')[2]))
+                                            | _ -> failwith requested
+
+                                        let header = context.Request.Headers[Constants.CorrelationIdHeaderKey].ToString()
+
+                                        context.Response.OnStarting(fun () ->
+                                            responses.Enqueue(requested, context.Response.StatusCode, header)
+                                            Task.CompletedTask)
+
+                                        let! _ = handler (fun _ -> Task.FromResult Option.None) context
+                                        ()
+                                })
+                        )
+
+                        app.Urls.Add("http://127.0.0.1:0")
+                        do! app.StartAsync()
+                        let key = Grace.Shared.Constants.EnvironmentVariables.GraceServerUri
+                        let previous = Environment.GetEnvironmentVariable key
+                        let previousLogger = Grace.Server.ApplicationContext.loggerFactory
+
+                        try
+                            Grace.Server.ApplicationContext.loggerFactory <- app.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()
+                            Environment.SetEnvironmentVariable(key, Seq.exactlyOne app.Urls)
+                            Grace.SDK.Auth.setTokenProvider (fun () -> Task.FromResult(Some token))
+
+                            /// Require one successful response and one authorized write on the stored receiving Branch.
+                            let verify (route: string) (cid: string) (reply: GraceResult<string>) =
+                                let url, status, header = responses.ToArray() |> Array.exactlyOne
+                                responses.Clear()
+                                TestContext.Out.WriteLine($"{url} HTTP {status} correlation={header} writes={writes.Count}")
+
+                                match reply with
+                                | Error e -> failwith e.Error
+                                | Ok r -> Assert.That(r.CorrelationId, Is.EqualTo cid)
+
+                                Assert.That(url, Is.EqualTo("/promotion-set/" + route))
+                                Assert.That(header, Is.EqualTo cid)
+                                Assert.That(status, Is.EqualTo 200)
+                                Assert.That(Seq.exactlyOne writes, Is.EqualTo(Resource.Branch(owner, organization, repo, dto.TargetBranchId)))
+                                writes.Clear()
+
+                            /// Reconstruct state from the stored JSON events after each request.
+                            let reload cid =
+                                task {
+                                    let! reader = repository.ActivatePromotionSet factory
+                                    let! current = reader.Get "read"
+                                    let! events = reader.GetEvents "saved"
+
+                                    let saved =
+                                        events
+                                        |> Seq.filter (fun ev -> ev.Metadata.CorrelationId = cid)
+                                        |> Seq.map _.Event
+                                        |> List.ofSeq
+
+                                    Assert.That(current.PromotionSetId, Is.EqualTo id)
+                                    Assert.That(saved, Is.Not.Empty)
+
+                                    TestContext.Out.WriteLine(
+                                        $"{cid} reactivated status={current.Status} events={saved.Length} deleted={current.DeletedAt.IsSome}"
+                                    )
+
+                                    return reader, current, saved
+                                }
+
+                            let update =
+                                Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters(
+                                    PromotionSetId = string id,
+                                    PromotionPointers = [ pointer ],
+                                    CorrelationId = "update1661"
+                                )
+
+                            let! updated = Grace.SDK.PromotionSet.UpdateInputPromotions update
+                            verify "update-input-promotions" update.CorrelationId updated
+                            let! ready, first, history = reload update.CorrelationId
+                            Assert.That(first.Status, Is.EqualTo PromotionSetStatus.Ready)
+                            Assert.That((List.exactlyOne first.Steps).OriginalPromotion, Is.EqualTo pointer)
+
+                            Assert.That(
+                                history
+                                |> List.filter (function
+                                    | PromotionSetEventType.InputPromotionsUpdated [ p ] when p = pointer -> true
+                                    | _ -> false)
+                                |> List.length,
+                                Is.EqualTo 1
+                            )
+
+                            let! blocked = ready.Handle (PromotionSetCommand.UpdateInputPromotions [ point conflict ]) (EventMetadata.New "setup1661" "alice")
+                            Assert.That(Result.isError blocked, Is.True)
+                            let! report = ready.InspectConflicts { BlockedCorrelationId = ""; Offset = 0; PageSize = 1; Path = path } "inspect"
+                            let page = Option.get report
+
+                            let decision =
+                                {
+                                    FilePath = path
+                                    Accepted = true
+                                    OverrideContentArtifactId = Some(repository.SupplyOverride(Encoding.UTF8.GetBytes "binary resolved"))
+                                    SelectedVersion = Skippable.Skip
+                                }
+
+                            let resolve =
+                                Parameters.PromotionSet.ResolvePromotionSetConflictsParameters(
+                                    PromotionSetId = string id,
+                                    StepId = string page.StepId,
+                                    BlockedCorrelationId = page.BlockedCorrelationId,
+                                    Decisions = [ decision ],
+                                    CorrelationId = "resolve1661"
+                                )
+
+                            let! resolved = Grace.SDK.PromotionSet.ResolveConflicts resolve
+                            verify $"{id}/resolve-conflicts" resolve.CorrelationId resolved
+                            let! _, second, _ = reload resolve.CorrelationId
+                            Assert.That(second.Status, Is.EqualTo PromotionSetStatus.Ready)
+                            let step = List.exactlyOne second.Steps
+                            Assert.That(step.OriginalPromotion, Is.EqualTo(point conflict))
+
+                            Assert.That(
+                                repository.SavedFiles step.AppliedDirectoryVersionId,
+                                Is.EqualTo(repository.ExpectedFiles(Map.ofList [ path, "binary resolved" ]))
+                            )
+
+                            Assert.That(second.DeletedAt.IsNone, Is.True)
+
+                            let delete =
+                                Parameters.PromotionSet.DeletePromotionSetParameters(
+                                    PromotionSetId = string id,
+                                    DeleteReason = "obsolete",
+                                    Force = false,
+                                    CorrelationId = "delete1661"
+                                )
+
+                            let! deleted = Grace.SDK.PromotionSet.Delete delete
+                            verify "delete" delete.CorrelationId deleted
+                            let! _, last, events = reload delete.CorrelationId
+                            Assert.That(last.DeletedAt.IsSome, Is.True)
+                            Assert.That(last.DeleteReason, Is.EqualTo(DeleteReason "obsolete"))
+                            Assert.That(events, Is.EqualTo [ PromotionSetEventType.LogicalDeleted(false, DeleteReason "obsolete") ])
+                        finally
+                            Grace.Server.ApplicationContext.loggerFactory <- previousLogger
+                            Grace.SDK.Auth.clearTokenProvider ()
+                            Environment.SetEnvironmentVariable(key, previous)
+                    }
+                    :> Task)
         }
 
     /// A decision for the previous input must leave the new block intact and direct the caller to its conflicts.

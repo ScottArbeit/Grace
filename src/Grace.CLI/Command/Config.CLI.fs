@@ -1,7 +1,5 @@
 namespace Grace.CLI.Command
 
-open DiffPlex
-open DiffPlex.DiffBuilder.Model
 open FSharpPlus
 open Grace.CLI.Common
 open Grace.CLI.Services
@@ -9,21 +7,15 @@ open Grace.CLI.Text
 open Grace.SDK
 open Grace.Shared
 open Grace.Shared.Client.Configuration
-open Grace.Types.Branch
-open Grace.Types.Reference
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open Spectre.Console
 open System
-open System.Collections.Concurrent
-open System.Collections.Generic
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
-open System.Linq
 open System.IO
-open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups the config command parser, handlers, and output helpers.
@@ -70,7 +62,7 @@ module Config =
     let private describeWriteRefusal (root: string) graceConfigPath replacesExisting =
         task {
             match tryInspectDirectoryConfiguration root with
-            | Error (ConfigurationFileMalformed (_, message)) when replacesExisting ->
+            | Error(ConfigurationFileMalformed(_, message)) when replacesExisting ->
                 return
                     Some
                         $"Grace did not overwrite '{graceConfigPath}' because it can't read the file, so it can't tell whether this working directory is connected to a Repository. Nothing was changed. Repair the file, or use a new directory. {message}"
@@ -92,23 +84,20 @@ module Config =
     /// Writes the default configuration to a temporary file beside graceConfigPath, then renames it into place.
     /// If either step fails, an existing file keeps its contents, the temporary file is deleted, and the exception is raised.
     let private saveDefaultConfiguration (graceConfigPath: string) replaceExisting =
-        Directory.CreateDirectory(Path.GetDirectoryName(graceConfigPath))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(graceConfigPath)) |> ignore
 
         let temporaryPath = $"{graceConfigPath}.{Guid.NewGuid():N}.tmp"
 
         try
-            GraceConfiguration()
-            |> saveConfigFile temporaryPath
+            GraceConfiguration() |> saveConfigFile temporaryPath
 
             File.Move(temporaryPath, graceConfigPath, replaceExisting)
-        with
-        | _ ->
+        with _ ->
             // Report the write failure, not a failure to delete the temporary file.
             try
                 File.Delete(temporaryPath)
-            with
-            | _ -> ()
+            with _ ->
+                ()
 
             reraise ()
 
@@ -144,8 +133,8 @@ module Config =
                     beforeSave ()
                     saveDefaultConfiguration graceConfigPath configurationExists
                     return Ok()
-            with
-            | ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
+            with ex ->
+                return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
         }
 
     /// Executes the write command by binding ParseResult values to the SDK request and CLI output contract.
@@ -155,7 +144,8 @@ module Config =
         /// Runs the asynchronous write action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: Threading.CancellationToken) : Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 match parseResult |> CommonValidations with
                 | Ok _ ->
@@ -173,10 +163,7 @@ module Config =
 
     let Build =
         /// Adds options or child commands to a command definition.
-        let addCommonOptions (command: Command) =
-            command
-            |> addOption Options.directory
-            |> addOption Options.overwrite
+        let addCommonOptions (command: Command) = command |> addOption Options.directory |> addOption Options.overwrite
 
         let configCommand = new Command("config", Description = "Initializes a repository with the default Grace configuration.")
 

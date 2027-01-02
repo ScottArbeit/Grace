@@ -169,15 +169,15 @@ module EndpointAuthorizationManifest =
                         Authorized(RepositoryAdmin, Repository)
                         Authorized(RepositoryWrite, Repository)
                     ])
-            endpoint "POST" "/promotion-set/get" Authenticated
-            endpoint "POST" "/promotion-set/get-events" Authenticated
-            endpoint "POST" "/promotion-set/update-input-promotions" Authenticated
+            endpoint "POST" "/promotion-set/get" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/promotion-set/get-events" (Authorized(RepositoryRead, Repository))
+            endpoint "POST" "/promotion-set/update-input-promotions" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/promotion-set/recompute-status" Authenticated
             endpoint "POST" "/promotion-set/restart-recompute" Authenticated
-            endpoint "POST" "/promotion-set/recompute" Authenticated
-            endpoint "POST" "/promotion-set/apply" Authenticated
-            endpoint "POST" "/promotion-set/%O/resolve-conflicts" Authenticated
-            endpoint "POST" "/promotion-set/delete" Authenticated
+            endpoint "POST" "/promotion-set/recompute" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/apply" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/%O/resolve-conflicts" (Authorized(BranchWrite, Branch))
+            endpoint "POST" "/promotion-set/delete" (Authorized(BranchWrite, Branch))
             endpoint "POST" "/validation-set/create" validationSetWrite
             endpoint "POST" "/validation-set/get" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/validation-set/list" (Authorized(RepositoryRead, Repository))
