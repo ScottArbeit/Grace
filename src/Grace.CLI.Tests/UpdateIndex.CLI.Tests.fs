@@ -189,7 +189,7 @@ module UpdateIndexCliTests =
             }
 
     /// Runs update-index's steps with the given output options, and returns the exit code and what was printed.
-    let private run (repository: Repository) (outputOptions: string) =
+    let private runWith (operations: Maintenance.UpdateIndexOperations) (outputOptions: string) =
         let rootCommand = RootCommand()
         rootCommand.Options.Add(Common.Options.output)
         rootCommand.Options.Add(Common.Options.select)
@@ -208,12 +208,77 @@ module UpdateIndexCliTests =
             Console.SetOut(output)
             AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(output)))
 
-            let exitCode = (Maintenance.runUpdateIndex repository.Operations parseResult).GetAwaiter().GetResult()
+            let exitCode = (Maintenance.runUpdateIndex operations parseResult System.Threading.CancellationToken.None).GetAwaiter().GetResult()
 
             exitCode, output.ToString()
         finally
             Console.SetOut(originalOut)
             AnsiConsole.Console <- originalConsole
+
+    /// Run with the in-memory repository's normal operations.
+    let private run (repository: Repository) options = runWith repository.Operations options
+
+    /// Keep the first 3 MiB write open while another metadata group is ready. Record every actual write.
+    [<Test>]
+    let UpdateIndexSharesAdmissionAcrossGroups () =
+        let repository = Repository(AzureBlobStorage)
+        let original = repository.Operations
+        let files = [ for i in 1..96 -> { file $"{i}.bin" with Size = 3145728L } ]
+        let scan = status [ directory Constants.RootDirectoryPath [] files ]
+        let groups = ConcurrentQueue<int>()
+        let writes = ConcurrentQueue<RelativePath>()
+        let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let ready = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let overlap = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable active = 0
+
+        let signalReady () =
+            if groups.Count >= min 2 Environment.ProcessorCount && not writes.IsEmpty then
+                ready.TrySetResult() |> ignore
+
+        let operations =
+            { original with
+                ComputeStatus = fun _ -> Task.FromResult scan
+                GetUploadMetadata =
+                    fun batch ->
+                        let result = original.GetUploadMetadata batch
+                        groups.Enqueue(batch.Length)
+                        signalReady ()
+                        result
+                UploadFile =
+                    fun version uri ->
+                        task {
+                            if System.Threading.Interlocked.Increment(&active) > 1 then
+                                overlap.TrySetResult() |> ignore
+
+                            try
+                                writes.Enqueue(version.RelativePath)
+                                signalReady ()
+                                do! release.Task
+                                return! original.UploadFile version uri
+                            finally
+                                System.Threading.Interlocked.Decrement(&active) |> ignore
+                        }
+            }
+
+        let timeout = TimeSpan.FromSeconds(10.)
+        let running = Task.Run(fun () -> runWith operations "--output Silent")
+        let mutable issued = 0
+
+        try
+            ready.Task.WaitAsync(timeout).GetAwaiter().GetResult()
+            // Give a second worker the chance to enter a separate or missing limiter.
+            overlap.Task.Wait(TimeSpan.FromSeconds(1.)) |> ignore
+            issued <- groups.Count
+        finally
+            release.TrySetResult() |> ignore
+
+        let exitCode, output = running.WaitAsync(timeout).GetAwaiter().GetResult()
+        Assert.That(exitCode, Is.Zero, output)
+        Assert.That(overlap.Task.IsCompleted, Is.False)
+        Assert.That(issued, Is.EqualTo(min 2 Environment.ProcessorCount))
+        Assert.That(groups.ToArray(), Is.EqualTo([| 32; 32; 32 |]))
+        Assert.That(writes.ToArray() |> Array.sort, Is.EqualTo(files |> List.map (fun f -> f.RelativePath) |> List.sort |> List.toArray))
 
     /// A new file reaches the local status, the object cache, and the server in every mode, and quiet modes print only their result.
     [<TestCase("--output Normal")>]
@@ -363,3 +428,42 @@ module UpdateIndexCliTests =
 
         let root, files, directories, _, _ = repository.Complete
         Assert.That(repository.State, Is.EqualTo((root, files, directories, [ "old.txt" ], directories)))
+
+    /// A fast scan can start small writes from three metadata responses before any acknowledgement.
+    [<Test>]
+    let UpdateIndexAdmitsSmallFilesAcrossGroups () =
+        let repository = Repository(AzureBlobStorage)
+        let original = repository.Operations
+        let files = [ for i in 1..96 -> { file $"{i}.bin" with Size = 1024L } ]
+        let scan = status [ directory Constants.RootDirectoryPath [] files ]
+        let writes = ConcurrentQueue<RelativePath>()
+        let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let ready = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let workers = min 16 Environment.ProcessorCount
+        let expected = min 96 (workers * workers)
+
+        let operations =
+            { original with
+                ComputeStatus = fun _ -> Task.FromResult scan
+                UploadFile =
+                    fun version uri ->
+                        task {
+                            writes.Enqueue(version.RelativePath)
+
+                            if writes.Count >= expected then
+                                ready.TrySetResult() |> ignore
+
+                            do! release.Task
+                            return! original.UploadFile version uri
+                        }
+            }
+
+        let timeout = TimeSpan.FromSeconds(10.)
+        let running = Task.Run(fun () -> runWith operations "--output Silent")
+        let admitted = ready.Task.Wait(timeout)
+        let before = writes.Count
+        release.SetResult()
+        let exitCode, output = running.WaitAsync(timeout).GetAwaiter().GetResult()
+        Assert.That(exitCode, Is.Zero, output)
+        Assert.That(admitted, Is.True, $"Only {before} of {expected} small files started before release.")
+        Assert.That(writes.ToArray() |> Array.sort, Is.EqualTo(files |> List.map (fun f -> f.RelativePath) |> List.sort |> List.toArray))

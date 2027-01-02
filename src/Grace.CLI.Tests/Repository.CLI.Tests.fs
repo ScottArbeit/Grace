@@ -57,7 +57,7 @@ module RepositoryInitConfigurationTests =
         let parseResult = Repository.Build.Parse("init" :: arguments |> List.toArray)
         parseResult.Errors.Count |> should equal 0
 
-        let result = (Repository.initHandler environment parseResult).GetAwaiter().GetResult()
+        let result = (Repository.initHandler environment parseResult System.Threading.CancellationToken.None).GetAwaiter().GetResult()
 
         match result with
         | Ok _ -> failwith "The fake server reports an initialized Repository, so init can't succeed."

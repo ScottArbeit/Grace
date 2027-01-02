@@ -1554,7 +1554,7 @@ module Branch =
     /// Routes the create reference command from parsed options through validation, the SDK call, and result rendering.
     /// Builds the operations a save uses to recover from DirectoryVersions the server no longer has, scoped to the
     /// command's Grace ids.
-    let internal saveRecoveryOperations (graceIds: GraceIds) correlationId : MissingDirectoryVersionRecoveryOperations =
+    let internal saveRecoveryOperations (graceIds: GraceIds) correlationId cancellationToken : MissingDirectoryVersionRecoveryOperations =
         {
             SaveDirectoryVersions =
                 fun directoryVersions ->
@@ -1587,7 +1587,7 @@ module Branch =
                                      |> Seq.toArray)
                             )
 
-                        match! uploadFilesToObjectStorage parameters with
+                        match! uploadFilesToObjectStorageWithCancellation cancellationToken parameters with
                         | Ok returnValue -> return Ok returnValue.ReturnValue
                         | Error error -> return Error error
                     }
@@ -1982,7 +1982,7 @@ module Branch =
         }
 
     /// Supplies the SDK operations shared by the commands that create References.
-    let private createReferenceHandler parseResult message command commandType =
+    let private createReferenceHandler parseResult message command commandType cancellationToken =
         createReferenceHandlerWith
             (fun ids correlationId ->
                 getCurrentLibraries
@@ -1993,8 +1993,8 @@ module Branch =
                     ids.RepositoryIdString
                     ids.RepositoryName
                     correlationId)
-            saveRecoveryOperations
-            uploadFilesToObjectStorage
+            (fun ids correlationId -> saveRecoveryOperations ids correlationId cancellationToken)
+            (uploadFilesToObjectStorageWithCancellation cancellationToken)
             getSavedDirectoryVersionsForRootDirectory
             parseResult
             message
@@ -2230,7 +2230,7 @@ module Branch =
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Commit(parameters) }
 
-                    let! result = createReferenceHandler parseResult message command (nameof(Commit).ToLowerInvariant())
+                    let! result = createReferenceHandler parseResult message command (nameof(Commit).ToLowerInvariant()) cancellationToken
 
                     return result |> renderOutput parseResult
                 with ex ->
@@ -2256,7 +2256,7 @@ module Branch =
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Checkpoint(parameters) }
 
-                    let! result = createReferenceHandler parseResult message command (nameof(Checkpoint).ToLowerInvariant())
+                    let! result = createReferenceHandler parseResult message command (nameof(Checkpoint).ToLowerInvariant()) cancellationToken
 
                     return result |> renderOutput parseResult
                 with ex ->
@@ -2282,7 +2282,7 @@ module Branch =
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Save(parameters) }
 
-                    let! result = createReferenceHandler parseResult message command (nameof(Save).ToLowerInvariant())
+                    let! result = createReferenceHandler parseResult message command (nameof(Save).ToLowerInvariant()) cancellationToken
 
                     return result |> renderOutput parseResult
                 with ex ->
@@ -2308,7 +2308,7 @@ module Branch =
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.Tag(parameters) }
 
-                    let! result = createReferenceHandler parseResult message command (nameof(Tag).ToLowerInvariant())
+                    let! result = createReferenceHandler parseResult message command (nameof(Tag).ToLowerInvariant()) cancellationToken
 
                     return result |> renderOutput parseResult
                 with ex ->
@@ -2334,7 +2334,7 @@ module Branch =
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: CreateReferenceParameters) = task { return! Branch.CreateExternal(parameters) }
 
-                    let! result = createReferenceHandler parseResult message command ("External".ToLowerInvariant())
+                    let! result = createReferenceHandler parseResult message command ("External".ToLowerInvariant()) cancellationToken
 
                     return result |> renderOutput parseResult
                 with ex ->

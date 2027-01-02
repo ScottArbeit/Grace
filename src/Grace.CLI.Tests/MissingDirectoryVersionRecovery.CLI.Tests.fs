@@ -2277,7 +2277,7 @@ module MissingDirectoryVersionSdkTests =
 
             withCapturedRequest (fun value -> batch <- value) 400 "Bad Request" (serialize (GraceError.Create "Rejected" correlationId)) (fun () ->
                 if command = "branch" then
-                    let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId
+                    let recovery = Grace.CLI.Command.Branch.saveRecoveryOperations ids correlationId System.Threading.CancellationToken.None
 
                     recovery.SaveDirectoryVersions(List<_>()).GetAwaiter().GetResult() |> ignore
                 else

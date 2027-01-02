@@ -394,7 +394,7 @@ module Maintenance =
         }
 
     /// Runs the same update-index steps in every output mode. The mode decides only what is printed.
-    let internal runUpdateIndex (operations: UpdateIndexOperations) (parseResult: ParseResult) =
+    let internal runUpdateIndex (operations: UpdateIndexOperations) (parseResult: ParseResult) cancellationToken =
         task {
             // `--select` prints JSON even when the output format is Normal or Verbose.
             let isJson = parseResult |> json
@@ -488,10 +488,12 @@ module Maintenance =
 
                                 // Loop through the groups of file versions, and upload files that aren't already in object storage.
                                 do!
-                                    Parallel.ForEachAsync(
+                                    WholeFileUploadLimit.ForEachGroup(
                                         fileVersionGroups,
-                                        Constants.ParallelOptions,
-                                        (fun (fileVersions: LocalFileVersion array) ct ->
+                                        (fun file -> file.Size),
+                                        Constants.ParallelOptions.MaxDegreeOfParallelism,
+                                        cancellationToken,
+                                        (fun limit (fileVersions: LocalFileVersion array) ct ->
                                             ValueTask(
                                                 task {
                                                     match!
@@ -510,26 +512,22 @@ module Maintenance =
 
                                                         // Upload the files in this chunk to object storage.
                                                         do!
-                                                            Parallel.ForEachAsync(
-                                                                uploadMetadata,
-                                                                Constants.ParallelOptions,
-                                                                (fun upload ct ->
-                                                                    ValueTask(
-                                                                        task {
-                                                                            let fileVersion =
-                                                                                filesIndexedByIdentity[uploadMetadataIdentity upload].ToFileVersion
+                                                            limit.UploadGroup
+                                                                ct
+                                                                uploadMetadata
+                                                                (fun upload -> filesIndexedByIdentity[uploadMetadataIdentity upload].ToFileVersion)
+                                                                (fun fileVersion upload ->
+                                                                    task {
 
-                                                                            let! result = operations.UploadFile fileVersion upload.BlobUriWithSasToken
+                                                                        let! result = operations.UploadFile fileVersion upload.BlobUriWithSasToken
 
-                                                                            // Increment the counter for each file that we do upload.
-                                                                            t5.Increment(incrementAmount)
+                                                                        // Increment the counter for each file that we do upload.
+                                                                        t5.Increment(incrementAmount)
 
-                                                                            match result with
-                                                                            | Ok _ -> ()
-                                                                            | Error error -> fileUploadErrors.Enqueue(error)
-                                                                        }
-                                                                    ))
-                                                            )
+                                                                        match result with
+                                                                        | Ok _ -> ()
+                                                                        | Error error -> fileUploadErrors.Enqueue(error)
+                                                                    })
 
                                                     | Error error ->
                                                         uploadUrlErrors.Enqueue(error)
@@ -651,14 +649,14 @@ module Maintenance =
         }
 
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
-    let private updateIndexHandler (parseResult: ParseResult) =
+    let private updateIndexHandler (parseResult: ParseResult) cancellationToken =
         task {
             try
                 if parseResult |> verbose then
                     printParseResult parseResult
 
                 let! graceIds = getDirectoryWriteIds parseResult
-                return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult
+                return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult cancellationToken
             with
             | :? IOException as ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ex.Message}"
             | ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
@@ -670,7 +668,7 @@ module Maintenance =
 
         /// Runs the asynchronous update index action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
-            task { return! updateIndexHandler parseResult }
+            task { return! updateIndexHandler parseResult cancellationToken }
 
     /// Executes the scan command by binding ParseResult values to the SDK request and CLI output contract.
     type Scan() =
