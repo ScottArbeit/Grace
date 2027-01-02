@@ -2056,16 +2056,7 @@ module Branch =
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
     /// Record the matched route only for a 500. An unavailable visibility check already has its own 503 log.
-    let private answerQueryFailure (context: HttpContext) (ex: exn) (error: GraceError) =
-        task {
-            let! response = AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex error context
-
-            if context.Response.StatusCode = StatusCodes.Status500InternalServerError then
-                let route = Middleware.ValidateIdsDecisions.endpointPath (context.GetEndpoint()) "/branch"
-                do! logRequestFailure context route (ex.GetType().Name)
-
-            return response
-        }
+    let private answerQueryFailure (context: HttpContext) (ex: exn) (error: GraceError) = QueryFailure.answer "/branch" ex error context
 
     /// Validate and execute a Branch query, returning its result or a correlated error.
     let processQuery<'T, 'U when 'T :> BranchParameters>

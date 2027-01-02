@@ -223,9 +223,7 @@ module Queue =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance("Path", context.Request.Path.Value)
 
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
+                return! context |> QueryFailure.answer "/queue" ex graceError
         }
 
     /// Returns queue status for a target branch.

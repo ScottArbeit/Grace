@@ -51,6 +51,13 @@ type RequestFailurePipelineTests() =
     [<TestCase("query")>]
     [<TestCase("list")>]
     [<TestCase("diff")>]
+    [<TestCase("diffQuery")>]
+    [<TestCase("diffResult")>]
+    [<TestCase("review")>]
+    [<TestCase("directory")>]
+    [<TestCase("queue")>]
+    [<TestCase("queueUnavailable")>]
+    [<TestCase("work")>]
     [<TestCase("organization")>]
     [<TestCase("organizationGet")>]
     [<TestCase("repositories")>]
@@ -74,6 +81,14 @@ type RequestFailurePipelineTests() =
             | "replay" -> Some Grace.Server.Branch.ReplayReferenceEvents
             | _ -> None
 
+        /// Fail the first lookup inside the production handler.
+        let failLookup (methodInfo: System.Reflection.MethodInfo) _ =
+            if methodInfo.Name <> "Exists" then
+                invalidOp $"Unexpected call: {methodInfo.Name}"
+
+            reachedQuery <- true
+            raise failure
+
         let factory =
             ActorTestHarness.grainFactory (fun actor _ ->
                 if actor = typeof<IBranchActor> then
@@ -89,6 +104,14 @@ type RequestFailurePipelineTests() =
 
                             invalidOp $"Unexpected call: {methodInfo.Name}")
                     )
+                elif actor = typeof<IPromotionSetActor> then
+                    box (ActorTestHarness.dispatchProxy<IPromotionSetActor> failLookup)
+                elif actor = typeof<IWorkItemActor> then
+                    box (ActorTestHarness.dispatchProxy<IWorkItemActor> failLookup)
+                elif actor = typeof<IPromotionQueueActor> then
+                    box (ActorTestHarness.dispatchProxy<IPromotionQueueActor>(fun _ _ -> invalidOp "Unexpected queue call"))
+                elif actor = typeof<IDirectoryVersionActor> then
+                    box (ActorTestHarness.dispatchProxy<IDirectoryVersionActor>(fun _ _ -> invalidOp "Unexpected directory call"))
                 elif actor = typeof<IOrganizationActor> then
                     box (ActorTestHarness.dispatchProxy<IOrganizationActor>(fun methodInfo _ -> invalidOp $"Unexpected call: {methodInfo.Name}"))
                 elif actor = typeof<IOwnerActor> then
@@ -104,7 +127,14 @@ type RequestFailurePipelineTests() =
                 let route =
                     match scenario with
                     | "list" -> "/owner/listOrganizations"
+                    | "diffResult"
+                    | "diffQuery"
                     | "diff" -> "/diff/getDiff"
+                    | "review" -> "/review/notes"
+                    | "work" -> "/work/attachments/list"
+                    | "directory" -> "/directory/get"
+                    | "queueUnavailable"
+                    | "queue" -> "/queue/status"
                     | "organization"
                     | "organizationGet" -> "/organization/get"
                     | "repositories" -> "/organization/listRepositories"
@@ -156,7 +186,7 @@ type RequestFailurePipelineTests() =
                         do! Task.Delay(40)
                         handlerTime.Stop()
 #endif
-                        if scenario = "unavailable" then
+                        if scenario = "unavailable" || scenario = "queueUnavailable" then
                             let resource = Grace.Types.Authorization.Resource.Repository(Guid.Empty, Guid.Empty, Guid.Empty)
 
                             return
@@ -194,7 +224,39 @@ type RequestFailurePipelineTests() =
                         elif branchHandler.IsSome then
                             let! _ = branchHandler.Value (fun ctx -> Task.FromResult(Some ctx)) context
                             ()
-                        elif scenario = "organization" || scenario = "references" || scenario = "unavailable" then
+                        elif scenario = "diffResult" then
+                            let actor =
+                                ActorTestHarness.dispatchProxy<IDiffActor>(fun methodInfo _ ->
+                                    if methodInfo.Name <> "GetDiff" then
+                                        invalidOp "Unexpected Diff call"
+
+                                    reachedQuery <- true
+                                    let result: Result<Grace.Types.Diff.DiffDto, GraceError> option = Some(Error(GraceError.Create failure.Message id))
+                                    box (Task.FromResult result))
+
+                            let! _ = Grace.Server.Diff.readObservableDiff context (Grace.Shared.Parameters.Diff.GetDiffParameters()) actor
+                            ()
+                        elif scenario = "diffQuery" then
+                            let! _ =
+                                Grace.Server.Diff.processQuery context (Grace.Shared.Parameters.Diff.GetDiffParameters()) (fun _ ->
+                                    reachedQuery <- true
+                                    raise failure)
+
+                            ()
+                        elif
+                            List.contains
+                                scenario
+                                [
+                                    "organization"
+                                    "references"
+                                    "unavailable"
+                                    "queue"
+                                    "queueUnavailable"
+                                    "directory"
+                                    "review"
+                                    "work"
+                                ]
+                        then
                             // The processors read the selected IDs before calling the fabricated query.
                             let ids =
                                 { GraceIds.Default with
@@ -205,7 +267,26 @@ type RequestFailurePipelineTests() =
 
                             context.Items[nameof GraceIds] <- ids
 
-                            if scenario = "organization" then
+                            if scenario = "review" || scenario = "work" then
+                                let handler =
+                                    if scenario = "review" then
+                                        Grace.Server.Review.GetNotes
+                                    else
+                                        Grace.Server.WorkItem.ListAttachments
+
+                                let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
+                                ()
+                            elif scenario = "queue" || scenario = "queueUnavailable" then
+                                let parameters = Grace.Shared.Parameters.Queue.QueueStatusParameters(TargetBranchId = id)
+                                let! _ = Grace.Server.Queue.processQuery context parameters (fun _ -> [||]) query
+                                ()
+                            elif scenario = "directory" then
+                                let parameters =
+                                    Grace.Shared.Parameters.DirectoryVersion.GetParameters(DirectoryVersionId = id, RepositoryId = ids.RepositoryIdString)
+
+                                let! _ = Grace.Server.DirectoryVersion.processQuery context parameters (fun _ -> [||]) 1 query
+                                ()
+                            elif scenario = "organization" then
                                 let! _ = Grace.Server.Organization.processQuery context (GetOrganizationParameters()) (fun _ -> [||]) 1 query
                                 ()
                             else
@@ -247,7 +328,12 @@ type RequestFailurePipelineTests() =
                     client.DefaultRequestHeaders.Add(Constants.CorrelationIdHeaderKey, id)
                     use request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, route)
 
-                    if branchHandler.IsSome then
+                    if scenario = "review" || scenario = "work" then
+                        let field = if scenario = "review" then "PromotionSetId" else "WorkItemId"
+
+                        request.Content <-
+                            new System.Net.Http.StringContent($"{{\"{field}\":\"{Guid.NewGuid()}\"}}", System.Text.Encoding.UTF8, "application/json")
+                    elif branchHandler.IsSome then
                         request.Content <- new System.Net.Http.StringContent("{}", System.Text.Encoding.UTF8, "application/json")
 
                     use! response = client.SendAsync(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead)
@@ -262,7 +348,8 @@ type RequestFailurePipelineTests() =
                         }
 
                     do! host.StopAsync()
-                    let expectedErrors = if scenario = "unavailable" then 0 else 1
+                    let unavailable = scenario = "unavailable" || scenario = "queueUnavailable"
+                    let expectedErrors = if unavailable then 0 else 1
                     Assert.That(errors.Count, Is.EqualTo expectedErrors)
                     let logged, text = if errors.IsEmpty then null, "" else errors.ToArray()[0]
 
@@ -271,7 +358,7 @@ type RequestFailurePipelineTests() =
                         Assert.That(text, Does.Contain id)
                         Assert.That(text, Does.Not.Contain failure.Message)
 
-                    if scenario = "unavailable" then
+                    if unavailable then
                         Assert.That(reachedQuery, Is.True)
                         Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.ServiceUnavailable)
                     elif scenario = "started" then
@@ -301,9 +388,12 @@ type RequestFailurePipelineTests() =
                         Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.InternalServerError)
                         Assert.That(text, Does.Contain $"HTTP 500 at {route}: ")
                         Assert.That(text, Does.Contain $"CorrelationId: {id}")
+                        Assert.That(logged, Is.Null)
 
                         if scenario = "boundary" || scenario = "connect" then
                             Assert.That(text, Does.Contain "ArgumentException")
+                        elif scenario = "diffResult" then
+                            Assert.That(text, Does.Contain "Diff computation failed")
                         elif not failedBeforeQuery then
                             Assert.That(text, Does.Contain "InvalidOperationException")
 
