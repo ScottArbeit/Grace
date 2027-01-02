@@ -3740,7 +3740,8 @@ module LocalStateDb =
         =
         replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken None ignore beforeCommit
 
-    /// Replaces exact repair status only if no writer changed or owns the captured local-state generation.
+    /// Commits the verified tree with status and boundary so Watch can reuse unchanged children after repair.
+    /// Refuses the write if another writer changed or owns the captured local-state generation.
     let replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepair
         (dbPath: string)
         (baseline: LocalStateRepairBaseline)
@@ -3748,7 +3749,8 @@ module LocalStateDb =
         (boundary: ReferenceMaterializationBoundaryDto)
         (cancellationToken: CancellationToken)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) ignore ignore
+        let directories = graceStatus.Index.Values |> Seq.toArray
+        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) directories None cancellationToken (Some baseline) ignore ignore
 
     /// Exposes the final repair write-claim seam so deterministic tests can race a real SQLite writer.
     let internal replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepairWithBeforeWriteClaim
@@ -3759,7 +3761,8 @@ module LocalStateDb =
         (cancellationToken: CancellationToken)
         (beforeWriteClaim: unit -> unit)
         =
-        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) Array.empty None cancellationToken (Some baseline) beforeWriteClaim ignore
+        let directories = graceStatus.Index.Values |> Seq.toArray
+        replaceStatusSnapshotWithRevisionCore dbPath graceStatus (Some boundary) directories None cancellationToken (Some baseline) beforeWriteClaim ignore
 
     /// Replaces status without changing any branch-scoped remote Reference boundary.
     let replaceStatusSnapshotWithRevision (dbPath: string) (graceStatus: GraceStatus) =
