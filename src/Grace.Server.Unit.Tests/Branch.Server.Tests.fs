@@ -6250,9 +6250,42 @@ type BranchDeleteReferenceCascadeTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore>(fun methodInfo _ ->
                     failwith $"Unexpected exact relationship call {methodInfo.Name}.")
 
-            let reminderGrain =
+            /// These Saves still have their original future expiry when the Branch restores them.
+            let reminderGrain (reminderId: Guid) =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor>(fun methodInfo arguments ->
                     match methodInfo.Name with
+                    | "Get" ->
+                        let reference, _ =
+                            references
+                            |> List.find (fun (dto, _) -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId dto.ReferenceId = reminderId)
+
+                        let state: Grace.Types.Reference.PhysicalDeletionReminderState =
+                            {
+                                RepositoryId = repositoryId
+                                BranchId = reference.BranchId
+                                DirectoryVersionId = reference.DirectoryId
+                                Sha256Hash = reference.Sha256Hash
+                                Blake3Hash = reference.Blake3Hash
+                                DeleteReason = "Save expiry"
+                                CorrelationId = "save"
+                            }
+
+                        let actorId = GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(reference.ReferenceId))
+
+                        let expiry =
+                            Grace.Types.Reminder.ReminderDto.CreateWithId
+                                reminderId
+                                Grace.Actors.Constants.ActorName.Reference
+                                $"{actorId}"
+                                ownerId
+                                organizationId
+                                repositoryId
+                                Grace.Types.Common.ReminderTypes.PhysicalDeletion
+                                (Grace.Shared.Utilities.getFutureInstant (Duration.FromDays 3.0))
+                                (Grace.Types.Reminder.ReminderState.ReferencePhysicalDeletion state)
+                                "save"
+
+                        box (Task.FromResult expiry)
                     | "Create" ->
                         lock gate (fun () -> reminders.Add(unbox<Grace.Types.Reminder.ReminderDto> arguments[0]))
                         box Task.CompletedTask
@@ -6329,7 +6362,7 @@ type BranchDeleteReferenceCascadeTests() =
                         box (activateReference (unbox<Guid> key))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
                         let grainId = GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
-                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns grainId reminderGrain)
+                        box (ActorTestHarness.turnGated<IGatedReminderActor> reminderTurns grainId (reminderGrain (unbox<Guid> key)))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
                         let grainId = GrainId.Create(GrainType.Create("repository"), GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
                         box (ActorTestHarness.turnGated<IGatedRepositoryActor> repositoryTurns grainId repositoryGrain)
@@ -7452,7 +7485,9 @@ type BranchDeleteReferenceCascadeTests() =
                     )
 
                     Assert.That(late.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
-                    Assert.That(lateWrites, Is.Zero, "The late undelete restores nothing while the second delete is current.")
+                    // The first delete's Reference reminder rewrites the same events once before it is dismissed (#1401,
+                    // 1401R1). The history above shows that the late undelete stored nothing.
+                    Assert.That(lateWrites, Is.EqualTo 1, "Only the first delete's Reference reminder writes the Reference.")
                     Assert.That(lateClears, Is.Zero, "The first delete's reminders erase nothing.")
                     Assert.That(late.BranchNameLookups, Is.Zero)
 
@@ -7461,6 +7496,80 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(current.Answers[0], Is.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync."))
                     assertBranchEraseBlocked current 1)
             )
+        }
+
+    /// #1401, 1401R1: the first delete's Reference reminder rewrites the events, and that write times out but is still on its
+    /// way. The Branch is undeleted, and the late rewrite lands just before the Reference's undelete, which storage then
+    /// refuses. The delivery must fail so Service Bus sends it again, even when the recovery read lags. Otherwise the
+    /// second delete's reminder would erase a Reference of a live Branch.
+    [<TestCase(0); TestCase(1)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ARestoreThatLosesToARemindersRewriteIsRedelivered(staleReads: int) =
+        task {
+            let reference = save featureBranchId 1L
+            let document = referenceDocument reference
+            document.EnforceEtag <- true
+            let branch = featureBranchDocument ()
+            let delete = BranchCommand.DeleteLogical(false, "test delete", false, None)
+            let run = runSteps "1.00" [ featureBranchId, branch ] [ reference, document ] []
+
+            let! deletedTwice =
+                run
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-first")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-first")
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                        BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-second")
+                        BranchDeleteCascadeStorage.Deliver featureBranchId
+                    ]
+
+            Assert.That(deletedTwice.Answers, Is.All.EqualTo answeredOk)
+
+            // The rewrite times out before storage has it, and keeps the ETag it was sent with.
+            let delayed = document.Activate()
+            let mutable rewriteSent = false
+
+            document.BeforeCommit <-
+                fun _ ->
+                    document.BeforeCommit <- ignore
+                    rewriteSent <- true
+                    raise (TimeoutException "The rewrite timed out.")
+
+            let! reminded =
+                run
+                    [
+                        BranchDeleteCascadeStorage.RemindReference(
+                            reference.ReferenceId,
+                            referenceReminder deletedTwice.Reminders reference "branch-delete-first"
+                        )
+                    ]
+
+            Assert.That(rewriteSent, Is.True, "The first delete's reminder rewrote the events.")
+            Assert.That(Result.isError reminded.Answers[0], Is.True, "A rewrite without an answer keeps the reminder.")
+
+            // Storage takes the late rewrite first, and so refuses the undelete.
+            document.BeforeCommit <-
+                fun _ ->
+                    document.BeforeCommit <- ignore
+                    delayed.WriteStateAsync().GetAwaiter().GetResult()
+                    document.StaleReads <- staleReads
+                    raise (Orleans.Storage.InconsistentStateException "The late rewrite changed the ETag.")
+
+            let! lost =
+                run
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-second")
+                        BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                    ]
+
+            Assert.That(lost.Answers[0], Is.EqualTo answeredOk)
+            Assert.That(referenceDeletionHistory document |> List.last, Is.EqualTo(("deleted", "branch-delete-second")), "The undelete isn't saved.")
+            Assert.That(Result.isError lost.Answers[1], Is.True, "The delivery asks to be sent again.")
+
+            let! redelivered = run [ BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId ]
+            Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk |]))
+            Assert.That(referenceDeletionHistory document |> List.last, Is.EqualTo(("undeleted", "branch-undelete-second")), "The Reference is restored.")
         }
 
     /// #1405 race: an Undeleted delivery reads the Branch live and the Reference deleted by the undone delete, and plans

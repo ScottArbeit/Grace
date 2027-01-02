@@ -3466,6 +3466,83 @@ type BranchMarkForRecomputeSiloTests() =
                 )
         }
 
+/// An expiry must answer retry while Undelete waits for Repository.Get, leaving the Reminder free for renewal.
+/// A queued delivery can otherwise time out or erase the newly restored Save.
+[<NonParallelizable>]
+type ReferenceExpirySiloTests() =
+    /// Suspend the Repository read and deliver the old expiry over a separate Orleans call chain.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.QueuedExpiryDoesNotBlockUndelete() =
+        task {
+            let setup = Grace.Server.Unit.Tests.ExpiryInterruptionHost(ReferenceType.Save, 3.0f, 5.0f, 30.0f)
+            let mutable save = ReferenceDto.Default
+
+            do!
+                ActorTestHarness.withActorContext setup.GrainFactory (fun () ->
+                    task {
+                        do! setup.DeliverCreated()
+                        let! dto = setup.Reference.Get "initial"
+                        save <- dto
+                        let! deleted = setup.Reference.Handle (ReferenceCommand.DeleteLogical(true, "delete")) (EventMetadata.New "delete" "unit-test")
+                        Assert.That(Result.isOk deleted, Is.True)
+                        setup.MakeExpiryDue()
+                    })
+
+            use! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
+            let grains = silo.GrainFactory
+            let reference = grains.GetGrain<IReferenceActor>(save.ReferenceId)
+            let repository = grains.GetGrain<IRepositoryActor>(save.RepositoryId)
+            let expiry = { setup.ExpiryReminder.Value with ActorId = string (reference.GetGrainId()) }
+            let reminder = grains.GetGrain<IReminderActor>(expiry.ReminderId)
+            silo.Storage.Seed(reference.GetGrainId(), List<ReferenceEvent>(BranchDeleteCascadeStorage.storedEvents setup.ReferenceStorage))
+
+            silo.Storage.Seed(
+                repository.GetGrainId(),
+                List<Grace.Types.Repository.RepositoryEvent>(BranchDeleteCascadeStorage.storedEvents setup.RepositoryStorage)
+            )
+
+            silo.Storage.Seed(reminder.GetGrainId(), Grace.Types.Reminder.ReminderWrapper(Reminder = expiry))
+            let entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let resume = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+            let invoke = InProcessSilo.Incoming
+
+            InProcessSilo.Incoming <-
+                Func<_, _>(fun context ->
+                    task {
+                        if context.TargetId = repository.GetGrainId() && context.MethodName = "Get" then
+                            entered.TrySetResult() |> ignore
+                            do! resume.Task.WaitAsync(TimeSpan.FromSeconds 20.0)
+
+                        do! invoke.Invoke context
+                    })
+
+            do!
+                ActorTestHarness.withActorContext grains (fun () ->
+                    task {
+                        let restore = reference.Handle ReferenceCommand.Undelete (EventMetadata.New "restore" "unit-test")
+                        let limit = TimeSpan.FromSeconds 8.0
+
+                        try
+                            do! entered.Task.WaitAsync limit
+                            let! result = (Grace.Server.ReminderService.deliverDueReminder expiry.ReminderId "expiry").WaitAsync limit
+
+                            match result with
+                            | Error error -> Assert.That(string error.Properties["IsRetryable"], Is.EqualTo "true")
+                            | Ok() -> Assert.Fail("The delivery would clear the expiry.")
+
+                            let! unchanged = reminder.Get "check"
+                            Assert.That(unchanged, Is.EqualTo expiry)
+                        finally
+                            resume.TrySetResult() |> ignore
+
+                        let! restored = restore.WaitAsync limit
+                        Assert.That(Result.isOk restored, Is.True, $"Undelete answered {restored}")
+                        let! renewed = reminder.Get "renewed"
+                        Assert.That(renewed.ReminderTime, Is.GreaterThan expiry.ReminderTime)
+                        Assert.That(renewed.ReminderTime, Is.GreaterThan(getCurrentInstant ()))
+                    })
+        }
+
 /// Reveals one contributor's accepted private work through the real HTTP handlers and reads the result back as other
 /// callers. Issue #1252, decision 7: an eligible private terminal Reference on a Public Branch of a Public Repository
 /// becomes public, and nothing else does.

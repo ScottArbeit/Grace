@@ -5444,7 +5444,9 @@ module StateWriteOutcome =
         | AwaitingRead of originalEtag: string
 
     /// A different ETag alone could be an older replica. A concurrent DirectoryVersion group completion can shorten
-    /// the list. In that case keep deferring writes until a sufficient read or a fresh activation.
+    /// the list. In that case keep deferring writes until a sufficient read or a fresh activation. A Reference also
+    /// rewrites its list unchanged before a Reminder acts (#1401, 1401R1). An append that loses to that rewrite may
+    /// never see a longer list, so the Reference drops that activation.
     let private refreshAsync (state: IPersistentState<List<'Event>>) originalEtag =
         task {
             let intended = List<'Event>(state.State)
