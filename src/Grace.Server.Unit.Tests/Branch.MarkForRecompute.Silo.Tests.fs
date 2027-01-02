@@ -2993,6 +2993,114 @@ type BranchMarkForRecomputeSiloTests() =
                 TestContext.Out.WriteLine($"set={fixture.AppliedSetId} terminal={terminal.ReferenceId} reloaded={loaded.Count}")
             })
 
+    /// A three-step Apply stops after its first step Reference, or after its terminal Reference but before Applied is
+    /// stored. From that point the set's grain stores nothing more, as when its process stops. After both actors
+    /// reactivate, readers still see the earlier Promotion, and a manual Apply finishes with one terminal Reference.
+    [<TestCase("first Reference"); TestCase("terminal Reference"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyStoppedAfterAReferenceFinishesOnRetryOnceActorsReactivate(stop: string) =
+        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
+
+        fixture.Run(
+            TimeSpan.FromSeconds 30.,
+            gateLimit,
+            applyCorrelation,
+            fun fixture ->
+                task {
+                    let mutable stopped = false
+
+                    fixture.Storage.BeforeWrite <-
+                        fun id ->
+                            if stopped && id = fixture.AppliedGrainId then
+                                invalidOp "The applying process stopped."
+
+                    if stop = "first Reference" then
+                        fixture.OnStored <-
+                            fun index ->
+                                if index = 1 then
+                                    stopped <- true
+                                    Task.FromException(InvalidOperationException "The applying process stopped.")
+                                else
+                                    Task.CompletedTask
+                    else
+                        fixture.OnTerminalStored <-
+                            fun () ->
+                                stopped <- true
+                                Task.CompletedTask
+
+                    // The caller never sees this reply.
+                    let! _ =
+                        task {
+                            try
+                                let! result = fixture.Apply()
+                                return Choice1Of2 result
+                            with ex ->
+                                return Choice2Of2 ex
+                        }
+
+                    Assert.That(stopped, Is.True, "Apply must reach the stop point.")
+                    fixture.Storage.BeforeWrite <- ignore
+                    fixture.OnStored <- fun _ -> Task.CompletedTask
+                    fixture.OnTerminalStored <- fun () -> Task.CompletedTask
+
+                    let setReferences () =
+                        fixture.Stored
+                        |> Array.filter (fun reference ->
+                            reference.Links
+                            |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet fixture.AppliedSetId))
+
+                    let firstAttempt =
+                        setReferences ()
+                        |> Array.map (fun reference -> reference.ReferenceId)
+                        |> Array.distinct
+
+                    Assert.That(firstAttempt.Length, Is.EqualTo(if stop = "first Reference" then 1 else 3))
+                    Assert.That(fixture.AppliedEvents(), Is.Empty)
+
+                    // Collect every idle activation so the next calls load the PromotionSet and Branch from storage.
+                    let loaded = ConcurrentQueue<GrainId>()
+                    fixture.Storage.BeforeRead <- loaded.Enqueue
+                    do! fixture.CollectIdleActivations()
+
+                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "reactivated"
+                    let! reloaded = set.Get "reactivated"
+                    let! branch = fixture.Branch("reactivated").Get "reactivated"
+                    let! latest = fixture.Branch("latest").GetLatestPromotion "latest"
+                    fixture.Storage.BeforeRead <- ignore
+                    Assert.That(loaded, Does.Contain(fixture.AppliedGrainId), "The PromotionSet must reload from storage.")
+                    Assert.That(loaded, Does.Contain(fixture.BranchGrainId), "The Branch must reload from storage.")
+                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
+                    Assert.That(latest.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
+                    Assert.That(fixture.Queued(), Is.EqualTo([ fixture.AppliedSetId; fixture.OtherSetId ]))
+                    TestContext.Out.WriteLine($"stop={stop} reactivated status={reloaded.Status} references={firstAttempt.Length}")
+
+                    let! retry = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "retry" "apply-reviewer")
+                    TestContext.Out.WriteLine($"stop={stop} retry={serialize retry}")
+
+                    match retry with
+                    | Error error -> Assert.Fail(error.Error)
+                    | Ok _ -> ()
+
+                    let! final = set.Get "final"
+                    let terminal = fixture.AppliedTerminal()
+
+                    let retried =
+                        setReferences ()
+                        |> Array.map (fun reference -> reference.ReferenceId)
+                        |> Array.distinct
+
+                    Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That((fixture.AppliedEvents() |> Seq.exactlyOne).Event, Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId))
+                    Assert.That(retried.Length, Is.EqualTo(3), "A retry reuses each step's Reference ID.")
+                    Assert.That(retried[.. firstAttempt.Length - 1], Is.EqualTo(firstAttempt))
+                    let! after = fixture.Branch("after").Get "after"
+                    let! afterLatest = fixture.Branch("after-latest").GetLatestPromotion "after-latest"
+                    Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                    Assert.That(afterLatest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                    Assert.That(fixture.Queued(), Is.EqualTo([ fixture.OtherSetId ]))
+                    TestContext.Out.WriteLine($"stop={stop} set={fixture.AppliedSetId} terminal={terminal.ReferenceId} reloaded={loaded.Count}")
+                }
+        )
+
     /// Each Branch advance recomputes one set. The others say they are out of date until Apply recomputes them.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.BranchAdvanceRecomputesOnlyTheFirstWaitingSet() =
