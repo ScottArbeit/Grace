@@ -385,6 +385,19 @@ function Get-WebFailureInfo(
     -Hint $hint
 }
 
+# Only DebugLocal can continue to TestAuth when Grace reports no OIDC client configuration.
+function Test-OidcNotConfigured([object] $Failure) {
+  if ($LaunchProfile -ne 'DebugLocal' -or $Failure.StatusCode -ne 400) { return $false }
+  try {
+    $graceError = ConvertFrom-Json -InputObject $Failure.Message -NoEnumerate -ErrorAction Stop
+    return $graceError.Error -is [string] -and
+      $graceError.Error -ceq 'OIDC authentication is not configured. Set grace__auth__oidc__authority, grace__auth__oidc__audience, and grace__auth__oidc__cli_client_id.'
+  } catch {
+    return $false
+  }
+}
+
+# Check OIDC first and require TestAuth before the ordinary launcher requests a PAT.
 function Invoke-AuthProbe(
   [string] $GraceServerUri,
   [string] $BootstrapUserId
@@ -400,9 +413,12 @@ function Invoke-AuthProbe(
     $null = Invoke-WebRequest -Method Get -Uri $oidcConfigUri -TimeoutSec 10
   } catch {
     $failure = Get-WebFailureInfo -ErrorRecord $_ -Stage "auth probe" -GraceServerUri $GraceServerUri -BootstrapUserId $BootstrapUserId
-    Set-LastFailureInfo -FailureInfo $failure
-    $statusSegment = if ($null -eq $failure.StatusCode) { "no-http-status" } else { [string]$failure.StatusCode }
-    throw "Auth probe failed at /authenticate/oidc/config (classification=$($failure.Classification), status=$statusSegment). $($failure.Hint)"
+    if (-not (Test-OidcNotConfigured -Failure $failure)) {
+      Set-LastFailureInfo -FailureInfo $failure
+      $statusSegment = if ($null -eq $failure.StatusCode) { "no-http-status" } else { [string]$failure.StatusCode }
+      throw "Auth probe failed at /authenticate/oidc/config (classification=$($failure.Classification), status=$statusSegment). $($failure.Hint)"
+    }
+    Write-Detail "OIDC is not configured. Checking TestAuth." "Yellow"
   }
 
   Write-Detail "Probe 2/2: GET $authMeUri (x-grace-user-id=$BootstrapUserId)"
