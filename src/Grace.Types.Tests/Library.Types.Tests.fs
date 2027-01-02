@@ -200,15 +200,13 @@ type LibraryTypesTests() =
                 assertOk () (validateChangeShape (renameTo "renamed.txt")))
         )
 
-    /// Confirms hashes, tokens, and paging obey the public wire bounds.
+    /// Confirms hashes and paging obey the public wire bounds.
     [<Test>]
-    member _.``wire scalar bounds reject uppercase hashes oversized tokens and pages``() =
+    member _.``wire scalar bounds reject uppercase hashes and oversized pages``() =
         Assert.Multiple(
             Action(fun () ->
                 Assert.That(isLowercaseHash (String.replicate 64 "a"), Is.True)
                 Assert.That(isLowercaseHash (String.replicate 64 "A"), Is.False)
-                Assert.That(opaqueTokenIsValid (String.replicate 2048 "a"), Is.True)
-                Assert.That(opaqueTokenIsValid (String.replicate 2049 "a"), Is.False)
                 Assert.That(pageSizeIsValid 1, Is.True)
                 Assert.That(pageSizeIsValid 2000, Is.True)
                 Assert.That(pageSizeIsValid 2001, Is.False))

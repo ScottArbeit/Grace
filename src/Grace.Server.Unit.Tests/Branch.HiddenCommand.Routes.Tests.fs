@@ -12,6 +12,7 @@ open Grace.Types.Authorization
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Reminder
 open Grace.Types.Visibility
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
@@ -67,7 +68,7 @@ type BranchHiddenCommandRouteTests() =
     /// The stored history of a private Branch that its creator owns.
     let storedBranch () =
         let metadata = EventMetadata.New "hidden-command-created" creator
-        metadata.Properties[ "basedOnReferenceDto" ] <- Utilities.serialize creationBase
+        metadata.Properties["basedOnReferenceDto"] <- Utilities.serialize creationBase
 
         let created: BranchEvent =
             {
@@ -91,7 +92,7 @@ type BranchHiddenCommandRouteTests() =
         let document =
             StoredGrainDocument<List<BranchEvent>>(
                 (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
-                (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> stored)),
+                (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>>(unbox<string> stored)),
                 (fun () -> List<BranchEvent>())
             )
 
@@ -131,7 +132,7 @@ type BranchHiddenCommandRouteTests() =
                     assignments
                     |> List.choose (fun assignment ->
                         match assignment.Scope with
-                        | Scope.Branch (_, _, _, grantedBranchId) when principals |> List.contains assignment.Principal -> Some grantedBranchId
+                        | Scope.Branch(_, _, _, grantedBranchId) when principals |> List.contains assignment.Principal -> Some grantedBranchId
                         | _ -> None)
                     |> Set.ofList
                     |> Task.FromResult
@@ -152,9 +153,8 @@ type BranchHiddenCommandRouteTests() =
     /// Whether a manifest entry guards a command with BranchWrite or BranchAdmin on the Branch the request names.
     let rec namesBranchCommand security =
         match security with
-        | EndpointAuthorizationManifest.Authorized (operation, EndpointAuthorizationManifest.ResourceKind.Branch) ->
-            operation = Operation.BranchWrite
-            || operation = Operation.BranchAdmin
+        | EndpointAuthorizationManifest.Authorized(operation, EndpointAuthorizationManifest.ResourceKind.Branch) ->
+            operation = Operation.BranchWrite || operation = Operation.BranchAdmin
         | EndpointAuthorizationManifest.AnyOf securities
         | EndpointAuthorizationManifest.AllOf securities -> securities |> List.exists namesBranchCommand
         | _ -> false
@@ -179,10 +179,7 @@ type BranchHiddenCommandRouteTests() =
                 Environment.SetEnvironmentVariable(pubSubSystem, "none")
                 let startup = Application.Startup(ConfigurationBuilder().Build())
 
-                typeof<Application.Startup>
-                    .GetField("endpoints", BindingFlags.Instance ||| BindingFlags.NonPublic)
-                    .GetValue(startup)
-                :?> Routers.Endpoint list
+                typeof<Application.Startup>.GetField("endpoints", BindingFlags.Instance ||| BindingFlags.NonPublic).GetValue(startup) :?> Routers.Endpoint list
             finally
                 Environment.SetEnvironmentVariable(pubSubSystem, previousPubSubSystem)
                 ApplicationContext.setConfiguration previousConfiguration
@@ -203,10 +200,7 @@ type BranchHiddenCommandRouteTests() =
         |> Seq.choose (fun endpoint ->
             match endpoint with
             | :? RouteEndpoint as routeEndpoint when
-                routeEndpoint
-                    .Metadata
-                    .GetMetadata<HttpMethodMetadata>()
-                    .HttpMethods
+                routeEndpoint.Metadata.GetMetadata<HttpMethodMetadata>().HttpMethods
                 |> Seq.contains "POST"
                 ->
                 Some(routeEndpoint.RoutePattern.RawText, routeEndpoint.RequestDelegate)
@@ -244,24 +238,16 @@ type BranchHiddenCommandRouteTests() =
         let context = DefaultHttpContext()
         context.RequestServices <- services
 
-        context.User <-
-            ClaimsPrincipal(
-                ClaimsIdentity(
-                    [
-                        Claim(PrincipalMapper.GraceUserIdClaim, userId)
-                    ],
-                    "test"
-                )
-            )
+        context.User <- ClaimsPrincipal(ClaimsIdentity([ Claim(PrincipalMapper.GraceUserIdClaim, userId) ], "test"))
 
         context.Request.Method <- "POST"
         context.Request.Path <- PathString route
         context.Request.ContentType <- "application/json"
         context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
         context.Response.Body <- new MemoryStream()
-        context.Items[ Constants.CorrelationId ] <- correlationId
+        context.Items[Constants.CorrelationId] <- correlationId
 
-        context.Items[ nameof GraceIds ] <-
+        context.Items[nameof GraceIds] <-
             { GraceIds.Default with
                 OwnerId = ownerId
                 OwnerIdString = string ownerId
@@ -279,6 +265,166 @@ type BranchHiddenCommandRouteTests() =
 
         context
 
+    /// Send JSON through the registered BranchRead guard, Reference audience check and a real, read-only Reminder actor.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SwitchProtectionUsesStoredDeadlineOnlyForVisibleReference() =
+        task {
+            let created = SystemClock.Instance.GetCurrentInstant() - Duration.FromHours(2)
+
+            let latest =
+                { creationBase with
+                    BranchId = branchId
+                    ReferenceType = ReferenceType.Save
+                    CreatedAt = created
+                    UpdatedAt = Some created
+                    CreatorUserId = Some(UserId creator)
+                    Visibility = ResourceVisibility.Private
+                    Ownership = ResourceOwnership.ContributorOwned
+                }
+
+            let branch =
+                { BranchDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    Visibility = ResourceVisibility.Public
+                    SaveEnabled = true
+                    LatestReference = latest
+                    LatestSave = latest
+                    ShouldRecomputeLatestReferences = false
+                }
+
+            let reminderId = Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId latest.ReferenceId
+
+            let reminder =
+                { ReminderDto.Default with
+                    OwnerId = ownerId
+                    OrganizationId = organizationId
+                    RepositoryId = repositoryId
+                    ReminderId = reminderId
+                    ActorName = "ReferenceActor"
+                    ActorId = $"referenceactor/{latest.ReferenceId:N}"
+                    ReminderType = ReminderTypes.PhysicalDeletion
+                    ReminderTime = created + Duration.FromDays(7)
+                    CreatedAt = created
+                    State =
+                        ReminderState.ReferencePhysicalDeletion
+                            {
+                                RepositoryId = repositoryId
+                                BranchId = branchId
+                                DirectoryVersionId = latest.DirectoryId
+                                Sha256Hash = latest.Sha256Hash
+                                Blake3Hash = latest.Blake3Hash
+                                DeleteReason = "automatic Save expiry"
+                                CorrelationId = "switch-expiry"
+                            }
+                }
+
+            let document =
+                StoredGrainDocument<ReminderWrapper>(
+                    (fun state -> box state.Reminder),
+                    (fun stored -> ReminderWrapper(Reminder = unbox stored)),
+                    (fun () -> ReminderWrapper())
+                )
+
+            document.Document <- Some(box reminder)
+            let mutable currentDays = 7.0f
+            let mutable reads = 0
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grain key ->
+                    let id = unbox<Guid> key
+
+                    if grain = typeof<Grace.Actors.Interfaces.IBranchActor> && id = branchId then
+                        box (
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor>(fun methodInfo _ ->
+                                if methodInfo.Name <> "Get" then
+                                    failwith methodInfo.Name
+
+                                box (Task.FromResult branch))
+                        )
+                    elif grain = typeof<Grace.Actors.Interfaces.IRepositoryActor> && id = repositoryId then
+                        reads <- reads + 1
+
+                        let repository =
+                            { Grace.Types.Repository.RepositoryDto.Default with
+                                OwnerId = ownerId
+                                OrganizationId = organizationId
+                                RepositoryId = repositoryId
+                                SaveDays = currentDays
+                            }
+
+                        box (
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor>(fun methodInfo _ ->
+                                if methodInfo.Name <> "Get" then
+                                    failwith methodInfo.Name
+
+                                box (Task.FromResult repository))
+                        )
+                    elif grain = typeof<Grace.Actors.Interfaces.IReminderActor> && id = reminderId then
+                        reads <- reads + 1
+                        box (Grace.Actors.Reminder.ReminderActor(document.Activate()))
+                    else
+                        failwith $"Unexpected grain {grain.Name}/{id}")
+
+            let previousLoggerFactory = ApplicationContext.loggerFactory
+            ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            use services = buildServices ()
+                            let path = "/branch/get"
+                            let handler = registeredHandlers services |> Map.find path |> List.exactlyOne
+
+                            /// A missing flag must leave both the response property and the extra actor reads absent.
+                            let request user optIn (expected: bool) (expectedReads: int) =
+                                task {
+                                    reads <- 0
+                                    let context = createContext services user path "switch-expiry"
+                                    let flag = if optIn then ""","IncludeSwitchSaveProtection":true""" else ""
+
+                                    let body =
+                                        $"""{{"OwnerId":"{ownerId}","OrganizationId":"{organizationId}","RepositoryId":"{repositoryId}","BranchId":"{branchId}"{flag}}}"""
+
+                                    context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
+
+                                    let! answer =
+                                        EntityNotFoundAnswers.run
+                                            (fun _ ctx ->
+                                                task {
+                                                    do! handler.Invoke ctx
+                                                    return Some ctx
+                                                })
+                                            context
+
+                                    Assert.That(answer.Status, Is.EqualTo 200, answer.Body)
+                                    let result = Utilities.deserialize<GraceReturnValue<BranchDto>> answer.Body
+                                    let property = "SwitchSaveProtectedReferenceId"
+                                    Assert.That(result.Properties.ContainsKey property, Is.EqualTo expected, answer.Body)
+
+                                    if expected then
+                                        Assert.That(string result.Properties[property], Is.EqualTo(string latest.ReferenceId))
+
+                                    Assert.That(reads, Is.EqualTo expectedReads)
+                                    Assert.That(document.Writes, Is.Zero)
+                                }
+
+                            do! request creator false false 0
+                            do! request outsider true false 0
+                            do! request creator true true 2
+                            currentDays <- 14.0f
+                            do! request creator true false 2
+                            currentDays <- 1.0f
+                            do! request creator true true 2
+                        }
+                        :> Task)
+            finally
+                ApplicationContext.loggerFactory <- previousLoggerFactory
+        }
+
     /// Every registered Branch command answers a Repository contributor who can't see a private Branch exactly as it answers
     /// a missing Branch, reaches no other grain, and leaves the Branch's stored history unchanged. The creator then sends the
     /// same requests: each settings command stores one event, and each command that needs more input fails its own
@@ -292,7 +438,7 @@ type BranchHiddenCommandRouteTests() =
             let requestedGrains = List<string>()
 
             let reference =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor>(fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult creationBase)
                     | name -> failwith $"Unexpected Reference call {name}.")
@@ -303,8 +449,10 @@ type BranchHiddenCommandRouteTests() =
 
                     if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
                         grains[unbox<Guid> key]
-                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor>
-                         && unbox<Guid> key = creationBase.ReferenceId then
+                    elif
+                        grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor>
+                        && unbox<Guid> key = creationBase.ReferenceId
+                    then
                         box reference
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
@@ -331,9 +479,7 @@ type BranchHiddenCommandRouteTests() =
                             grains[branchId] <- box grain
 
                             // Activation's own reads are done here, so the refusals below show only what they read.
-                            let! _ =
-                                (grain :> Grace.Actors.Interfaces.IBranchActor)
-                                    .Get "hidden-command-activation"
+                            let! _ = (grain :> Grace.Actors.Interfaces.IBranchActor).Get "hidden-command-activation"
 
                             use services = buildServices ()
                             let handlers = registeredHandlers services
@@ -371,7 +517,7 @@ type BranchHiddenCommandRouteTests() =
                                         (createContext services outsider route correlationId)
 
                                 Assert.Multiple(
-                                    Action (fun () ->
+                                    Action(fun () ->
                                         Assert.That(hidden.Status, Is.EqualTo 404, $"{route}: {hidden.Body}")
                                         Assert.That(hidden, Is.EqualTo missing, route)
                                         Assert.That(grainsReached, Is.EqualTo [| $"IBranchActor/{branchId}" |], route)
@@ -381,19 +527,20 @@ type BranchHiddenCommandRouteTests() =
                             Assert.That(document.Writes, Is.Zero, "No refused command writes the Branch's stored history.")
 
                             let settingsRoutes =
-                                set [ "/branch/enableAssign"
-                                      "/branch/enableAutoRebase"
-                                      "/branch/enableCheckpoint"
-                                      "/branch/enableCommit"
-                                      "/branch/enableExternal"
-                                      "/branch/enablePromotion"
-                                      "/branch/enableSave"
-                                      "/branch/enableTag"
-                                      "/branch/setPromotionMode" ]
+                                set
+                                    [
+                                        "/branch/enableAssign"
+                                        "/branch/enableAutoRebase"
+                                        "/branch/enableCheckpoint"
+                                        "/branch/enableCommit"
+                                        "/branch/enableExternal"
+                                        "/branch/enablePromotion"
+                                        "/branch/enableSave"
+                                        "/branch/enableTag"
+                                        "/branch/setPromotionMode"
+                                    ]
 
-                            for route in
-                                commandRoutes
-                                |> List.filter (fun route -> route <> "/branch/delete") do
+                            for route in commandRoutes |> List.filter (fun route -> route <> "/branch/delete") do
                                 let writesBefore = document.Writes
                                 let! answer = send creator route $"creator{route}"
 

@@ -578,6 +578,115 @@ module PromotionSetCommandTests =
             Console.SetOut original
             setAnsiConsoleOutput original
 
+    /// A reviewer must be able to distinguish an unrepresentable character from a literal question mark.
+    [<Test>]
+    let ``proposal preview escapes only text the console cannot display safely`` () =
+        let text = "λ\r\n?"
+        let label, preview = PromotionSetCommand.proposalPreview Text.Encoding.ASCII text
+        Assert.That(label, Does.Contain "JSON")
+        Assert.That(JsonSerializer.Deserialize<string>(preview), Is.EqualTo text)
+        Assert.That(preview |> Seq.forall Char.IsAscii, Is.True)
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.UTF8 text, Is.EqualTo(("Proposed text:", text)))
+        Assert.That(PromotionSetCommand.proposalPreview Text.Encoding.ASCII "?", Is.EqualTo(("Proposed text:", "?")))
+
+    /// Single-path inspection shows the saved proposal without interpreting file text as markup.
+    [<Test>]
+    let ``conflicts show distinguishes text empty file deletion and missing proposal`` () =
+        let id = Guid.NewGuid()
+        let dto = { PromotionSetDto.Default with PromotionSetId = id; Status = PromotionSetStatus.Blocked }
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds
+                    [|
+                        "promotion-set"
+                        "conflicts"
+                        "show"
+                        "--promotion-set"
+                        string id
+                        "--path"
+                        "a"
+                    |]
+            )
+
+        for proposal, expected in
+            [
+                Some(ConflictProposal.Text "[green]reviewed"), "[green]reviewed"
+                Some(ConflictProposal.Text ""), "keep an empty file"
+                Some ConflictProposal.Delete, "delete this file"
+                Option.None, "No saved proposal"
+            ] do
+            let read _ _ (request: ConflictInspectionRequest) =
+                Assert.That(request.Path, Is.EqualTo "a")
+
+                let outcome =
+                    {
+                        ModelResolution = "reason"
+                        Confidence = 0.1
+                        Accepted = Option.None
+                        Proposal = System.Text.Json.Serialization.Skippable.ofOption proposal
+                    }
+
+                let analysis =
+                    { FilePath = "a"; OriginalHunks = []; ProposedResolution = Some outcome; ResolutionMethod = ConflictResolutionMethod.ModelSuggested }
+
+                let entry =
+                    {
+                        RelativePath = "a"
+                        Kind = "modify/modify"
+                        IsBinary = Some false
+                        BaseSha256 = Option.None
+                        AccumulatedPath = Option.None
+                        IncomingPath = Option.None
+                        AccumulatedSha256 = Option.None
+                        IncomingSha256 = Option.None
+                        Proposed = Some proposal.IsSome
+                        Accepted = Option.None
+                        Analysis = Some analysis
+                    }
+
+                let page =
+                    {
+                        PromotionSetId = id
+                        StepId = Guid.NewGuid()
+                        Order = 1
+                        BlockedCorrelationId = "blocked"
+                        Reason = "review"
+                        ReportStatus = "Available"
+                        TotalCount = 1
+                        AvailableCount = 1
+                        ReturnedCount = 1
+                        Complete = true
+                        NextOffset = Option.None
+                        Recovery = Option.None
+                        Entries = [ entry ]
+                    }
+
+                Task.FromResult(
+                    Ok(
+                        (GraceReturnValue.Create dto "corr")
+                            .enhance("ConflictInspection", JsonSerializer.SerializeToElement(page, Grace.Shared.Constants.JsonSerializerOptions))
+                    )
+                )
+
+            use writer = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut writer
+                setAnsiConsoleOutput writer
+
+                let code =
+                    PromotionSetCommand.showConflictsWith read (fun _ _ -> failwith "unexpected Artifact lookup") parsed
+                    |> Async.AwaitTask
+                    |> Async.RunSynchronously
+
+                Assert.That(code, Is.Zero)
+                Assert.That(writer.ToString(), Does.Contain expected)
+            finally
+                Console.SetOut original
+                setAnsiConsoleOutput original
+
     /// Builds a step with the supplied conflict state.
     let private step order conflictStatus artifactId =
         {

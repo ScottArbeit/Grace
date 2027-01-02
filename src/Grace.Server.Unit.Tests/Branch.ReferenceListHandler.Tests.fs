@@ -829,37 +829,92 @@ module BranchReferenceListHandlerChild =
                         else
                             Array.append publicRows hiddenRows
 
-                    let queriesAnswered = ref 0
+                    // Use the same nodes for the stored event queries and the recursive actor listings.
+                    let nodes =
+                        (factory :?> FixedBranchGrainFactory).Roots.Values
+                        |> Seq.map (fun actor -> actor :?> BranchHashReadProxy)
 
-                    // Like Cosmos, answer a query that names a root hash prefix or a root DirectoryVersion with the References
-                    // that have it, and a query that names neither with every Reference on the Branch.
                     fun (queryDefinition: QueryDefinition) ->
-                        let valuesOf parameterName =
+                        let parameters =
                             queryDefinition.GetQueryParameters()
-                            |> Seq.choose (fun struct (name, value) -> if name = parameterName then Some $"{value}" else None)
+                            |> Seq.map (fun struct (name, value) -> name, string value)
+                            |> Map.ofSeq
+
+                        /// Collect the numbered parameters of a batched lookup.
+                        let batch (prefix: string) =
+                            parameters
+                            |> Map.toSeq
+                            |> Seq.choose (fun (name, value) ->
+                                if
+                                    name.StartsWith(prefix, StringComparison.Ordinal)
+                                    && (Int32.TryParse(name.Substring(prefix.Length)) |> fst)
+                                then
+                                    Some value
+                                else
+                                    None)
+                            |> Set.ofSeq
+
+                        let children = batch "@child"
+
+                        match parameters.TryFind "@hashPrefix" with
+                        | Some prefix ->
+                            let byBlake3 = queryDefinition.QueryText.Contains(".Blake3Hash", StringComparison.Ordinal)
+
+                            nodes
+                            |> Seq.choose (fun actor ->
+                                let node = actor.Root.DirectoryVersion
+                                let hash = if byBlake3 then node.Blake3Hash else node.Sha256Hash
+
+                                if hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) then
+                                    let created: DirectoryVersion.DirectoryVersionEvent =
+                                        {
+                                            Event = DirectoryVersion.DirectoryVersionEventType.Created node
+                                            Metadata = EventMetadata.New "recursive-size" "test"
+                                        }
+
+                                    Some(box (DirectoryVersionEventValue(State = [| created |])))
+                                else
+                                    None)
                             |> Seq.toArray
+                            |> List.singleton
+                        | None when not children.IsEmpty ->
+                            nodes
+                            |> Seq.choose (fun actor ->
+                                match actor.Nested with
+                                | Some child when children.Contains(string child.DirectoryVersion.DirectoryVersionId) ->
+                                    Some(box (string actor.Root.DirectoryVersion.DirectoryVersionId))
+                                | _ -> None)
+                            |> Seq.toArray
+                            |> List.singleton
+                        | None ->
+                            let roots = batch "@directory"
+                            let owner = parameters.TryFind "@directoryVersionId"
 
-                        let hashPrefixes = Array.append (valuesOf "@sha256Hash") (valuesOf "@blake3Hash")
-                        let rootIds = valuesOf "@directoryVersionId"
+                            let prefixes =
+                                [ "@sha256Hash"; "@blake3Hash" ]
+                                |> List.choose (fun name -> parameters.TryFind name)
 
-                        let isStored id =
-                            match evaluation with
-                            | EveryReferenceExpires -> queriesAnswered.Value = 0
-                            | OlderOwnerExpires -> queriesAnswered.Value = 0 || id <> olderOwningRoot
-                            | NewerOwnerExpires -> queriesAnswered.Value = 0 || id <> newerOwningRoot
-                            | _ -> true
+                            /// Expire References only when the handler rechecks ownership after reading the trees.
+                            let isStored id =
+                                match owner, evaluation with
+                                | Some _, EveryReferenceExpires -> false
+                                | Some _, OlderOwnerExpires -> id <> olderOwningRoot
+                                | Some _, NewerOwnerExpires -> id <> newerOwningRoot
+                                | _ -> true
 
-                        let answered =
                             rows
-                            |> Array.filter (fun (id: Guid, hash: string, _) ->
-                                isStored id
-                                && hashPrefixes
-                                   |> Array.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                                && rootIds |> Array.forall (fun rootId -> rootId = $"{id}"))
-                            |> Array.map (fun (_, _, row) -> row)
-
-                        queriesAnswered.Value <- queriesAnswered.Value + 1
-                        [ answered ]
+                            |> Array.choose (fun (id: Guid, hash: string, row) ->
+                                if
+                                    isStored id
+                                    && (roots.IsEmpty || roots.Contains(string id))
+                                    && (owner |> Option.forall ((=) (string id)))
+                                    && (prefixes
+                                        |> List.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                                then
+                                    Some row
+                                else
+                                    None)
+                            |> List.singleton
                 | "/branch/getTags" when selector <> String.Empty ->
                     // The newest duplicate is private. The visible match is on the continuation page.
                     let tag = storedRowWith ReferenceType.Tag "Release-Blue"
@@ -1373,6 +1428,19 @@ type BranchReferenceListHandlerTests() =
         Assert.That(hiddenStatus, Is.EqualTo expectedStatus, hiddenBody)
         Assert.That(missingStatus, Is.EqualTo expectedStatus, missingBody)
         Assert.That(hiddenBody, Is.EqualTo missingBody)
+
+    /// A hidden match cannot contribute a size or make the only visible match ambiguous.
+    [<Test>]
+    member _.RecursiveSizeUsesVisibleMatches() =
+        let lookup = hashLookup "/branch/getRecursiveSize" BranchReferenceListHandlerChild.DecidedChecks
+        let status, body = lookup BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Does.Contain "4096")
+        let hiddenStatus, hidden = lookup BranchReferenceListHandlerChild.HiddenPrefix
+        let missingStatus, missing = lookup BranchReferenceListHandlerChild.MissingPrefix
+        Assert.That(hiddenStatus, Is.EqualTo 200, hidden)
+        Assert.That(missingStatus, Is.EqualTo 200, missing)
+        Assert.That(hidden, Is.EqualTo missing)
 
     /// A hidden Reference on the Branch whose root shares the prefix neither answers nor makes the prefix ambiguous.
     [<TestCase("/branch/getVersion")>]

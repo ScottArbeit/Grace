@@ -129,8 +129,6 @@ resource database 'Microsoft.Sql/servers/databases@2025-01-01' = {
   )
 }
 
-output databaseName string = database.name
-output fullyQualifiedDomainName string = sqlServer.properties.fullyQualifiedDomainName
 var connection = 'Server=tcp:${sqlServer.properties.fullyQualifiedDomainName},1433;Initial Catalog=${database.name};Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;'
 output connectionPrefix string = connection
 output entraConnectionString string = '${connection}Authentication=Active Directory Default;'

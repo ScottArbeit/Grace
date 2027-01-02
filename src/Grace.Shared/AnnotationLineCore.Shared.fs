@@ -203,39 +203,6 @@ module AnnotationLineCore =
         boundary.SourceRows
         |> Array.map (fun source -> appendSourceRow rows source.Path source.SourceReferenceId (lineRange source.LineNumber source.LineNumber))
 
-    /// Coalesces per-line attribution states into contiguous target-line segments.
-    let private segmentStates requestedLineRange states =
-        let expectedLineCount = requestedLineRange.EndLine - requestedLineRange.StartLine + 1
-
-        if expectedLineCount <> Array.length states then
-            invalidArg (nameof states) "States must cover every requested line exactly once."
-
-        if expectedLineCount = 0 then
-            Array.empty
-        else
-            let segments = ResizeArray<int * int * AnnotationLineState>()
-            let mutable segmentStart = requestedLineRange.StartLine
-            let mutable segmentState = states[0]
-            let mutable previousLine = requestedLineRange.StartLine
-            let mutable previousState = states[0]
-
-            for offset in 1 .. states.Length - 1 do
-                let currentLine = requestedLineRange.StartLine + offset
-                let currentState = states[offset]
-
-                if canAppend previousState currentState previousLine currentLine then
-                    previousLine <- currentLine
-                    previousState <- currentState
-                else
-                    segments.Add(segmentStart, previousLine, segmentState)
-                    segmentStart <- currentLine
-                    segmentState <- currentState
-                    previousLine <- currentLine
-                    previousState <- currentState
-
-            segments.Add(segmentStart, previousLine, segmentState)
-            segments.ToArray()
-
     /// Builds components from segments.
     let private buildComponentsFromSegments lines segments =
         let sourceRows = ResizeArray<AnnotationSourceRow>()
@@ -264,12 +231,6 @@ module AnnotationLineCore =
                 spans.Add({ SpanId = spanId (spans.Count + 1); BoundaryId = id; LineRange = lineRange segmentStart segmentEnd; SourceRowIds = rowIds })
 
         { Lines = lines; Boundaries = boundaries.ToArray(); Spans = spans.ToArray(); SourceRows = sourceRows.ToArray() }
-
-    /// Builds components.
-    let buildComponents requestedLineRange lines states =
-        let segments = segmentStates requestedLineRange states
-
-        buildComponentsFromSegments lines segments
 
     let private missingTargetLine = { BoundaryKind = "TargetLineMissing"; SourceRows = Array.empty }
 
