@@ -727,6 +727,7 @@ module Application =
 
         let activeAgentSessionsByAgentKey = ConcurrentDictionary<string, AgentSessionInfo>()
         let activeAgentSessionsBySessionId = ConcurrentDictionary<string, string>()
+        let agentSessionStartGate = obj ()
         let agentSessionOperationCache = ConcurrentDictionary<string, AgentSessionOperationResult>()
         let bootstrappedAgentKeys = ConcurrentDictionary<string, byte>()
 
@@ -843,11 +844,8 @@ module Application =
             | true, session when session.LifecycleState = AgentSessionLifecycleState.Active -> Some(agentKey, session)
             | _ -> Option.None
 
-        /// Attempts to remove session by agent key and returns an option or result instead of throwing.
-        let tryRemoveSessionByAgentKey (agentKey: string) =
-            let mutable removedSession = AgentSessionInfo.Default
-
-            activeAgentSessionsByAgentKey.TryRemove(agentKey, &removedSession) |> ignore
+        /// A delayed stop must not remove a newer session for the same agent.
+        let tryRemoveSession (agentKey: string) (session: AgentSessionInfo) = activeAgentSessionsByAgentKey.TryRemove(KeyValuePair(agentKey, session))
 
         /// Attempts to remove session lookup and returns an option or result instead of throwing.
         let tryRemoveSessionLookup (sessionId: string) =
@@ -861,7 +859,10 @@ module Application =
 
             if String.IsNullOrWhiteSpace sessionId |> not then
                 match activeAgentSessionsBySessionId.TryGetValue(sessionId) with
-                | true, agentKey when agentKey.StartsWith(repositoryPrefix, StringComparison.OrdinalIgnoreCase) -> tryGetActiveSessionByAgentKey agentKey
+                | true, agentKey when agentKey.StartsWith(repositoryPrefix, StringComparison.OrdinalIgnoreCase) ->
+                    // A replacement may have started since the session ID lookup.
+                    tryGetActiveSessionByAgentKey agentKey
+                    |> Option.filter (fun (_, session) -> session.SessionId = sessionId)
                 | _ -> Option.None
             elif String.IsNullOrWhiteSpace agentId |> not then
                 let agentKey = toAgentKey repositoryId agentId
@@ -910,70 +911,74 @@ module Application =
                             let operationId = normalizeOperationId parameters.OperationId "start" correlationId
                             let replayKey = toReplayKey repositoryId parameters.AgentId operationId
 
-                            match agentSessionOperationCache.TryGetValue(replayKey) with
-                            | true, replayResult ->
-                                let replay = { replayResult with WasIdempotentReplay = true }
+                            let agentKey = toAgentKey repositoryId parameters.AgentId
 
-                                return! context |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
-                            | _ ->
-                                let agentKey = toAgentKey repositoryId parameters.AgentId
-                                let source = normalizeSessionSource parameters.Source
+                            /// Commit both indexes and the replay result together before another start can observe them.
+                            let decideStart () =
+                                match agentSessionOperationCache.TryGetValue(replayKey) with
+                                | true, replayResult ->
+                                    let replay = { replayResult with WasIdempotentReplay = true }
 
-                                match tryGetActiveSessionByAgentKey agentKey with
-                                | Some(_, existingSession) ->
-                                    if existingSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase) then
-                                        let replayResult =
-                                            createOperationResult existingSession "Work session is already active for this work item." operationId true
+                                    Ok replay
+                                | _ ->
+                                    let source = normalizeSessionSource parameters.Source
 
-                                        agentSessionOperationCache[replayKey] <- replayResult
+                                    match tryGetActiveSessionByAgentKey agentKey with
+                                    | Some(_, existingSession) ->
+                                        if existingSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase) then
+                                            let replayResult =
+                                                createOperationResult existingSession "Work session is already active for this work item." operationId true
 
-                                        return!
-                                            context
-                                            |> Services.result200Ok (GraceReturnValue.Create replayResult correlationId)
-                                    else
-                                        let graceError =
-                                            GraceError.Create
-                                                ($"An active session already exists for work item '{existingSession.WorkItemIdOrNumber}'. Stop it before starting another.")
-                                                correlationId
+                                            agentSessionOperationCache[replayKey] <- replayResult
 
-                                        return! context |> Services.result400BadRequest graceError
-                                | None ->
-                                    let now = getCurrentInstant ()
+                                            Ok replayResult
+                                        else
+                                            let graceError =
+                                                GraceError.Create
+                                                    ($"An active session already exists for work item '{existingSession.WorkItemIdOrNumber}'. Stop it before starting another.")
+                                                    correlationId
 
-                                    let newSession =
-                                        { AgentSessionInfo.Default with
-                                            SessionId =
-                                                (if String.IsNullOrWhiteSpace parameters.OperationId then
-                                                     Guid.NewGuid().ToString("N")
-                                                 else
-                                                     parameters.OperationId.Trim())
-                                            AgentId = parameters.AgentId
-                                            AgentDisplayName = parameters.AgentDisplayName
-                                            WorkItemIdOrNumber = parameters.WorkItemIdOrNumber
-                                            PromotionSetId = parameters.PromotionSetId
-                                            Source = source
-                                            LifecycleState = AgentSessionLifecycleState.Active
-                                            StartedAt = Some now
-                                            LastUpdatedAt = Some now
-                                        }
+                                            Error graceError
+                                    | None ->
+                                        let now = getCurrentInstant ()
 
-                                    activeAgentSessionsByAgentKey[agentKey] <- newSession
-                                    activeAgentSessionsBySessionId[newSession.SessionId] <- agentKey
+                                        let newSession =
+                                            { AgentSessionInfo.Default with
+                                                // Operation IDs are scoped to a Repository and agent. The session lookup spans all agents.
+                                                SessionId = Guid.NewGuid().ToString("N")
+                                                AgentId = parameters.AgentId
+                                                AgentDisplayName = parameters.AgentDisplayName
+                                                WorkItemIdOrNumber = parameters.WorkItemIdOrNumber
+                                                PromotionSetId = parameters.PromotionSetId
+                                                Source = source
+                                                LifecycleState = AgentSessionLifecycleState.Active
+                                                StartedAt = Some now
+                                                LastUpdatedAt = Some now
+                                            }
 
-                                    let operationResult = createOperationResult newSession "Agent work session started." operationId false
+                                        activeAgentSessionsByAgentKey[agentKey] <- newSession
+                                        activeAgentSessionsBySessionId[newSession.SessionId] <- agentKey
 
-                                    agentSessionOperationCache[replayKey] <- operationResult
+                                        let operationResult = createOperationResult newSession "Agent work session started." operationId false
 
-                                    let metadata = buildAgentSessionMetadata context repositoryId (parameters :> Common.AgentSessionParameters) newSession
+                                        agentSessionOperationCache[replayKey] <- operationResult
+                                        Ok operationResult
+
+                            match lock agentSessionStartGate decideStart with
+                            | Error error -> return! context |> Services.result400BadRequest error
+                            | Ok operationResult ->
+                                if not operationResult.WasIdempotentReplay then
+                                    let metadata =
+                                        buildAgentSessionMetadata context repositoryId (parameters :> Common.AgentSessionParameters) operationResult.Session
 
                                     do! emitAgentSessionEvent context AutomationEventType.AgentWorkStarted metadata operationResult
 
                                     if bootstrappedAgentKeys.TryAdd(agentKey, 0uy) then
                                         do! emitAgentSessionEvent context AutomationEventType.AgentBootstrapped metadata operationResult
 
-                                    return!
-                                        context
-                                        |> Services.result200Ok (GraceReturnValue.Create operationResult correlationId)
+                                return!
+                                    context
+                                    |> Services.result200Ok (GraceReturnValue.Create operationResult correlationId)
                 }
 
         /// Handles the Grace Server stop agent session request.
@@ -1015,50 +1020,43 @@ module Application =
                             return! context |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
                         | _ ->
                             match tryResolveActiveSession repositoryId parameters.AgentId parameters.SessionId parameters.WorkItemIdOrNumber with
-                            | Some(agentKey, activeSession) ->
-                                if
-                                    String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber |> not
-                                    && not
-                                       <| activeSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase)
-                                then
-                                    return!
-                                        context
-                                        |> Services.result400BadRequest (
-                                            GraceError.Create
-                                                ($"Active session targets work item '{activeSession.WorkItemIdOrNumber}', but stop requested '{parameters.WorkItemIdOrNumber}'.")
-                                                correlationId
-                                        )
-                                else
-                                    let now = getCurrentInstant ()
+                            | Some(_, activeSession) when
+                                not (String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber)
+                                && not (activeSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase))
+                                ->
+                                return!
+                                    context
+                                    |> Services.result400BadRequest (
+                                        GraceError.Create
+                                            ($"Active session targets work item '{activeSession.WorkItemIdOrNumber}', but stop requested '{parameters.WorkItemIdOrNumber}'.")
+                                            correlationId
+                                    )
+                            | Some(agentKey, activeSession) when tryRemoveSession agentKey activeSession ->
+                                let now = getCurrentInstant ()
 
-                                    let stoppedSession =
-                                        { activeSession with
-                                            LifecycleState = AgentSessionLifecycleState.Stopped
-                                            LastUpdatedAt = Some now
-                                            StoppedAt = Some now
-                                        }
+                                let stoppedSession =
+                                    { activeSession with LifecycleState = AgentSessionLifecycleState.Stopped; LastUpdatedAt = Some now; StoppedAt = Some now }
 
-                                    tryRemoveSessionByAgentKey agentKey
-                                    tryRemoveSessionLookup activeSession.SessionId
+                                tryRemoveSessionLookup activeSession.SessionId
 
-                                    let stopMessage =
-                                        if String.IsNullOrWhiteSpace parameters.StopReason then
-                                            "Agent work session stopped."
-                                        else
-                                            $"Agent work session stopped: {parameters.StopReason}"
+                                let stopMessage =
+                                    if String.IsNullOrWhiteSpace parameters.StopReason then
+                                        "Agent work session stopped."
+                                    else
+                                        $"Agent work session stopped: {parameters.StopReason}"
 
-                                    let operationResult = createOperationResult stoppedSession stopMessage operationId false
+                                let operationResult = createOperationResult stoppedSession stopMessage operationId false
 
-                                    agentSessionOperationCache[replayKey] <- operationResult
+                                agentSessionOperationCache[replayKey] <- operationResult
 
-                                    let metadata = buildAgentSessionMetadata context repositoryId (parameters :> Common.AgentSessionParameters) stoppedSession
+                                let metadata = buildAgentSessionMetadata context repositoryId (parameters :> Common.AgentSessionParameters) stoppedSession
 
-                                    do! emitAgentSessionEvent context AutomationEventType.AgentWorkStopped metadata operationResult
+                                do! emitAgentSessionEvent context AutomationEventType.AgentWorkStopped metadata operationResult
 
-                                    return!
-                                        context
-                                        |> Services.result200Ok (GraceReturnValue.Create operationResult correlationId)
-                            | None ->
+                                return!
+                                    context
+                                    |> Services.result200Ok (GraceReturnValue.Create operationResult correlationId)
+                            | _ ->
                                 let now = getCurrentInstant ()
 
                                 let inactiveSession =
@@ -1076,11 +1074,10 @@ module Application =
                                 let operationResult =
                                     createOperationResult inactiveSession "No active session matched this request. Nothing to stop." operationId true
 
-                                agentSessionOperationCache[replayKey] <- operationResult
-
-                                return!
-                                    context
-                                    |> Services.result200Ok (GraceReturnValue.Create operationResult correlationId)
+                                // A concurrent stop may already have recorded the successful result for this operation.
+                                let recorded = agentSessionOperationCache.GetOrAdd(replayKey, operationResult)
+                                let replay = { recorded with WasIdempotentReplay = true }
+                                return! context |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
                 }
 
         /// Handles the Grace Server get agent session status request.
