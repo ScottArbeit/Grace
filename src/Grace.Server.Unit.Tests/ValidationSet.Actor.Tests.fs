@@ -79,6 +79,10 @@ module ValidationSetActorChild =
     [<Literal>]
     let Positive = "positive-routes"
 
+    /// Exercise the same registered routes with a visible Repository and no granted operation.
+    [<Literal>]
+    let NoGrant = "visible-without-grant"
+
     /// Update as the first command, then Create.
     [<Literal>]
     let UpdateBeforeCreate = "update-before-create"
@@ -235,7 +239,10 @@ module ValidationSetActorChild =
             let outcomes =
                 match scenario with
                 | Positive ->
-                    (ValidationSetPositive.run ()).GetAwaiter().GetResult()
+                    (ValidationSetPositive.run false).GetAwaiter().GetResult()
+                    [||]
+                | NoGrant ->
+                    (ValidationSetPositive.run true).GetAwaiter().GetResult()
                     [||]
                 | Lifecycle ->
                     (readLifecycleAsync ()).GetAwaiter().GetResult()
@@ -313,6 +320,10 @@ type ValidationSetActorTests() =
     /// Verify the approved positive grants through the SDK and registered routes.
     [<Test>]
     member _.ValidationSetPositiveRoutes() = runChild ValidationSetActorChild.Positive |> ignore
+
+    /// A visible Repository without the requested grant must return 403 before reaching the actor.
+    [<Test>]
+    member _.ValidationSetVisibleWithoutGrant() = runChild ValidationSetActorChild.NoGrant |> ignore
 
     /// The actor refuses Update and DeleteLogical before Create, holds and writes nothing, and still accepts Create.
     [<TestCase(ValidationSetActorChild.UpdateBeforeCreate)>]
