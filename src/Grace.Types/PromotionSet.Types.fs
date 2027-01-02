@@ -675,17 +675,18 @@ module PromotionSetConflictModel =
                 @"\bmessages resulted in ([\d,]+) tokens\b"
                 @"\b([\d,]+) (?:of text input|of input|tokens in (?:the )?(?:messages|prompt|input))\b"
             ]
-            |> List.exists (fun pattern ->
+            |> List.tryPick (fun pattern ->
                 let parsed, input = readCount pattern
-                parsed && input > limit)
-        | _ -> false
+                if parsed then Some(input > limit) else Option.None)
+        | _ -> Option.None
 
     /// Recognize explicit input refusals only. Status, rate limits and output limits are not evidence of oversized input.
     let isModelInputTooLong (message: string) =
         not (String.IsNullOrWhiteSpace message)
         && not (message.Contains("per minute", StringComparison.OrdinalIgnoreCase))
         && (inputExceedsContext message
-            || ([
+            |> Option.defaultWith (fun () ->
+                [
                     @"\b(?:input|prompt)(?: text| length)? (?:is )?too long\b"
                     @"\b(?:input|prompt|messages)(?: length)? exceed(?:s|ed)? (?:the )?(?:model's )?(?:maximum |max )?(?:context length|context window|input length|token limit|length limit)\b"
                     @"\bcontext (?:length|window) (?:has been |is )?exceeded\b"
@@ -714,7 +715,9 @@ module PromotionSetConflictModel =
 
                 match text "param" error with
                 | "input"
-                | "messages" when kind = "context_length_exceeded" || kind = "string_too_long" -> true
+                | "messages" when kind = "context_length_exceeded" -> inputExceedsContext (text "message" error) |> Option.defaultValue true
+                | "input"
+                | "messages" when kind = "string_too_long" -> true
                 | ""
                 | "input"
                 | "messages" ->
@@ -900,6 +903,7 @@ module PromotionSetConflictModel =
                             with
                             | :? JsonException when
                                 not responseMessage.IsSuccessStatusCode
+                                && responseMessage.StatusCode <> System.Net.HttpStatusCode.TooManyRequests
                                 && not (isNull responseMessage.Content.Headers.ContentType)
                                 && responseMessage.Content.Headers.ContentType.MediaType = "text/plain"
                                 && isModelInputTooLong responseBody

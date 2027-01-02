@@ -155,6 +155,8 @@ type PromotionSetConflictModelTypesTests() =
     [<TestCase("metadata-input")>]
     [<TestCase("metadata-output")>]
     [<TestCase("rate")>]
+    [<TestCase("plain-rate")>]
+    [<TestCase("mixed-budget")>]
     [<TestCase("nested")>]
     member _.ProviderDecidesInputLength(scenario: string) =
         task {
@@ -199,6 +201,10 @@ type PromotionSetConflictModelTypesTests() =
                                         $"This endpoint's maximum context length is 131072 tokens. However, you requested about 150000 tokens ({count} of text input)."
 
                                     Net.HttpStatusCode.BadRequest, JsonSerializer.Serialize({| error = {| message = message |} |})
+                                | "plain-rate" -> Net.HttpStatusCode.TooManyRequests, "Prompt exceeds the token limit"
+                                | "mixed-budget" ->
+                                    Net.HttpStatusCode.BadRequest,
+                                    """{"error":{"message":"Maximum context length is 4096 tokens. You requested 5000 tokens (3000 of text input).","param":"messages","metadata":{"error_type":"context_length_exceeded"}}}"""
                                 | "messages-count" ->
                                     Net.HttpStatusCode.BadRequest,
                                     """{"error":{"message":"This model's maximum context length is 4096 tokens. However, your messages resulted in 4900 tokens."}}"""
@@ -239,7 +245,7 @@ type PromotionSetConflictModelTypesTests() =
                 Assert.That(proposal.ProposedContent, Is.EqualTo(Some(version "merged")))
             | ("error" | "embedded" | "exception" | "plain" | "context" | "prompt-count" | "messages-count" | "token-count" | "metadata-input" | "nested"),
               Error message -> Assert.That(message, Is.EqualTo("Model input is too long."))
-            | ("unrelated" | "malformed" | "output" | "combined-count" | "metadata-output" | "rate"), Error message ->
+            | ("unrelated" | "malformed" | "output" | "combined-count" | "metadata-output" | "rate" | "plain-rate" | "mixed-budget"), Error message ->
                 Assert.That(message, Is.Not.EqualTo("Model input is too long."))
                 Assert.That(message, Does.Not.Contain("private.txt"))
             | _ -> Assert.Fail("Unexpected provider outcome.")
