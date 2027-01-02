@@ -104,31 +104,21 @@ module Access =
                 Description = "Scope kind (system, owner, org, repo, branch).",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(
-                    [|
-                        "system"
-                        "owner"
-                        "org"
-                        "organization"
-                        "repo"
-                        "repository"
-                        "branch"
-                    |]
-                )
+                .AcceptOnlyFromAmong([| "system"; "owner"; "org"; "organization"; "repo"; "repository"; "branch" |])
 
-        let private canonicalRoleIds =
-            Authorization.RoleCatalog.getAll ()
-            |> List.map (fun role -> role.RoleId)
+        let private canonicalRoleIds = Authorization.RoleCatalog.getAll () |> List.map (fun role -> role.RoleId)
 
         let grantRoleId = new Option<string>(OptionName.RoleId, Required = true, Description = "Role identifier.", Arity = ArgumentArity.ExactlyOne)
 
-        grantRoleId.Validators.Add (fun optionResult ->
+        grantRoleId.Validators.Add(fun optionResult ->
             let roleId = optionResult.GetValueOrDefault<string>()
             let allowedRoleIds = String.Join(", ", canonicalRoleIds)
 
-            if canonicalRoleIds
-               |> List.exists (fun canonicalRoleId -> canonicalRoleId.Equals(roleId, StringComparison.OrdinalIgnoreCase))
-               |> not then
+            if
+                canonicalRoleIds
+                |> List.exists (fun canonicalRoleId -> canonicalRoleId.Equals(roleId, StringComparison.OrdinalIgnoreCase))
+                |> not
+            then
                 optionResult.AddError($"{OptionName.RoleId} only accepts one of these values: {allowedRoleIds}"))
 
         let revokeRoleId = new Option<string>(OptionName.RoleId, Required = true, Description = "Role identifier.", Arity = ArgumentArity.ExactlyOne)
@@ -149,7 +139,7 @@ module Access =
             new Option<string>(OptionName.Path, Required = false, Description = "Optional repository relative path filter.", Arity = ArgumentArity.ZeroOrOne)
 
         let claim =
-            new Option<string []>(
+            new Option<string[]>(
                 OptionName.Claim,
                 Required = true,
                 Description = "Claim to grant permissions for (repeatable).",
@@ -157,7 +147,7 @@ module Access =
             )
 
         let directoryPermission =
-            new Option<string []>(
+            new Option<string[]>(
                 OptionName.DirectoryPermission,
                 Required = true,
                 Description = "Directory permission to apply (repeatable; match --claim order).",
@@ -170,25 +160,11 @@ module Access =
 
         let canAction =
             (new Argument<string>("action", Description = "Capability action (read, write, administer).", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(
-                    [|
-                        "read"
-                        "write"
-                        "admin"
-                        "administer"
-                    |]
-                )
+                .AcceptOnlyFromAmong([| "read"; "write"; "admin"; "administer" |])
 
         let canResource =
             (new Argument<string>("resource", Description = "Capability resource (repo, branch, path).", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(
-                    [|
-                        "repo"
-                        "repository"
-                        "branch"
-                        "path"
-                    |]
-                )
+                .AcceptOnlyFromAmong([| "repo"; "repository"; "branch"; "path" |])
 
         let resourceKindRequired =
             (new Option<string>(
@@ -215,8 +191,7 @@ module Access =
         /// Checks whether the supplied option was explicitly present in the parse result.
         let isExplicit optionName =
             isOptionPresent parseResult optionName
-            && not
-               <| isOptionResultImplicit parseResult optionName
+            && not <| isOptionResultImplicit parseResult optionName
 
         isExplicit optionName
 
@@ -275,10 +250,7 @@ module Access =
             |> clearOrganizationIfImplicit
             |> clearRepositoryIfImplicit
             |> clearBranchIfImplicit
-        | Some Organization ->
-            graceIds
-            |> clearRepositoryIfImplicit
-            |> clearBranchIfImplicit
+        | Some Organization -> graceIds |> clearRepositoryIfImplicit |> clearBranchIfImplicit
         | Some Repository -> graceIds |> clearBranchIfImplicit
         | Some Branch
         | None -> graceIds
@@ -307,9 +279,9 @@ module Access =
         match scope with
         | Scope.System -> "System"
         | Scope.Owner ownerId -> $"Owner:{ownerId}"
-        | Scope.Organization (ownerId, organizationId) -> $"Org:{ownerId}/{organizationId}"
-        | Scope.Repository (ownerId, organizationId, repositoryId) -> $"Repo:{ownerId}/{organizationId}/{repositoryId}"
-        | Scope.Branch (ownerId, organizationId, repositoryId, branchId) -> $"Branch:{ownerId}/{organizationId}/{repositoryId}/{branchId}"
+        | Scope.Organization(ownerId, organizationId) -> $"Org:{ownerId}/{organizationId}"
+        | Scope.Repository(ownerId, organizationId, repositoryId) -> $"Repo:{ownerId}/{organizationId}/{repositoryId}"
+        | Scope.Branch(ownerId, organizationId, repositoryId, branchId) -> $"Branch:{ownerId}/{organizationId}/{repositoryId}/{branchId}"
 
     /// Formats claim permissions values into the text shown in Spectre.Console tables or command output.
     let private formatClaimPermissions (permissions: IEnumerable<ClaimPermission>) =
@@ -377,11 +349,7 @@ module Access =
                 for role in roles do
                     let appliesTo = role.AppliesTo |> Seq.sort |> String.concat ", "
 
-                    let operations =
-                        role.AllowedOperations
-                        |> Seq.map string
-                        |> Seq.sort
-                        |> String.concat ", "
+                    let operations = role.AllowedOperations |> Seq.map string |> Seq.sort |> String.concat ", "
 
                     table.AddRow($"[{Colors.Deemphasized}]{role.RoleId}[/]", appliesTo, operations)
                     |> ignore
@@ -461,29 +429,16 @@ module Access =
         let normalizedResource = resource.Trim().ToLowerInvariant()
 
         match normalizedAction, normalizedResource with
-        | "read",
-          ("repo"
-          | "repository") -> Ok("RepositoryRead", "repository")
-        | "write",
-          ("repo"
-          | "repository") -> Ok("RepositoryWrite", "repository")
-        | ("admin"
-          | "administer"),
-          ("repo"
-          | "repository") -> Ok("RepositoryAdmin", "repository")
+        | "read", ("repo" | "repository") -> Ok("RepositoryRead", "repository")
+        | "write", ("repo" | "repository") -> Ok("RepositoryWrite", "repository")
+        | ("admin" | "administer"), ("repo" | "repository") -> Ok("RepositoryAdmin", "repository")
         | "read", "branch" -> Ok("BranchRead", "branch")
         | "write", "branch" -> Ok("BranchWrite", "branch")
-        | ("admin"
-          | "administer"),
-          "branch" -> Ok("BranchAdmin", "branch")
+        | ("admin" | "administer"), "branch" -> Ok("BranchAdmin", "branch")
         | "read", "path" when not (String.IsNullOrWhiteSpace pathValue) -> Ok("PathRead", "path")
         | "write", "path" when not (String.IsNullOrWhiteSpace pathValue) -> Ok("PathWrite", "path")
-        | ("read"
-          | "write"),
-          "path" -> Error(GraceError.Create "Path is required for Path resources." correlationId)
-        | ("admin"
-          | "administer"),
-          "path" -> Error(GraceError.Create "Path does not support administer checks; use read or write." correlationId)
+        | ("read" | "write"), "path" -> Error(GraceError.Create "Path is required for Path resources." correlationId)
+        | ("admin" | "administer"), "path" -> Error(GraceError.Create "Path does not support administer checks; use read or write." correlationId)
         | _ -> Error(GraceError.Create $"Unsupported authorization capability '{action} {resource}'." correlationId)
 
     /// Validates claim permissions from parsed options and returns a correlated GraceError when input is invalid.
@@ -501,9 +456,7 @@ module Access =
         else
             let invalid =
                 permissions
-                |> Array.tryFind (fun value ->
-                    discriminatedUnionFromString<DirectoryPermission> value
-                    |> Option.isNone)
+                |> Array.tryFind (fun value -> discriminatedUnionFromString<DirectoryPermission> value |> Option.isNone)
 
             match invalid with
             | Some value -> Error(GraceError.Create $"Invalid DirectoryPermission '{value}'." correlationId)
@@ -515,11 +468,15 @@ module Access =
         let principalTypeValue = principalType |> Option.defaultValue String.Empty
         let principalIdValue = principalId |> Option.defaultValue String.Empty
 
-        if String.IsNullOrWhiteSpace principalTypeValue
-           && String.IsNullOrWhiteSpace principalIdValue then
+        if
+            String.IsNullOrWhiteSpace principalTypeValue
+            && String.IsNullOrWhiteSpace principalIdValue
+        then
             Ok parseResult
-        elif String.IsNullOrWhiteSpace principalTypeValue
-             || String.IsNullOrWhiteSpace principalIdValue then
+        elif
+            String.IsNullOrWhiteSpace principalTypeValue
+            || String.IsNullOrWhiteSpace principalIdValue
+        then
             Error(GraceError.Create "PrincipalType and PrincipalId must be provided together." correlationId)
         else
             Ok parseResult
@@ -542,7 +499,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -591,8 +549,7 @@ module Access =
                                 logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                                 return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -607,7 +564,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> normalizeShowRoleAssignmentIds
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -654,8 +612,7 @@ module Access =
                                 logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                                 return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -670,7 +627,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> normalizeShowRoleAssignmentIds
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -708,8 +666,7 @@ module Access =
                             logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -724,17 +681,14 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let principalType =
-                        parseResult.GetValue(Options.principalTypeOptional)
-                        |> Option.ofObj
+                    let principalType = parseResult.GetValue(Options.principalTypeOptional) |> Option.ofObj
 
-                    let principalId =
-                        parseResult.GetValue(Options.principalIdOptional)
-                        |> Option.ofObj
+                    let principalId = parseResult.GetValue(Options.principalIdOptional) |> Option.ofObj
 
                     let validateIncomingParameters =
                         parseResult
@@ -777,8 +731,7 @@ module Access =
                             logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -793,14 +746,12 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    let validateIncomingParameters =
-                        parseResult
-                        |> CommonValidations
-                        >>= validateClaimPermissions
+                    let validateIncomingParameters = parseResult |> CommonValidations >>= validateClaimPermissions
 
                     match validateIncomingParameters with
                     | Ok _ ->
@@ -843,8 +794,7 @@ module Access =
                             logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -859,7 +809,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -897,8 +848,7 @@ module Access =
                             logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -913,7 +863,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -954,8 +905,7 @@ module Access =
                             logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -984,13 +934,9 @@ module Access =
                         |> Option.ofObj
                         |> Option.defaultValue ""
 
-                    let principalType =
-                        parseResult.GetValue(Options.principalTypeOptional)
-                        |> Option.ofObj
+                    let principalType = parseResult.GetValue(Options.principalTypeOptional) |> Option.ofObj
 
-                    let principalId =
-                        parseResult.GetValue(Options.principalIdOptional)
-                        |> Option.ofObj
+                    let principalId = parseResult.GetValue(Options.principalIdOptional) |> Option.ofObj
 
                     let validateIncomingParameters =
                         parseResult
@@ -1015,10 +961,7 @@ module Access =
                             )
 
                         let! result =
-                            if
-                                hasOutput parseResult
-                                && not (hasSelect parseResult)
-                            then
+                            if hasOutput parseResult && not (hasSelect parseResult) then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -1036,8 +979,7 @@ module Access =
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1091,10 +1033,7 @@ module Access =
                             )
 
                         let! result =
-                            if
-                                hasOutput parseResult
-                                && not (hasSelect parseResult)
-                            then
+                            if hasOutput parseResult && not (hasSelect parseResult) then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -1112,8 +1051,7 @@ module Access =
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -1128,7 +1066,8 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let parameters = CommonParameters(CorrelationId = getCorrelationId parseResult)
 
@@ -1153,8 +1092,7 @@ module Access =
                     | Error error ->
                         logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                         return result |> renderOutput parseResult
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult

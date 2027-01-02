@@ -38,13 +38,7 @@ module PermissionOutputTests =
                         "authorize"
                         command
                         if command = "check" then
-                            yield!
-                                [|
-                                    "--operation"
-                                    "BranchRead"
-                                    "--resource"
-                                    "branch"
-                                |]
+                            yield! [| "--operation"; "BranchRead"; "--resource"; "branch" |]
                         else
                             yield! [| "read"; "branch" |]
                         "--owner-id"
@@ -99,11 +93,7 @@ module PermissionOutputTests =
             AnsiConsole.Console <- AnsiConsole.Create(settings)
             AnsiConsole.Console.Profile.Width <- 512
 
-            let code =
-                handler
-                    .InvokeAsync(parsed, CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+            let code = handler.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult()
 
             Assert.That(calls, Has.Count.EqualTo(1))
             Assert.That(calls[0].Operation, Is.EqualTo("BranchRead"))
