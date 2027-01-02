@@ -673,6 +673,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     member val BeforeTerminalReply: Guid -> Task = (fun _ -> Task.CompletedTask) with get, set
     member val Publishing = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     member _.Storage = silo.Storage
+
+    /// Collects every idle activation in the cluster, so the next call loads each actor from storage.
+    member _.CollectIdleActivations() = silo.GrainFactory.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.Zero)
     member val OtherReading = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     member val ResumeOther = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
@@ -2942,6 +2945,52 @@ type BranchMarkForRecomputeSiloTests() =
                 Assert.That(events |> Seq.filter (fun e -> e.Event = PromotionSetDequeued a) |> Seq.length, Is.EqualTo(1))
 
                 Assert.That(fixture.Queued(), Is.EqualTo([ b ]))
+            })
+
+    /// A caller who lost the Apply reply applies again after both actors reactivate. The answer names the recorded
+    /// terminal, and nothing is published twice (Decision 34R1A).
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyAfterALostReplyNamesTheRecordedTerminalOnceActorsReactivate() =
+        runFixture (fun fixture ->
+            task {
+                // The caller never sees this reply.
+                let! _ = fixture.Apply()
+                let terminal = fixture.AppliedTerminal()
+                let history = fixture.SetHistory()
+                let! published = fixture.Branch("before").Get "before"
+                Assert.That(published.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+
+                // Collect every idle activation so the next calls load the PromotionSet and Branch from storage.
+                let loaded = ConcurrentQueue<GrainId>()
+                fixture.Storage.BeforeRead <- loaded.Enqueue
+                do! fixture.CollectIdleActivations()
+
+                let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "reactivated"
+                let! reloaded = set.Get "reactivated"
+                let! branch = fixture.Branch("reactivated").Get "reactivated"
+                let! latest = fixture.Branch("latest").GetLatestPromotion "latest"
+                fixture.Storage.BeforeRead <- ignore
+                Assert.That(loaded, Does.Contain(fixture.AppliedGrainId), "The PromotionSet must reload from storage.")
+                Assert.That(loaded, Does.Contain(fixture.BranchGrainId), "The Branch must reload from storage.")
+                Assert.That(reloaded.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                Assert.That(latest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+
+                let! retry = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "retry" "apply-reviewer")
+
+                match retry with
+                | Error error -> Assert.Fail(error.Error)
+                | Ok result ->
+                    Assert.That(result.ReturnValue, Does.Contain("already applied"))
+                    Assert.That(string result.Properties["Status"], Is.EqualTo("Succeeded"))
+                    Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal.ReferenceId))
+
+                Assert.That((fixture.AppliedEvents() |> Seq.exactlyOne).Event, Is.EqualTo(PromotionSetEventType.Applied terminal.ReferenceId))
+                Assert.That(fixture.TerminalCount, Is.EqualTo(1))
+                Assert.That(fixture.SetHistory(), Is.EqualTo(history))
+                let! after = fixture.Branch("after").Get "after"
+                Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                TestContext.Out.WriteLine($"set={fixture.AppliedSetId} terminal={terminal.ReferenceId} reloaded={loaded.Count}")
             })
 
     /// Each Branch advance recomputes one set. The others say they are out of date until Apply recomputes them.
