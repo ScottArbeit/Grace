@@ -24,7 +24,7 @@ module Reminder =
         member val public MaxCount: int = Constants.DefaultReminderMaxCount with get, set
         /// Filter by reminder type (e.g., Maintenance, PhysicalDeletion).
         member val public ReminderType = String.Empty with get, set
-        /// Filter by actor name (e.g., Branch, Repository).
+        /// Filter by actor name (e.g., BranchActor, RepositoryActor, OwnerActor).
         member val public ActorName = String.Empty with get, set
         /// Filter by status (pending, dispatched, failed).
         member val public Status = String.Empty with get, set
@@ -64,7 +64,7 @@ module Reminder =
     /// Parameters for creating a manual reminder for testing/tooling.
     type CreateReminderParameters() =
         inherit ReminderParameters()
-        /// The target actor name (e.g., Branch, Repository, Owner).
+        /// The target actor name (e.g., BranchActor, RepositoryActor, OwnerActor).
         member val public ActorName = String.Empty with get, set
         /// The target actor ID.
         member val public ActorId = String.Empty with get, set
