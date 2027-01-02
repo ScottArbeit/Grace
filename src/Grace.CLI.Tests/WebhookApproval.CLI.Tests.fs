@@ -187,18 +187,16 @@ module WebhookApprovalCommandTests =
         listOutput |> should not' (contain secretUrl)
         listOutput |> should not' (contain secretVersion)
 
-    /// Verifies that json output redacts approval policy notification url.
+    /// Checks that both single and listed policies include the configured timeout.
     [<Test>]
-    let ``json output redacts approval policy notification url`` () =
-        let secretUrl = "https://example.test/approval?callback=secret-token"
-
+    let ``json output includes the approval policy timeout`` () =
         let policy =
             { ApprovalPolicy.Default with
                 ApprovalPolicyId = Guid.NewGuid()
                 Name = "release"
                 Subject = "promotion"
                 RequiredResponder = "maintainer"
-                NotificationUrl = Some { Url = secretUrl; Safety = OutboundUrlSafety.PublicHttps }
+                TimeoutSeconds = Some 3600
             }
 
         let parseResult =
@@ -220,16 +218,16 @@ module WebhookApprovalCommandTests =
                 Common.renderOutput parseResult (Ok(GraceReturnValue.Create policy "corr"))
                 |> ignore)
 
-        output |> should not' (contain secretUrl)
-        output |> should not' (contain "secret-token")
-        output |> should contain "NotificationUrl"
+        output |> should contain "TimeoutSeconds"
+        output |> should contain "3600"
 
         let listOutput =
             captureOutput (fun () ->
                 Common.renderOutput parseResult (Ok(GraceReturnValue.Create [| policy |] "corr"))
                 |> ignore)
 
-        listOutput |> should not' (contain secretUrl)
+        listOutput |> should contain "TimeoutSeconds"
+        listOutput |> should contain "3600"
 
     /// Verifies that approval request wait returns error when timeout expires while pending.
     [<Test>]

@@ -18,11 +18,9 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
-from grace_sdk._generated.openapi.models.approval_timeout_action import ApprovalTimeoutAction
-from grace_sdk._generated.openapi.models.outbound_url_safety import OutboundUrlSafety
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -44,12 +42,8 @@ class CreateApprovalPolicyParameters(BaseModel):
     name: Optional[StrictStr] = Field(default=None, alias="Name")
     subject: Optional[StrictStr] = Field(default=None, alias="Subject")
     required_responder: Optional[StrictStr] = Field(default=None, alias="RequiredResponder")
-    notification_url: Optional[StrictStr] = Field(default=None, alias="NotificationUrl")
-    notification_url_safety: Optional[OutboundUrlSafety] = Field(default=None, alias="NotificationUrlSafety")
-    acknowledge_unsafe_local_development: Optional[StrictBool] = Field(default=False, alias="AcknowledgeUnsafeLocalDevelopment")
     timeout_seconds: Optional[StrictInt] = Field(default=None, alias="TimeoutSeconds")
-    on_timeout: Optional[ApprovalTimeoutAction] = Field(default=None, alias="OnTimeout")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "TargetBranchId", "ApprovalPolicyId", "Name", "Subject", "RequiredResponder", "NotificationUrl", "NotificationUrlSafety", "AcknowledgeUnsafeLocalDevelopment", "TimeoutSeconds", "OnTimeout"]
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "TargetBranchId", "ApprovalPolicyId", "Name", "Subject", "RequiredResponder", "TimeoutSeconds"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -115,10 +109,6 @@ class CreateApprovalPolicyParameters(BaseModel):
             "Name": obj.get("Name"),
             "Subject": obj.get("Subject"),
             "RequiredResponder": obj.get("RequiredResponder"),
-            "NotificationUrl": obj.get("NotificationUrl"),
-            "NotificationUrlSafety": obj.get("NotificationUrlSafety"),
-            "AcknowledgeUnsafeLocalDevelopment": obj.get("AcknowledgeUnsafeLocalDevelopment") if obj.get("AcknowledgeUnsafeLocalDevelopment") is not None else False,
-            "TimeoutSeconds": obj.get("TimeoutSeconds"),
-            "OnTimeout": obj.get("OnTimeout")
+            "TimeoutSeconds": obj.get("TimeoutSeconds")
         })
         return _obj
