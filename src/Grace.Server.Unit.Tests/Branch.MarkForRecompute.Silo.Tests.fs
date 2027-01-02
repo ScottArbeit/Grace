@@ -2393,8 +2393,20 @@ type BranchMarkForRecomputeSiloTests() =
                     Assert.That(Result.isError result, Is.True)
                     Assert.That(fixture.AppliedEvents().Length, Is.EqualTo(if lost then 1 else 0))
                     Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
+                    // Decision 34R2A: the latest Promotion comes from the publication record, so the terminal is current
+                    // only once its stored Applied event confirms it.
                     let! installed = fixture.Branch("slot").GetLatestPromotion "slot"
-                    Assert.That(installed.ReferenceId, Is.Not.EqualTo(fixture.AppliedTerminal().ReferenceId))
+
+                    Assert.That(
+                        installed.ReferenceId,
+                        Is.EqualTo(
+                            if lost then
+                                fixture.AppliedTerminal().ReferenceId
+                            else
+                                fixture.Earlier.ReferenceId
+                        )
+                    )
+
                     let! rebuilt = fixture.Branch("recover").Get "recover"
 
                     Assert.That(
@@ -3265,8 +3277,9 @@ type BranchMarkForRecomputeSiloTests() =
             })
 
     /// Decision 34R2A: the Branch's stored history ends with an older direct Promotion, and its publication record names
-    /// the later applied terminal, as after an Apply, which adds no Branch event. With the Branch cold, the first call is
-    /// Apply, and the set computed against the recorded terminal applies against it without recomputing.
+    /// the later applied terminal, as after an Apply, which adds no Branch event. With the Branch cold and never rebuilt,
+    /// repeated latest-Promotion reads name the recorded terminal, and the set computed against it applies without
+    /// recomputing.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ApplyOnAColdBranchUsesTheRecordedPromotionNotAnOlderPromotedEvent() =
         let fixture = Fixture.Create(ownerId, organizationId, start)
@@ -3278,6 +3291,11 @@ type BranchMarkForRecomputeSiloTests() =
             applyCorrelation,
             fun fixture ->
                 task {
+                    // Every read before the Branch rebuilds names the recorded terminal, not just the first.
+                    for read in 1..2 do
+                        let! latest = fixture.Branch($"cold-{read}").GetLatestPromotion $"cold-{read}"
+                        Assert.That(latest.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId), $"read {read}")
+
                     let! applied = fixture.Apply()
                     Assert.That(Result.isOk applied, Is.True, string applied)
 
@@ -4258,14 +4276,16 @@ type BranchMarkForRecomputeSiloTests() =
                             let! saved = (f.Branch "save").Handle save (EventMetadata.New "save" "writer")
                             assertPublicationFailure "Save" saved
 
+                            // Apply runs before Assign: the Assign's Reference is saved even though its publication fails,
+                            // so the publication record would make it current and a later Apply would be stale.
+                            let! applyResult = f.Apply()
+                            assertPublicationFailure "Apply" applyResult
+                            Assert.That(f.AppliedEvents(), Is.Empty)
+
                             let assignId = Guid.NewGuid()
                             let assign = BranchCommand.Assign(assignId, f.AppliedDirectoryId, "applied-sha256", "applied-blake3", "assign")
                             let! assigned = (f.Branch "assign").Handle assign (EventMetadata.New "assign" "writer")
                             assertPublicationFailure "Assign" assigned
-
-                            let! applyResult = f.Apply()
-                            assertPublicationFailure "Apply" applyResult
-                            Assert.That(f.AppliedEvents(), Is.Empty)
 
                             let events = f.StoredReferenceEvents()
                             Assert.That(events.Length, Is.EqualTo(3))

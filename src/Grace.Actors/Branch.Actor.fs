@@ -959,6 +959,10 @@ module Branch =
         /// Set once this activation has confirmed that Current's own write finished, so later rebuilds don't check again.
         let mutable publicationConfirmed = false
 
+        /// Set once this activation's projection was rebuilt from the publication record. Until then, the DTO's latest
+        /// Promotion may come from an older Promoted event, because an Apply adds no Branch event.
+        let mutable projectionFromRecord = false
+
         /// Reads one Reference's stored state.
         let readReference referenceId correlationId = (Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId).Get correlationId
 
@@ -1209,6 +1213,7 @@ module Branch =
                 if branchDto.ShouldRecomputeLatestReferences then
                     let! branchDtoWithLatestReferences = updateLatestReferences branchDto correlationId
                     branchDto <- branchDtoWithLatestReferences
+                    projectionFromRecord <- true
             }
 
         /// Preserve the PromotionSet callbacks and admit only forwarding calls alongside them.
@@ -1774,6 +1779,7 @@ module Branch =
                                 raise (InvalidOperationException "Cannot determine the destination Branch tree.")
 
                             branchDto <- destination
+                            projectionFromRecord <- true
                             let mutable missing = None
 
                             let load id =
@@ -2555,11 +2561,16 @@ module Branch =
 
             /// Assign, Promote and committed public sets install their References. A suspended rebuild keeps the previous
             /// projection until it finishes. Read it without changing the suspended request's correlation. Until this
-            /// activation has read its publication record, the projection may predate an Apply, which adds no Branch event,
-            /// so the record decides (Decision 34R2A). The read interleaves and never waits for a PromotionSet.
+            /// activation's projection has been rebuilt from the publication record, or while a rebuild is pending, the
+            /// projection may predate an Apply, which adds no Branch event, so the record decides (Decision 34R2A). The read interleaves and never waits for a PromotionSet.
             member _.GetLatestPromotion correlationId =
                 task {
-                    if publication.IsNone then
+                    if
+                        publication.IsNone
+                        || not projectionFromRecord
+                        || recomputeRequested
+                        || branchDto.ShouldRecomputeLatestReferences
+                    then
                         let! current = getLatestProjectablePromotion branchDto correlationId
                         return current |> Option.defaultValue ReferenceDto.Default
                     else
