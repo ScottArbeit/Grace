@@ -4130,6 +4130,7 @@ module Services =
 
     /// Rebuilds the missing DirectoryVersions and sends the single retry, failing without another retry if it fails.
     let private rebuildAndRetrySave
+        rememberUpload
         (operations: MissingDirectoryVersionRecoveryOperations)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -4154,12 +4155,10 @@ module Services =
                                 Recovered = true
                             }
                 | Error error ->
+                    rememberUpload (rebuilt, knownDirectoryVersions)
+
                     return
-                        GraceError.Create
-                            $"Saving DirectoryVersions failed again after rebuilding the ones the server no longer has; the save was not retried further. {error.Error}"
-                            error.CorrelationId
-                        |> withMissingDirectoryVersionIdsFrom error
-                        |> Error
+                        Error { error with Error = $"Saving DirectoryVersions failed again after rebuilding the ones the server no longer has. {error.Error}" }
         }
 
     /// Uploads a save's DirectoryVersions. When the server answers that DirectoryVersions are missing, rebuilds them
@@ -4167,8 +4166,9 @@ module Services =
     ///
     /// `savedDirectoryVersions` is the save's earlier read of its previous tree, held only so recovery can reuse its
     /// FileVersions; it may be empty when the server no longer has the previous root.
-    let private uploadDirectoryVersionsWithFailureHandler
-        (onUploadFailure: unit -> unit)
+    let private uploadDirectoryVersionsRememberingFailure
+        rememberUpload
+        rememberRebuilt
         (operations: MissingDirectoryVersionRecoveryOperations)
         (graceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -4192,14 +4192,26 @@ module Services =
             | Error error ->
                 match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] ->
-                    onUploadFailure ()
+                    rememberUpload (
+                        { GraceStatus = graceStatus; NewDirectoryVersions = newDirectoryVersions; DirectoryVersionsToSave = directoryVersionsToSave },
+                        savedDirectoryVersions
+                    )
+
                     return Error error
                 | missingIds ->
-                    return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave savedDirectoryVersions missingIds
+                    return!
+                        rebuildAndRetrySave
+                            rememberRebuilt
+                            operations
+                            graceStatus
+                            newDirectoryVersions
+                            directoryVersionsToSave
+                            savedDirectoryVersions
+                            missingIds
         }
 
-    /// Uploads once with missing-tree recovery and leaves retry scheduling to the caller.
-    let uploadDirectoryVersionsWithRecovery operations = uploadDirectoryVersionsWithFailureHandler ignore operations
+    /// Manual Saves do not keep a failed upload for a later Watch tick.
+    let uploadDirectoryVersionsWithRecovery operations = uploadDirectoryVersionsRememberingFailure ignore ignore operations
 
     /// After a Reference create answered that DirectoryVersions in its tree are missing, rebuilds those the answer names
     /// and any missing ones under them with fresh ids, relinks their ancestors, saves once, and retries the Reference once.
@@ -4213,7 +4225,7 @@ module Services =
         : Task<Result<'T * DirectoryVersionUploadOutcome, GraceError>>
         =
         task {
-            match! rebuildAndRetrySave operations graceStatus newDirectoryVersions (List<DirectoryVersion>()) knownDirectoryVersions missingIds with
+            match! rebuildAndRetrySave ignore operations graceStatus newDirectoryVersions (List<DirectoryVersion>()) knownDirectoryVersions missingIds with
             | Error error -> return Error error
             | Ok recovered ->
                 match! createReference (getRootDirectoryVersion recovered.GraceStatus) with
@@ -4284,6 +4296,11 @@ module Services =
 
         previous.Count = current.Count && contents previous = contents current
 
+    /// Ordinary retries compare prepared requests. A resync has already checked the completed scan and its scope.
+    type internal WatchUploadRetry =
+        | OrdinaryUpload of RebuiltDirectoryVersions option ref
+        | ResyncUpload of (RebuiltDirectoryVersions * DirectoryVersion array) option ref
+
     /// Uploads the DirectoryVersions of one of `grace watch`'s automatic saves and, when `createReference` is given, creates
     /// its Reference, with the recovery a manual save uses: a previous root the server no longer has is read as the typed
     /// missing answer, and a typed missing answer from the upload or the Reference rebuilds what is missing from local
@@ -4293,7 +4310,7 @@ module Services =
     /// DirectoryVersion upload, and each Reference request, including the retries. A refusal stops the save with an error
     /// naming the step. `afterUpload` runs once the upload succeeds; false stops the save there and returns None.
     let internal saveWatchChangesWithRecovery
-        (pending: RebuiltDirectoryVersions option ref)
+        (retry: WatchUploadRetry)
         (operations: MissingDirectoryVersionRecoveryOperations)
         (readSavedTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
         (stillAllowed: string -> bool)
@@ -4321,53 +4338,67 @@ module Services =
             }
 
         task {
-            match! resolveSaveInputs operations previousGraceStatus readSavedTree newDirectoryVersions uploadedFileVersions with
+            // A lost response may follow a successful write. Send the same IDs and child links,
+            // including those allocated by missing-tree recovery, with this tick's trust checks.
+            let remember (batch, known) =
+                match retry with
+                | OrdinaryUpload pending -> pending.Value <- Some batch
+                | ResyncUpload pending -> pending.Value <- Some(batch, known)
+
+            let prior, rememberRebuilt =
+                match retry with
+                | OrdinaryUpload _ -> None, ignore
+                | ResyncUpload pending -> pending.Value, remember
+
+            let upload = uploadDirectoryVersionsRememberingFailure remember rememberRebuilt operations
+
+            let! result =
+                task {
+                    match prior with
+                    | Some(batch, known) -> return! upload batch.GraceStatus batch.NewDirectoryVersions batch.DirectoryVersionsToSave known
+                    | None ->
+                        match! resolveSaveInputs operations previousGraceStatus readSavedTree newDirectoryVersions uploadedFileVersions with
+                        | Error error -> return Error error
+                        | Ok(savedDirectoryVersions, fileVersions, serverDirectories) ->
+                            let directoryVersionsToSave =
+                                applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
+                                    fileVersions
+                                    (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
+                                    newDirectoryVersions
+
+                            let previous =
+                                match retry with
+                                | OrdinaryUpload pending ->
+                                    let attempted = pending.Value
+                                    pending.Value <- None
+                                    attempted
+                                | ResyncUpload _ -> None
+
+                            match previous with
+                            | Some prior when sameWatchUpload prior.DirectoryVersionsToSave directoryVersionsToSave ->
+                                let status = { prior.GraceStatus with LastSuccessfulFileUpload = newGraceStatus.LastSuccessfulFileUpload }
+                                return! upload status prior.NewDirectoryVersions prior.DirectoryVersionsToSave serverDirectories
+                            | _ ->
+                                return! upload (syncGraceStatusRootDirectoryHash newGraceStatus) newDirectoryVersions directoryVersionsToSave serverDirectories
+                }
+
+            match result with
             | Error error -> return Error error
-            | Ok(savedDirectoryVersions, fileVersions, serverDirectories) ->
-                let directoryVersionsToSave =
-                    applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                        fileVersions
-                        (withPreviousStatusDirectoryVersions previousGraceStatus savedDirectoryVersions)
-                        newDirectoryVersions
+            | Ok outcome ->
+                let outcome = { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
 
-                let batch =
-                    match pending.Value with
-                    | Some prior when sameWatchUpload prior.DirectoryVersionsToSave directoryVersionsToSave ->
-                        { prior with GraceStatus = { prior.GraceStatus with LastSuccessfulFileUpload = newGraceStatus.LastSuccessfulFileUpload } }
-                    | _ ->
-                        {
-                            GraceStatus = syncGraceStatusRootDirectoryHash newGraceStatus
-                            NewDirectoryVersions = newDirectoryVersions
-                            DirectoryVersionsToSave = directoryVersionsToSave
-                        }
+                match! afterUpload outcome with
+                | false -> return Ok None
+                | true ->
+                    match createReference with
+                    | None -> return Ok(Some(outcome, None))
+                    | Some createReference ->
+                        let guardedCreateReference root = guarded "save reference creation" (fun () -> createReference root)
 
-                pending.Value <- None
-
-                match!
-                    uploadDirectoryVersionsWithFailureHandler
-                        (fun () -> pending.Value <- Some batch)
-                        operations
-                        batch.GraceStatus
-                        batch.NewDirectoryVersions
-                        batch.DirectoryVersionsToSave
-                        serverDirectories
-                with
-                | Error error -> return Error error
-                | Ok outcome ->
-                    let outcome = { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
-
-                    match! afterUpload outcome with
-                    | false -> return Ok None
-                    | true ->
-                        match createReference with
-                        | None -> return Ok(Some(outcome, None))
-                        | Some createReference ->
-                            let guardedCreateReference root = guarded "save reference creation" (fun () -> createReference root)
-
-                            match! createReferenceWithRecovery operations guardedCreateReference outcome with
-                            | Error error -> return Error error
-                            | Ok(created, finalOutcome) ->
-                                return Ok(Some({ finalOutcome with GraceStatus = syncGraceStatusRootDirectoryHash finalOutcome.GraceStatus }, Some created))
+                        match! createReferenceWithRecovery operations guardedCreateReference outcome with
+                        | Error error -> return Error error
+                        | Ok(created, finalOutcome) ->
+                            return Ok(Some({ finalOutcome with GraceStatus = syncGraceStatusRootDirectoryHash finalOutcome.GraceStatus }, Some created))
         }
 
     /// Creates the Reference for the root a running `grace watch` reports. When the server no longer has DirectoryVersions

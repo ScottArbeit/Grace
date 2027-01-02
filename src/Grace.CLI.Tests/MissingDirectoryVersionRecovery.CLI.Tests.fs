@@ -1002,10 +1002,10 @@ module MissingDirectoryVersionRecoveryTests =
             fixture.Counters.AppliedStatuses |> should be Empty
 
     /// Runs one of `grace watch`'s automatic saves through the chain its background status update uses.
-    let private watchSave (fixture: Fixture) =
+    let private watchSave (fixture: Fixture) pending save =
         let recoveryOperations =
             {
-                SaveDirectoryVersions = fixture.Server.SaveDirectoryVersions
+                SaveDirectoryVersions = save
                 EnsureLocalFileContent =
                     fun fileVersion ->
                         fixture.Counters.EnsureCalls.Add fileVersion.RelativePath
@@ -1026,7 +1026,7 @@ module MissingDirectoryVersionRecoveryTests =
             | Error error -> failwith error.Error
 
         (saveWatchChangesWithRecovery
-            (ref None)
+            (ResyncUpload pending)
             recoveryOperations
             fixture.Server.GetSavedDirectoryVersions
             (fun _ -> true)
@@ -1040,9 +1040,50 @@ module MissingDirectoryVersionRecoveryTests =
             .GetAwaiter()
             .GetResult()
 
+    /// Lose the rebuilt upload reply after storage. A second attempt must use the same child links and root.
+    [<TestCase("StatusCode", "ServiceUnavailable")>]
+    [<TestCase("TransportFailure", "true")>]
+    let ``a watch automatic save reuses a rebuilt upload after a dropped reply`` key value =
+        let fixture = fixture ()
+        fixture.Server.Store.Remove fixture.GrandchildId |> ignore
+        let pending = ref None
+
+        /// Let the fake server store the recovered batch before returning the failure.
+        let loseReply versions =
+            task {
+                let! result = fixture.Server.SaveDirectoryVersions versions
+
+                if fixture.Server.SaveRequests.Count = 2 && Result.isOk result then
+                    return Error((GraceError.Create "dropped" correlationId).enhance(key, value))
+                else
+                    return result
+            }
+
+        match watchSave fixture pending loseReply with
+        | Error error -> error.Properties[key] |> should equal (box value)
+        | _ -> Assert.Fail("The first recovered upload reply should have been lost.")
+
+        fixture.Server.ReferenceRequests.Count |> should equal 0
+        let stored = fixture.Server.Store.Count
+
+        match watchSave fixture pending fixture.Server.SaveDirectoryVersions with
+        | Ok(Some(outcome, Some _)) ->
+            fixture.Server.SaveRequests.Count |> should equal 3
+            fixture.Server.Store.Count |> should equal stored
+            let ids index = fixture.Server.SaveRequests[index] |> List.map (fun dv -> dv.DirectoryVersionId)
+            ids 2 |> should equal (ids 1)
+            fixture.Server.ReferenceRequests.Count |> should equal 1
+
+            fixture.Server.ReferenceRequests[0]
+            |> should equal outcome.GraceStatus.RootDirectoryId
+
+            let _, missing = fixture.Server.Traverse outcome.GraceStatus.RootDirectoryId
+            missing |> should be Empty
+        | _ -> Assert.Fail("The retry did not create a Reference.")
+
     /// Returns the Reference root and final outcome of a Watch save that must have recovered.
     let private watchSaveRecovered (fixture: Fixture) =
-        match watchSave fixture with
+        match watchSave fixture (ref None) fixture.Server.SaveDirectoryVersions with
         | Ok(Some(outcome, Some _)) -> outcome
         | Ok other -> failwith $"Expected the Watch save to create a Reference, got: {other}"
         | Error error -> failwith $"Expected the Watch save to recover, got: {error.Error}"
