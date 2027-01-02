@@ -564,7 +564,7 @@ type WebhookRulesActorTests() =
         }
 
     /// A retry must authenticate with the new receiver key, never the public identifier or previous key.
-    [<Test; Explicit("Computes local HMACs with generated test keys")>]
+    [<Test>]
     member _.RetryVerifiesWithRotatedReceiverKeyOnly() =
         task {
             WebhookDispatchTestHelpers.clear ()
