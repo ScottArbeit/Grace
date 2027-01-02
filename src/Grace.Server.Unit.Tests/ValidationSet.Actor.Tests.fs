@@ -3,6 +3,9 @@ namespace Grace.Server.Unit.Tests
 open Grace.Actors.Interfaces
 open Grace.Actors.ValidationSet
 open Grace.Shared
+open Grace.Shared.Parameters.Validation
+open Grace.Types.Authorization
+open Grace.Types.Automation
 open Grace.Types.Common
 open Grace.Types.Validation
 open Microsoft.Extensions.Logging.Abstractions
@@ -83,6 +86,10 @@ module ValidationSetActorChild =
     [<Literal>]
     let NoGrant = "visible-without-grant"
 
+    /// Drive a real actor backed only by the child's in-memory event list.
+    [<Literal>]
+    let SdkReadback = "sdk-readback"
+
     /// Update as the first command, then Create.
     [<Literal>]
     let UpdateBeforeCreate = "update-before-create"
@@ -130,6 +137,99 @@ module ValidationSetActorChild =
 
             return actor :> IValidationSetActor
         }
+
+    /// Read through the public SDK and require a successful, correlated reply.
+    let private readViaSdk correlation =
+        task {
+            let! result =
+                Grace.SDK.ValidationSet.Get(
+                    GetValidationSetParameters(RepositoryId = string repositoryId, ValidationSetId = string validationSetId, CorrelationId = correlation)
+                )
+
+            match result with
+            | Error error -> return failwith error.Error
+            | Ok response ->
+                Assert.That(response.CorrelationId, Is.EqualTo correlation)
+                return response.ReturnValue
+        }
+
+    /// Both accepted Update grants must save exactly one event that survives activation from the saved copy.
+    let private sdkReadbackAsync () =
+        let original = { validationSet createdBranchId with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); CreatedBy = UserId "seed" }
+
+        let created: ValidationSetEvent = { Event = ValidationSetEventType.Created original; Metadata = EventMetadata.New "created" "seed" }
+
+        /// Compare immediate and replayed SDK reads without invoking a storage reload.
+        let exercise (session: ValidationSetPositive.RouteSession) =
+            task {
+                for grant in [ RepositoryWrite; RepositoryAdmin ] do
+                    let state = ValidationSetTestState([ created ])
+                    let! actor = activateAsync state
+                    session.UseActor actor
+                    session.Grant <- Some RepositoryRead
+                    let! before = readViaSdk "before"
+                    Assert.That(before.ValidationSetId, Is.EqualTo validationSetId)
+                    Assert.That(before.RepositoryId, Is.EqualTo repositoryId)
+                    Assert.That(before.TargetBranchId, Is.EqualTo createdBranchId)
+                    Assert.That(state.WriteCount, Is.Zero)
+
+                    let correlation = $"update-{grant}"
+
+                    let update =
+                        UpdateValidationSetParameters(
+                            RepositoryId = string repositoryId,
+                            ValidationSetId = string validationSetId,
+                            TargetBranchId = string updatedBranchId,
+                            CorrelationId = correlation
+                        )
+
+                    update.Rules <-
+                        [
+                            { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
+                        ]
+
+                    update.Validations <-
+                        [
+                            { Name = "compile"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = false }
+                        ]
+
+                    session.Grant <- Some grant
+                    session.Checks.Clear()
+                    let! result = Grace.SDK.ValidationSet.Update update
+
+                    match result with
+                    | Error error -> failwith error.Error
+                    | Ok response -> Assert.That(response.CorrelationId, Is.EqualTo correlation)
+
+                    Assert.That(session.Checks, Does.Contain grant)
+                    let stored = state.StoredEvents
+                    Assert.That(stored.Count, Is.EqualTo 2)
+                    Assert.That(stored[0], Is.EqualTo created)
+                    Assert.That(stored[1].Metadata.CorrelationId, Is.EqualTo correlation)
+                    let expected = { before with TargetBranchId = updatedBranchId; Rules = update.Rules; Validations = update.Validations }
+                    Assert.That(stored[1].Event, Is.EqualTo(ValidationSetEventType.Updated expected))
+
+                    session.Grant <- Some RepositoryRead
+                    let! after = readViaSdk "after"
+                    Assert.That(after.TargetBranchId, Is.EqualTo updatedBranchId)
+                    Assert.That(after.Rules, Is.EqualTo update.Rules)
+                    Assert.That(after.Validations, Is.EqualTo update.Validations)
+                    Assert.That(after.CreatedBy, Is.EqualTo original.CreatedBy)
+                    Assert.That(state.ReadCount, Is.Zero)
+                    Assert.That(state.WriteCount, Is.EqualTo 1)
+                    Assert.That(state.Deactivations.Requests, Is.Zero)
+
+                    let replay = ValidationSetTestState(stored)
+                    let! reactivated = activateAsync replay
+                    session.UseActor reactivated
+                    let! reloaded = readViaSdk "replayed"
+                    Assert.That(reloaded, Is.EqualTo after)
+                    Assert.That(replay.ReadCount, Is.Zero)
+                    Assert.That(replay.WriteCount, Is.Zero)
+                    Assert.That(replay.Deactivations.Requests, Is.Zero)
+            }
+
+        ValidationSetPositive.withRoutes original exercise
 
     /// Only an absent record should release its activation. No read should reload or write storage.
     let private readLifecycleAsync () =
@@ -238,6 +338,9 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
+                | SdkReadback ->
+                    (sdkReadbackAsync ()).GetAwaiter().GetResult()
+                    [||]
                 | Positive ->
                     (ValidationSetPositive.run false).GetAwaiter().GetResult()
                     [||]
@@ -324,6 +427,10 @@ type ValidationSetActorTests() =
     /// A visible Repository without the requested grant must return 403 before reaching the actor.
     [<Test>]
     member _.ValidationSetVisibleWithoutGrant() = runChild ValidationSetActorChild.NoGrant |> ignore
+
+    /// Verify SDK readback and event replay with the real ValidationSet actor and in-memory state.
+    [<Test>]
+    member _.ValidationSetSdkUpdateReadback() = runChild ValidationSetActorChild.SdkReadback |> ignore
 
     /// The actor refuses Update and DeleteLogical before Create, holds and writes nothing, and still accepts Create.
     [<TestCase(ValidationSetActorChild.UpdateBeforeCreate)>]

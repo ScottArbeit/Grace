@@ -53,28 +53,34 @@ type ValidationSetGrainFactory() =
 
 /// Exercise the public SDK and registered handlers in the isolated ValidationSet child process.
 module ValidationSetPositive =
-    /// Keep the Repository visible while granting one operation at a time or refusing all operations.
-    let run denyAll =
+    /// One isolated SDK connection with a selected actor and at most one synthetic permission.
+    type RouteSession(factory: ValidationSetGrainFactory) =
+        member val Grant: Operation option = None with get, set
+        member val Checks = ResizeArray<Operation>()
+        member val Statuses = ResizeArray<int>()
+
+        /// Point subsequent calls at this activation of the same ValidationSet.
+        member _.UseActor(actor: IValidationSetActor) = factory.Actor <- box actor
+
+    /// Run one scenario through the registered routes without opening a socket or contacting a publisher.
+    let withRoutes (snapshot: ValidationSetDto) (exercise: RouteSession -> Task<unit>) =
         task {
             ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
-            let owner, organization, repository, id, branch = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
-            let snapshot = { ValidationSetDto.Default with RepositoryId = repository; ValidationSetId = id; TargetBranchId = Guid.NewGuid() }
-            let mutable grant = if denyAll then None else Some RepositoryRead
-            let checks = ResizeArray<Operation>()
-            let reads = ResizeArray<string>()
-            let commands = ResizeArray<ValidationSetCommand * string>()
-            let statuses = ResizeArray<int>()
-            let created: ValidationSetEvent = { Event = ValidationSetEventType.Created snapshot; Metadata = EventMetadata.New "saved" "test" }
-            let history = ResizeArray<ValidationSetEvent>([ created ])
+            let owner, organization, repository = snapshot.OwnerId, snapshot.OrganizationId, snapshot.RepositoryId
+            let factory = DispatchProxy.Create<IGrainFactory, ValidationSetGrainFactory>()
+            let proxy = factory :?> ValidationSetGrainFactory
+            proxy.Id <- snapshot.ValidationSetId
+            let session = RouteSession(proxy)
+            Grace.Actors.Context.setOrleansClient factory
 
             let evaluator =
                 { new IGracePermissionEvaluator with
                     member _.CheckForRouteAsync(_, _, operation, resource) =
                         Assert.That(resource, Is.EqualTo(Resource.Repository(owner, organization, repository)))
-                        checks.Add operation
+                        session.Checks.Add operation
 
                         let answer =
-                            if grant = Some operation then
+                            if session.Grant = Some operation then
                                 Allowed "synthetic grant"
                             else
                                 Denied "other permission"
@@ -85,37 +91,6 @@ module ValidationSetPositive =
                     member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility lookup."
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment lookup."
                 }
-
-            let recorder =
-                { new IValidationSetActor with
-                    member _.Get correlation =
-                        Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
-                        reads.Add correlation
-                        Task.FromResult(Some snapshot)
-
-                    member _.Handle command metadata =
-                        Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
-                        commands.Add((command, metadata.CorrelationId))
-                        // Record what reached the actor boundary without applying a command or writing storage.
-                        let recorded =
-                            match command with
-                            | ValidationSetCommand.Update dto -> ValidationSetEventType.Updated dto
-                            | ValidationSetCommand.DeleteLogical(force, reason) -> ValidationSetEventType.LogicalDeleted(force, reason)
-                            | ValidationSetCommand.Create _ -> failwith "Unexpected Create."
-
-                        let entry: ValidationSetEvent = { Event = recorded; Metadata = metadata }
-                        history.Add entry
-                        Task.FromResult(Ok(GraceReturnValue.Create "recorded" metadata.CorrelationId))
-
-                    member _.GetEvents _ = failwith "Unexpected event read."
-                    member _.Exists _ = failwith "Unexpected existence read."
-                    member _.IsDeleted _ = failwith "Unexpected deletion read."
-                }
-
-            let factory = DispatchProxy.Create<IGrainFactory, ValidationSetGrainFactory>()
-            (factory :?> ValidationSetGrainFactory).Id <- id
-            (factory :?> ValidationSetGrainFactory).Actor <- box recorder
-            Grace.Actors.Context.setOrleansClient factory
 
             use services =
                 ServiceCollection()
@@ -170,7 +145,7 @@ module ValidationSetPositive =
                     use activity = new Diagnostics.Activity("validation-set-request")
                     activity.Start() |> ignore
                     do! invoke.Invoke context
-                    statuses.Add context.Response.StatusCode
+                    session.Statuses.Add context.Response.StatusCode
                     let body = Encoding.UTF8.GetString(output.ToArray())
 
                     let response =
@@ -185,98 +160,158 @@ module ValidationSetPositive =
             handler.UseProxy <- false
             handler.ConnectCallback <- Func<_, _, _>(connect)
 
-            /// Check the actual response, not just an SDK error that could also come from a failed transport.
-            let assertForbidden (route: string) (operations: Operation array) =
-                Assert.That(statuses.ToArray(), Is.EqualTo [| StatusCodes.Status403Forbidden |], route)
-                Assert.That(checks.ToArray(), Is.EquivalentTo operations, route)
-                Assert.That(reads, Is.Empty, route)
-                Assert.That(commands, Is.Empty, route)
-                Assert.That(history.ToArray(), Is.EqualTo [| created |], route)
+            Grace.Actors.Context.setPubSubSettings GracePubSubSettings.Empty
+            do! exercise session
+        }
 
-            let! result =
-                Grace.SDK.ValidationSet.Get(GetValidationSetParameters(RepositoryId = string repository, ValidationSetId = string id, CorrelationId = "read"))
+    /// Keep the Repository visible while granting one operation at a time or refusing all operations.
+    let run denyAll =
+        let owner, organization, repository, id, branch = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
-            if denyAll then
-                assertForbidden "get" [| RepositoryRead |]
-                Assert.That(Result.isError result, Is.True)
-            else
-                match result with
-                | Error error -> Assert.Fail error.Error
-                | Ok response ->
-                    Assert.That(response.ReturnValue.ValidationSetId, Is.EqualTo id)
-                    Assert.That(response.ReturnValue.RepositoryId, Is.EqualTo repository)
-                    Assert.That(response.CorrelationId, Is.EqualTo "read")
+        let snapshot =
+            { ValidationSetDto.Default with
+                OwnerId = owner
+                OrganizationId = organization
+                RepositoryId = repository
+                ValidationSetId = id
+                TargetBranchId = Guid.NewGuid()
+            }
 
-                Assert.That(checks.ToArray(), Is.EqualTo [| RepositoryRead |])
-                Assert.That(reads.ToArray(), Is.EqualTo [| "read" |])
-                Assert.That(commands, Is.Empty)
+        /// Record calls without executing any actor commands.
+        let exercise (session: RouteSession) =
+            task {
+                session.Grant <- if denyAll then None else Some RepositoryRead
+                let checks = session.Checks
+                let statuses = session.Statuses
+                let reads = ResizeArray<string>()
+                let commands = ResizeArray<ValidationSetCommand * string>()
+                let created: ValidationSetEvent = { Event = ValidationSetEventType.Created snapshot; Metadata = EventMetadata.New "saved" "test" }
+                let history = ResizeArray<ValidationSetEvent>([ created ])
 
-            let commandGrants = if denyAll then [ None ] else [ Some RepositoryWrite; Some RepositoryAdmin ]
+                let recorder =
+                    { new IValidationSetActor with
+                        member _.Get correlation =
+                            Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
+                            reads.Add correlation
+                            Task.FromResult(Some snapshot)
 
-            for commandGrant in commandGrants do
-                grant <- commandGrant
+                        member _.Handle command metadata =
+                            Assert.That(RequestContext.Get(nameof RepositoryId), Is.EqualTo repository)
+                            commands.Add((command, metadata.CorrelationId))
+                            // Record what reached the actor boundary without applying a command or writing storage.
+                            let recorded =
+                                match command with
+                                | ValidationSetCommand.Update dto -> ValidationSetEventType.Updated dto
+                                | ValidationSetCommand.DeleteLogical(force, reason) -> ValidationSetEventType.LogicalDeleted(force, reason)
+                                | ValidationSetCommand.Create _ -> failwith "Unexpected Create."
 
-                let update =
-                    UpdateValidationSetParameters(
-                        RepositoryId = string repository,
-                        ValidationSetId = string id,
-                        TargetBranchId = string branch,
-                        CorrelationId = "update"
+                            let entry: ValidationSetEvent = { Event = recorded; Metadata = metadata }
+                            history.Add entry
+                            Task.FromResult(Ok(GraceReturnValue.Create "recorded" metadata.CorrelationId))
+
+                        member _.GetEvents _ = failwith "Unexpected event read."
+                        member _.Exists _ = failwith "Unexpected existence read."
+                        member _.IsDeleted _ = failwith "Unexpected deletion read."
+                    }
+
+                session.UseActor recorder
+
+                /// Check the actual response, not just an SDK error that could also come from a failed transport.
+                let assertForbidden (route: string) (operations: Operation array) =
+                    Assert.That(statuses.ToArray(), Is.EqualTo [| StatusCodes.Status403Forbidden |], route)
+                    Assert.That(checks.ToArray(), Is.EquivalentTo operations, route)
+                    Assert.That(reads, Is.Empty, route)
+                    Assert.That(commands, Is.Empty, route)
+                    Assert.That(history.ToArray(), Is.EqualTo [| created |], route)
+
+                let! result =
+                    Grace.SDK.ValidationSet.Get(
+                        GetValidationSetParameters(RepositoryId = string repository, ValidationSetId = string id, CorrelationId = "read")
                     )
 
-                update.Rules <-
-                    [
-                        { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
-                    ]
+                if denyAll then
+                    assertForbidden "get" [| RepositoryRead |]
+                    Assert.That(Result.isError result, Is.True)
+                else
+                    match result with
+                    | Error error -> Assert.Fail error.Error
+                    | Ok response ->
+                        Assert.That(response.ReturnValue.ValidationSetId, Is.EqualTo id)
+                        Assert.That(response.ReturnValue.RepositoryId, Is.EqualTo repository)
+                        Assert.That(response.CorrelationId, Is.EqualTo "read")
 
-                update.Validations <-
-                    [
-                        { Name = "compile"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = false }
-                    ]
+                    Assert.That(checks.ToArray(), Is.EqualTo [| RepositoryRead |])
+                    Assert.That(reads.ToArray(), Is.EqualTo [| "read" |])
+                    Assert.That(commands, Is.Empty)
 
-                let expected = { snapshot with TargetBranchId = branch; Rules = update.Rules; Validations = update.Validations }
+                let commandGrants = if denyAll then [ None ] else [ Some RepositoryWrite; Some RepositoryAdmin ]
 
-                for isUpdate in [ true; false ] do
-                    statuses.Clear()
-                    checks.Clear()
-                    reads.Clear()
-                    commands.Clear()
-                    let correlation = if isUpdate then "update" else "delete"
+                for commandGrant in commandGrants do
+                    session.Grant <- commandGrant
 
-                    let! answer =
-                        if isUpdate then
-                            Grace.SDK.ValidationSet.Update update
-                        else
-                            Grace.SDK.ValidationSet.Delete(
-                                DeleteValidationSetParameters(
-                                    RepositoryId = string repository,
-                                    ValidationSetId = string id,
-                                    Force = true,
-                                    DeleteReason = "retired",
-                                    CorrelationId = correlation
+                    let update =
+                        UpdateValidationSetParameters(
+                            RepositoryId = string repository,
+                            ValidationSetId = string id,
+                            TargetBranchId = string branch,
+                            CorrelationId = "update"
+                        )
+
+                    update.Rules <-
+                        [
+                            { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
+                        ]
+
+                    update.Validations <-
+                        [
+                            { Name = "compile"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = false }
+                        ]
+
+                    let expected = { snapshot with TargetBranchId = branch; Rules = update.Rules; Validations = update.Validations }
+
+                    for isUpdate in [ true; false ] do
+                        statuses.Clear()
+                        checks.Clear()
+                        reads.Clear()
+                        commands.Clear()
+                        let correlation = if isUpdate then "update" else "delete"
+
+                        let! answer =
+                            if isUpdate then
+                                Grace.SDK.ValidationSet.Update update
+                            else
+                                Grace.SDK.ValidationSet.Delete(
+                                    DeleteValidationSetParameters(
+                                        RepositoryId = string repository,
+                                        ValidationSetId = string id,
+                                        Force = true,
+                                        DeleteReason = "retired",
+                                        CorrelationId = correlation
+                                    )
                                 )
-                            )
 
-                    match commandGrant with
-                    | None ->
-                        assertForbidden correlation [| RepositoryAdmin; RepositoryWrite |]
-                        Assert.That(Result.isError answer, Is.True)
-                    | Some permission ->
-                        match answer with
-                        | Error error -> Assert.Fail error.Error
-                        | Ok response ->
-                            Assert.That(response.ReturnValue, Is.EqualTo "recorded")
-                            Assert.That(response.CorrelationId, Is.EqualTo correlation)
+                        match commandGrant with
+                        | None ->
+                            assertForbidden correlation [| RepositoryAdmin; RepositoryWrite |]
+                            Assert.That(Result.isError answer, Is.True)
+                        | Some permission ->
+                            match answer with
+                            | Error error -> Assert.Fail error.Error
+                            | Ok response ->
+                                Assert.That(response.ReturnValue, Is.EqualTo "recorded")
+                                Assert.That(response.CorrelationId, Is.EqualTo correlation)
 
-                        Assert.That(checks, Does.Contain permission)
-                        Assert.That(checks |> Seq.forall (fun op -> op = RepositoryAdmin || op = RepositoryWrite), Is.True)
-                        let command, actualCorrelation = Seq.exactlyOne commands
-                        Assert.That(actualCorrelation, Is.EqualTo correlation)
+                            Assert.That(checks, Does.Contain permission)
+                            Assert.That(checks |> Seq.forall (fun op -> op = RepositoryAdmin || op = RepositoryWrite), Is.True)
+                            let command, actualCorrelation = Seq.exactlyOne commands
+                            Assert.That(actualCorrelation, Is.EqualTo correlation)
 
-                        if isUpdate then
-                            Assert.That(reads.ToArray(), Is.EqualTo [| correlation |])
-                            Assert.That(command, Is.EqualTo(ValidationSetCommand.Update expected))
-                        else
-                            Assert.That(reads, Is.Empty)
-                            Assert.That(command, Is.EqualTo(ValidationSetCommand.DeleteLogical(true, "retired")))
-        }
+                            if isUpdate then
+                                Assert.That(reads.ToArray(), Is.EqualTo [| correlation |])
+                                Assert.That(command, Is.EqualTo(ValidationSetCommand.Update expected))
+                            else
+                                Assert.That(reads, Is.Empty)
+                                Assert.That(command, Is.EqualTo(ValidationSetCommand.DeleteLogical(true, "retired")))
+            }
+
+        withRoutes snapshot exercise
