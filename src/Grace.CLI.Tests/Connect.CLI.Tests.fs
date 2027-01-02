@@ -1520,7 +1520,9 @@ module ConnectTests =
                         // The console wraps long lines, so compare the words without their line breaks.
                         let words = String.Join(' ', output.Split([| ' '; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries))
                         Assert.That(words, Does.Contain "Connect did not finish", command)
-                        Assert.That(words, Does.Contain "interrupted", command)
+                        // A hard wrap can split the directory name. Keep actual spaces distinct from line breaks.
+                        let pathOutput = if arguments = [| "status" |] then output.ReplaceLineEndings("") else output
+                        Assert.That(pathOutput, Does.Contain "interrupted", command)
                         Assert.That(words, Does.Contain "Connect in a new directory", command)
 
                     // Naming the directory from outside it must give the same refusal as running inside it.

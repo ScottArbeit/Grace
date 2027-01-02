@@ -289,9 +289,8 @@ On failure, onboarding writes artifacts under `.grace/logs`:
 - `start-debuglocal-<run-id>.stdout.log`
 - `start-debuglocal-<run-id>.stderr.log`
 - `start-debuglocal-<run-id>.failure.json`
-- `start-debuglocal-<run-id>.runtime-metadata.json`
 
-These capture failure classification, retryability, cleanup notes, and runtime metadata for troubleshooting.
+The failure summary includes the failure classification and cleanup notes.
 
 ## Environment Variables (Canonical List)
 

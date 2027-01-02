@@ -273,7 +273,6 @@ function New-FailureInfo(
   [string] $Stage,
   [string] $Classification,
   [Nullable[int]] $StatusCode,
-  [bool] $Retryable,
   [string] $Message,
   [string] $Hint
 ) {
@@ -281,7 +280,6 @@ function New-FailureInfo(
     Stage          = $Stage
     Classification = $Classification
     StatusCode     = $StatusCode
-    Retryable      = $Retryable
     Message        = $Message
     Hint           = $Hint
   }
@@ -333,35 +331,29 @@ function Get-WebFailureInfo(
 
   $statusCode = Get-HttpStatusCode -ErrorRecord $ErrorRecord
   $classification = "unknown"
-  $retryable = $false
-  $hint = "Check AppHost logs and runtime metadata snapshot for details."
+  $hint = "Check the AppHost logs for details."
 
   if ($null -ne $statusCode) {
     if ($statusCode -in @(401, 403)) {
       $classification = "authorization"
-      $retryable = $false
       $hint =
         "Ensure '$BootstrapUserId' is in grace__authz__bootstrap__system_admin_users, and verify GRACE_TESTING=1 for local TestAuth."
     } elseif ($statusCode -in @(400, 404)) {
       $classification = "configuration"
-      $retryable = $false
       $hint =
         "Verify DebugLocal configuration is active and auth endpoints are available at $GraceServerUri."
     } elseif ($statusCode -in @(408, 425, 429) -or $statusCode -ge 500) {
       $classification = "transient"
-      $retryable = $true
       $hint =
         "The server may still be converging. The script will retry bounded transient failures."
     }
   } else {
     if ($message -match "(?i)timed out|timeout|refused|actively refused|connection reset|remote name could not be resolved|no such host|503") {
       $classification = "transient"
-      $retryable = $true
       $hint =
         "The server appears unreachable or still starting. Verify startup logs and wait for health readiness."
     } elseif ($message -match "(?i)certificate|ssl|tls") {
       $classification = "configuration"
-      $retryable = $false
       $hint =
         "TLS configuration failed for local endpoint. Verify URI and local certificate setup."
     }
@@ -371,8 +363,7 @@ function Get-WebFailureInfo(
     $hint = "$hint You can bypass this preflight with -SkipAuthProbe if intentionally testing without auth probe."
   }
 
-  if ($Stage -eq "token bootstrap" -and $retryable) {
-    $retryable = $false
+  if ($Stage -eq "token bootstrap" -and $classification -eq "transient") {
     $hint = "The PAT create outcome may be uncertain, so the request was not replayed. Inspect the preserved failure and server logs before retrying with a new token name."
   }
 
@@ -380,7 +371,6 @@ function Get-WebFailureInfo(
     -Stage $Stage `
     -Classification $classification `
     -StatusCode $statusCode `
-    -Retryable $retryable `
     -Message $message `
     -Hint $hint
 }
@@ -441,7 +431,6 @@ function Invoke-TokenBootstrap(
     $stopwatch.Stop()
     return [pscustomobject]@{
       Response       = $response
-      Attempts       = 1
       ElapsedSeconds = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
     }
   } catch {
@@ -501,11 +490,9 @@ function Get-DebugLocalDotnetProcesses([string] $ProjectPath, [string] $LaunchPr
 
 function Stop-ProcessWithDiagnostics(
   [int] $ProcessId,
-  [int] $WaitSeconds,
-  [string] $Context
+  [int] $WaitSeconds
 ) {
   $result = [ordered]@{
-    Context   = $Context
     ProcessId = $ProcessId
     Success   = $false
     Message   = ""
@@ -560,33 +547,7 @@ function Write-LogTail([string] $LogPath, [int] $TailLines = 20) {
   }
 }
 
-function Save-RuntimeMetadataSnapshot(
-  [string] $RepoRoot,
-  [string] $ScriptDirectory,
-  [string] $LogRoot,
-  [string] $RunId,
-  [System.Collections.Generic.List[string]] $DiagnosticsNotes
-) {
-  $metadataScriptPath = Join-Path $ScriptDirectory "collect-runtime-metadata.ps1"
-  if (-not (Test-Path $metadataScriptPath)) {
-    $DiagnosticsNotes.Add("Runtime metadata script was not found at '$metadataScriptPath'.")
-    return $null
-  }
-
-  $metadataPath = Join-Path $LogRoot "start-debuglocal-$RunId.runtime-metadata.json"
-  try {
-    & $metadataScriptPath -WorkspacePath $RepoRoot -OutputFormat Json -OutputPath $metadataPath | Out-Null
-    $DiagnosticsNotes.Add("Runtime metadata snapshot written to '$metadataPath'.")
-    return $metadataPath
-  } catch {
-    $DiagnosticsNotes.Add("Failed to write runtime metadata snapshot: $($_.Exception.Message)")
-    return $null
-  }
-}
-
 function Write-FailureDiagnostics(
-  [string] $RepoRoot,
-  [string] $ScriptDirectory,
   [string] $LogRoot,
   [string] $RunId,
   [string] $GraceServerUri,
@@ -611,9 +572,8 @@ function Write-FailureDiagnostics(
       -Stage "startup workflow" `
       -Classification "unknown" `
       -StatusCode $null `
-      -Retryable $false `
       -Message $fallbackMessage `
-      -Hint "Inspect logs and runtime metadata for root cause."
+      -Hint "Check the AppHost logs for startup errors."
   }
 
   Write-Detail "Failure stage: $($script:LastFailureInfo.Stage)" "Red"
@@ -623,17 +583,6 @@ function Write-FailureDiagnostics(
     Write-Detail "HTTP status: $($script:LastFailureInfo.StatusCode)" "Red"
   }
   Write-Detail "Suggested next step: $($script:LastFailureInfo.Hint)" "Yellow"
-
-  $runtimeMetadataPath = Save-RuntimeMetadataSnapshot `
-    -RepoRoot $RepoRoot `
-    -ScriptDirectory $ScriptDirectory `
-    -LogRoot $LogRoot `
-    -RunId $RunId `
-    -DiagnosticsNotes $CleanupNotes
-
-  if (-not [string]::IsNullOrWhiteSpace($runtimeMetadataPath)) {
-    Write-Detail "Runtime metadata: $runtimeMetadataPath" "Yellow"
-  }
 
   if (-not [string]::IsNullOrWhiteSpace($StdoutLog)) {
     Write-Detail "AppHost stdout log: $StdoutLog" "Yellow"
@@ -657,7 +606,6 @@ function Write-FailureDiagnostics(
     hint = $script:LastFailureInfo.Hint
     stdout_log = $StdoutLog
     stderr_log = $StderrLog
-    runtime_metadata = $runtimeMetadataPath
     cleanup_notes = @($CleanupNotes)
   }
 
@@ -1177,7 +1125,7 @@ try {
       Write-Step "Detected $($staleProcesses.Count) stale DebugLocal AppHost process(es); cleaning up before startup." "Yellow"
       foreach ($staleProcess in $staleProcesses) {
         Write-Detail "Stale process PID $($staleProcess.ProcessId): $($staleProcess.CommandLine)" "Yellow"
-        $cleanupResult = Stop-ProcessWithDiagnostics -ProcessId $staleProcess.ProcessId -WaitSeconds $CleanupWaitSeconds -Context "stale-process-cleanup"
+        $cleanupResult = Stop-ProcessWithDiagnostics -ProcessId $staleProcess.ProcessId -WaitSeconds $CleanupWaitSeconds
         $note = "stale-process-cleanup pid=$($cleanupResult.ProcessId) success=$($cleanupResult.Success) message='$($cleanupResult.Message)'"
         $cleanupNotes.Add($note)
         Write-Detail $note ($(if ($cleanupResult.Success) { "Green" } else { "Red" }))
@@ -1217,11 +1165,11 @@ try {
       if ($null -ne $appHostProcess -and $appHostProcess.HasExited) {
         $message = "AppHost exited early with code $($appHostProcess.ExitCode)."
         Write-Detail $message "Red"
-        Set-LastFailureInfo -FailureInfo (New-FailureInfo -Stage "server startup" -Classification "configuration" -StatusCode $null -Retryable $false -Message $message -Hint "Inspect AppHost logs for startup errors and launch profile configuration.")
+        Set-LastFailureInfo -FailureInfo (New-FailureInfo -Stage "server startup" -Classification "configuration" -StatusCode $null -Message $message -Hint "Inspect AppHost logs for startup errors and launch profile configuration.")
       } else {
         $message = "Grace.Server health check timed out after $StartupTimeoutSeconds second(s)."
         Write-Detail $message "Red"
-        Set-LastFailureInfo -FailureInfo (New-FailureInfo -Stage "server startup" -Classification "transient" -StatusCode $null -Retryable $true -Message $message -Hint "The runtime did not reach healthy state in time. Check AppHost logs and consider increasing -StartupTimeoutSeconds.")
+        Set-LastFailureInfo -FailureInfo (New-FailureInfo -Stage "server startup" -Classification "transient" -StatusCode $null -Message $message -Hint "The runtime did not reach healthy state in time. Check AppHost logs and consider increasing -StartupTimeoutSeconds.")
       }
 
       throw "Grace.Server did not become healthy at $healthUrl."
@@ -1262,7 +1210,7 @@ try {
       -BootstrapUserId $resolvedBootstrapUserId `
       -RequestBodyJson $requestBody
 
-    Write-Detail "Token bootstrap completed in $($tokenBootstrapResult.Attempts) attempt(s), $($tokenBootstrapResult.ElapsedSeconds)s total." "Green"
+    Write-Detail "Token bootstrap completed in $($tokenBootstrapResult.ElapsedSeconds)s total." "Green"
 
     $token = Get-BootstrapTokenValue -Response $tokenBootstrapResult.Response
 
@@ -1272,7 +1220,6 @@ try {
           -Stage "token bootstrap" `
           -Classification "unknown" `
           -StatusCode $null `
-          -Retryable $false `
           -Message "Token endpoint returned success, but token value was empty." `
           -Hint "Verify auth response shape and inspect server logs for serialization or contract errors."
       )
@@ -1341,7 +1288,7 @@ try {
   if ($failed) {
     if ($null -ne $appHostProcess -and $startedAppHostThisRun) {
       Write-Step "Running failure-path cleanup for AppHost process." "Yellow"
-      $cleanupResult = Stop-ProcessWithDiagnostics -ProcessId $appHostProcess.Id -WaitSeconds $CleanupWaitSeconds -Context "failure-cleanup"
+      $cleanupResult = Stop-ProcessWithDiagnostics -ProcessId $appHostProcess.Id -WaitSeconds $CleanupWaitSeconds
       $note = "failure-cleanup pid=$($cleanupResult.ProcessId) success=$($cleanupResult.Success) message='$($cleanupResult.Message)'"
       $cleanupNotes.Add($note)
       Write-Detail $note ($(if ($cleanupResult.Success) { "Green" } else { "Red" }))
@@ -1356,8 +1303,6 @@ try {
     }
 
     Write-FailureDiagnostics `
-      -RepoRoot $repoRoot `
-      -ScriptDirectory $scriptDir `
       -LogRoot $logRoot `
       -RunId $runId `
       -GraceServerUri $GraceServerUri `

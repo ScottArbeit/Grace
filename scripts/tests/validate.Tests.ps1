@@ -3,7 +3,7 @@ param()
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
-# Runs validate.ps1 -Full in a child pwsh, as CI does, with a native dotnet shim first on PATH (dotnet.cmd on Windows,
+# Runs validate.ps1 -Full in a child pwsh, as CI does, with a native dotnet shim first on PATH (dotnet.exe on Windows,
 # an executable dotnet script elsewhere) that runs dotnet-shim.ps1 in its own pwsh. The shim records the arguments
 # validate.ps1 passed, then runs the real dotnet test against the small fixture project in validate-hang-fixture instead
 # of src/Grace.slnx, with a 3-second hang timeout instead of 10 minutes, and turns a failure into exit code 42. After
@@ -36,8 +36,12 @@ $script:nativeExitPath = $null
 $script:inconclusiveReason = $null
 
 $shim = @'
-$received = [string[]]$args
-[IO.File]::WriteAllLines($env:GRACE_VALIDATE_TEST_ARGUMENTS, $received)
+if ($IsWindows) {
+    $received = [IO.File]::ReadAllLines($env:GRACE_VALIDATE_TEST_ARGUMENTS)
+} else {
+    $received = [string[]]$args
+    [IO.File]::WriteAllLines($env:GRACE_VALIDATE_TEST_ARGUMENTS, $received)
+}
 $forwarded = [Collections.Generic.List[string]]::new()
 for ($i = 0; $i -lt $received.Length; $i++) {
     if ($received[$i] -ceq 'src/Grace.slnx') {
@@ -257,8 +261,37 @@ try {
     Copy-Item -Path (Join-Path $PSScriptRoot 'validate-hang-fixture') -Destination $fixture -Recurse
     [IO.File]::WriteAllText((Join-Path $shimDirectory 'dotnet-shim.ps1'), $shim)
     if ($IsWindows) {
-        [IO.File]::WriteAllText((Join-Path $shimDirectory 'dotnet.cmd'),
-            "@pwsh -NoProfile -File `"%~dp0dotnet-shim.ps1`" %*`r`n@exit /b %ERRORLEVEL%`r`n")
+        # The Windows job launcher starts a native executable. Avoid a second round of parsing by cmd.exe.
+        # Windows PowerShell can compile the stand-in without a project or package restore.
+        $source = @"
+using System;
+using System.Diagnostics;
+using System.IO;
+
+/// <summary>Record the native argument vector and return the existing test script's exit code.</summary>
+public static class ValidateDotnet {
+    /// <summary>Pass arguments through the case's existing file, so paths with spaces stay intact.</summary>
+    public static int Main(string[] args) {
+        File.WriteAllLines(Environment.GetEnvironmentVariable("GRACE_VALIDATE_TEST_ARGUMENTS"), args);
+        var script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dotnet-shim.ps1");
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("GRACE_VALIDATE_TEST_PWSH"),
+            "-NoProfile -NonInteractive -File \"" + script + "\"") { UseShellExecute = false };
+        using (var child = Process.Start(start)) {
+            child.WaitForExit();
+            return child.ExitCode;
+        }
+    }
+}
+"@
+        Set-TestEnvironment 'GRACE_VALIDATE_TEST_PWSH' (Join-Path $PSHOME 'pwsh.exe')
+        [IO.File]::WriteAllText((Join-Path $shimDirectory 'ValidateDotnet.cs'), $source)
+        Push-Location $shimDirectory
+        try {
+            & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -Command 'Add-Type -Path ./ValidateDotnet.cs -OutputAssembly ./dotnet.exe -OutputType ConsoleApplication'
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath './dotnet.exe')) { throw 'Could not build the dotnet stand-in.' }
+        } finally {
+            Pop-Location
+        }
     } else {
         $launcher = Join-Path $shimDirectory 'dotnet'
         [IO.File]::WriteAllText($launcher, "#!/bin/sh`nexec pwsh -NoProfile -File `"`$(dirname `"`$0`")/dotnet-shim.ps1`" `"`$@`"`n")
