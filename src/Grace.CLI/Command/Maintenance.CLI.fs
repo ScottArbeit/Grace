@@ -622,9 +622,6 @@ module Maintenance =
                     return renderMaintenanceError parseResult message
             else
                 for error in directoryVersionErrors do
-                    if showOutput && error.Error.Contains("TRetval") then
-                        logToConsole $"********* {error.Error}"
-
                     AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
                 if showOutput then

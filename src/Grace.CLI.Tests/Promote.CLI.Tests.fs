@@ -14,7 +14,7 @@ open System.IO
 open System.Text.Json
 open System.Threading.Tasks
 
-/// Exercises Promote with in-memory status and SDK replies, without dispatching a command.
+/// Exercises Promote with in-memory SDK replies, without dispatching a command.
 [<NonParallelizable>]
 module PromoteOutputTests =
     /// Missing and blank messages must skip the handler and honor the selected output format.
@@ -153,9 +153,6 @@ module PromoteOutputTests =
 
                 let promote =
                     Branch.promotionHandlerWith
-                        (fun () ->
-                            calls.Add("status")
-                            Task.FromResult(GraceStatus.Default))
                         (fun _ -> reply "branch" child)
                         (fun _ -> reply "parent" parent)
                         (fun _ -> reply "references" (Seq.singleton commit))
@@ -184,17 +181,17 @@ module PromoteOutputTests =
 
                 let expectedSteps, expectedError =
                     match scenario with
-                    | "empty" -> 3, Some(BranchError.getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
-                    | "stale" -> 4, Some(BranchError.getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
-                    | "promote error" -> 5, Some scenario
-                    | "rebase error" -> 6, Some scenario
-                    | _ -> 6, None
+                    | "empty" -> 2, Some(BranchError.getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
+                    | "stale" -> 3, Some(BranchError.getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
+                    | "promote error" -> 4, Some scenario
+                    | "rebase error" -> 5, Some scenario
+                    | _ -> 5, None
 
-                let steps = [| "status"; "branch"; "parent"; "references"; "promote"; "rebase" |]
+                let steps = [| "branch"; "parent"; "references"; "promote"; "rebase" |]
 
                 Assert.That(calls.ToArray(), Is.EqualTo(steps[.. expectedSteps - 1]))
 
-                if expectedSteps >= 5 then
+                if expectedSteps >= 4 then
                     let request: PromoteParameters = promotion.Value
                     Assert.That(request.BranchId, Is.EqualTo(string parentId))
                     Assert.That(request.SourceBranchId, Is.EqualTo(childId))
@@ -202,7 +199,7 @@ module PromoteOutputTests =
                     Assert.That(request.Message, Is.EqualTo("text"))
                     Assert.That(request.ReferenceId, Is.EqualTo(requestedId))
 
-                if expectedSteps = 6 then
+                if expectedSteps = 5 then
                     let request: RebaseParameters = rebase.Value
                     Assert.That(request.BranchId, Is.EqualTo(string childId))
                     Assert.That(request.BasedOn, Is.EqualTo(returnedId))
