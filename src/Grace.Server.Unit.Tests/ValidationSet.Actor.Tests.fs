@@ -4,6 +4,7 @@ open Grace.Actors.Interfaces
 open Grace.Actors.ValidationSet
 open Grace.Shared
 open Grace.Shared.Parameters.Validation
+open Grace.Shared.Validation.Errors
 open Grace.Types.Authorization
 open Grace.Types.Automation
 open Grace.Types.Common
@@ -93,6 +94,10 @@ module ValidationSetActorChild =
     /// Exercise logical deletion with fabricated assignments and an in-memory event store.
     [<Literal>]
     let SdkDelete = "sdk-delete-readback"
+
+    /// Compare absent and mismatched snapshots within a single synthetic request scope.
+    [<Literal>]
+    let Ownership = "ownership"
 
     /// Update as the first command, then Create.
     [<Literal>]
@@ -307,6 +312,106 @@ module ValidationSetActorChild =
 
         ValidationSetPositive.withRoutes original exercise
 
+    /// Keep the request fixed and vary only the events supplied to each in-memory activation.
+    let private ownershipAsync () =
+        let matching = { validationSet createdBranchId with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid() }
+        let mismatched = { matching with RepositoryId = Guid.NewGuid() }
+
+        /// Seed a saved snapshot without sending a command or selecting a storage partition.
+        let created dto : ValidationSetEvent = { Event = ValidationSetEventType.Created dto; Metadata = EventMetadata.New "seed" "test" }
+
+        /// Compare each route with its own missing response, including non-timing SDK properties.
+        let exercise (session: ValidationSetPositive.RouteSession) =
+            task {
+                let repository, id = string repositoryId, string validationSetId
+                let get = GetValidationSetParameters(RepositoryId = repository, ValidationSetId = id, CorrelationId = "get")
+
+                let update =
+                    UpdateValidationSetParameters(
+                        RepositoryId = repository,
+                        ValidationSetId = id,
+                        TargetBranchId = string updatedBranchId,
+                        CorrelationId = "update"
+                    )
+
+                update.Rules <-
+                    [
+                        { EventTypes = [ AutomationEventType.ValidationRequested ]; BranchNameGlob = "release/*" }
+                    ]
+
+                update.Validations <-
+                    [
+                        { Name = "compile"; Version = "2"; ExecutionMode = ValidationExecutionMode.AsyncCallback; RequiredForApply = false }
+                    ]
+
+                let delete = DeleteValidationSetParameters(RepositoryId = repository, ValidationSetId = id, DeleteReason = "test", CorrelationId = "delete")
+
+                /// Ignore the server timestamp and the elapsed time added by the SDK.
+                let missing (correlation: string) grant (request: unit -> Task<Result<unit, GraceError>>) (events: ValidationSetEvent list) =
+                    task {
+                        let state = ValidationSetTestState(events)
+                        let! actor = activateAsync state
+                        let! before = if events.IsEmpty then Task.FromResult None else actor.Get "before"
+                        session.UseActor actor
+                        session.Grant <- Some grant
+                        session.Statuses.Clear()
+                        let! result = request ()
+                        Assert.That(session.Statuses.ToArray(), Is.EqualTo [| 400 |], correlation)
+                        Assert.That(state.ReadCount, Is.Zero)
+                        Assert.That(state.WriteCount, Is.Zero)
+                        Assert.That(state.StoredEvents.ToArray(), Is.EqualTo(List.toArray events))
+                        let! history = actor.GetEvents "history"
+                        Assert.That(Seq.toArray history, Is.EqualTo(List.toArray events))
+
+                        if List.isEmpty events then
+                            Assert.That(state.Deactivations.Requests, Is.EqualTo 1)
+                        else
+                            let! current = actor.Get "check"
+                            Assert.That(before |> Option.map (fun dto -> dto.RepositoryId), Is.EqualTo(Some mismatched.RepositoryId))
+                            Assert.That(current, Is.EqualTo before)
+                            Assert.That(state.Deactivations.Requests, Is.Zero)
+
+                        match result with
+                        | Ok _ -> return failwith $"Unexpected {correlation} success."
+                        | Error error ->
+                            Assert.That(error.CorrelationId, Is.EqualTo correlation)
+                            Assert.That(error.Error, Is.EqualTo(ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist))
+                            error.Properties.Remove("ServerResponseTime") |> ignore
+                            return JsonSerializer.SerializeToNode({ error with EventTime = NodaTime.Instant.MinValue }, Constants.JsonSerializerOptions)
+                    }
+
+                /// Discard successful payloads of different types. All three calls must fail here.
+                let reply (work: Task<Result<'T, GraceError>>) =
+                    task {
+                        let! result = work
+                        return Result.map ignore result
+                    }
+
+                for check in
+                    [
+                        missing "get" RepositoryRead (fun () -> reply (Grace.SDK.ValidationSet.Get get))
+                        missing "update" RepositoryWrite (fun () -> reply (Grace.SDK.ValidationSet.Update update))
+                        missing "delete" RepositoryWrite (fun () -> reply (Grace.SDK.ValidationSet.Delete delete))
+                    ] do
+                    let! warm = check [ created mismatched ]
+                    let! absent = check []
+                    Assert.That(Nodes.JsonNode.DeepEquals(warm, absent), Is.True, $"Expected {absent}, received {warm}")
+
+                    // Model the next activation explicitly. Orleans scheduling and partition selection are outside this fixture.
+                    let saved = ValidationSetTestState([ created matching ])
+                    let! next = activateAsync saved
+                    session.UseActor next
+                    session.Grant <- Some RepositoryRead
+                    let! current = readViaSdk "after-miss"
+                    Assert.That(current.ValidationSetId, Is.EqualTo validationSetId)
+                    Assert.That(current.RepositoryId, Is.EqualTo repositoryId)
+                    Assert.That(current.TargetBranchId, Is.EqualTo createdBranchId)
+                    Assert.That(saved.ReadCount, Is.Zero)
+                    Assert.That(saved.WriteCount, Is.Zero)
+            }
+
+        ValidationSetPositive.withRoutes matching exercise
+
     /// Only an absent record should release its activation. No read should reload or write storage.
     let private readLifecycleAsync () =
         task {
@@ -414,6 +519,9 @@ module ValidationSetActorChild =
 
             let outcomes =
                 match scenario with
+                | Ownership ->
+                    (ownershipAsync ()).GetAwaiter().GetResult()
+                    [||]
                 | SdkDelete ->
                     (sdkDeleteAsync ()).GetAwaiter().GetResult()
                     [||]
@@ -514,6 +622,10 @@ type ValidationSetActorTests() =
     /// Check Delete and subsequent SDK Get on both the original and a replayed activation.
     [<Test>]
     member _.ValidationSetSdkDeleteReadback() = runChild ValidationSetActorChild.SdkDelete |> ignore
+
+    /// Check missing responses, saved history and subsequent reads using one fabricated request scope.
+    [<Test>]
+    member _.ValidationSetOwnershipLifecycle() = runChild ValidationSetActorChild.Ownership |> ignore
 
     /// The actor refuses Update and DeleteLogical before Create, holds and writes nothing, and still accepts Create.
     [<TestCase(ValidationSetActorChild.UpdateBeforeCreate)>]
