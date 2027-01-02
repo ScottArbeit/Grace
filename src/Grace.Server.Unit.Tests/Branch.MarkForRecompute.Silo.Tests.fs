@@ -702,6 +702,9 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
     /// Persist Private Reference creation in real grains before the offline publisher fails.
     member val PersistPrivateReferences = false with get, set
 
+    /// The approval policies Apply reads when it checks approval. None by default.
+    member val ApprovalPolicies: PromotionSetApprovalPolicySnapshot list = [] with get, set
+
     /// Private contributor-owned sets are hidden from callers outside the creator's audience.
     member val SetOwnership = ResourceOwnership.RepositoryOwned with get, set
 
@@ -1443,7 +1446,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
 
             let resolver =
                 { new Grace.Actors.IApprovalPolicySnapshotResolver with
-                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult([]: PromotionSetApprovalPolicySnapshot list)
+                    member _.GetCurrentApprovalPoliciesForPromotionApply(_, _, _, _, _) = Task.FromResult this.ApprovalPolicies
                 }
 
             use services =
@@ -1591,6 +1594,44 @@ type BranchMarkForRecomputeSiloTests() =
         match result with
         | Ok response -> response.ReturnValue
         | Error error -> failwith (serialize error)
+
+    /// Runs Apply and stops it after its first step Reference is stored, or after its terminal Reference is stored but before
+    /// Applied. From that point the set's grain stores nothing more, as when its process stops. The caller never sees the
+    /// reply. Every hook is reset afterwards.
+    let stopApply (fixture: Fixture) (afterFirstReference: bool) =
+        task {
+            let mutable stopped = false
+
+            fixture.Storage.BeforeWrite <-
+                fun id ->
+                    if stopped && id = fixture.AppliedGrainId then
+                        invalidOp "The applying process stopped."
+
+            if afterFirstReference then
+                fixture.OnStored <-
+                    fun index ->
+                        if index = 1 then
+                            stopped <- true
+                            Task.FromException(InvalidOperationException "The applying process stopped.")
+                        else
+                            Task.CompletedTask
+            else
+                fixture.OnTerminalStored <-
+                    fun () ->
+                        stopped <- true
+                        Task.CompletedTask
+
+            try
+                let! _ = fixture.Apply()
+                ()
+            with _ ->
+                ()
+
+            Assert.That(stopped, Is.True, "Apply must reach the stop point.")
+            fixture.Storage.BeforeWrite <- ignore
+            fixture.OnStored <- fun _ -> Task.CompletedTask
+            fixture.OnTerminalStored <- fun () -> Task.CompletedTask
+        }
 
     /// Send real SDK requests over loopback. Only bearer validation and scope resolution are local substitutes.
     let serve (fixture: Fixture) (body: unit -> Task) =
@@ -3012,41 +3053,7 @@ type BranchMarkForRecomputeSiloTests() =
             applyCorrelation,
             fun fixture ->
                 task {
-                    let mutable stopped = false
-
-                    fixture.Storage.BeforeWrite <-
-                        fun id ->
-                            if stopped && id = fixture.AppliedGrainId then
-                                invalidOp "The applying process stopped."
-
-                    if stop = "first Reference" then
-                        fixture.OnStored <-
-                            fun index ->
-                                if index = 1 then
-                                    stopped <- true
-                                    Task.FromException(InvalidOperationException "The applying process stopped.")
-                                else
-                                    Task.CompletedTask
-                    else
-                        fixture.OnTerminalStored <-
-                            fun () ->
-                                stopped <- true
-                                Task.CompletedTask
-
-                    // The caller never sees this reply.
-                    let! _ =
-                        task {
-                            try
-                                let! result = fixture.Apply()
-                                return Choice1Of2 result
-                            with ex ->
-                                return Choice2Of2 ex
-                        }
-
-                    Assert.That(stopped, Is.True, "Apply must reach the stop point.")
-                    fixture.Storage.BeforeWrite <- ignore
-                    fixture.OnStored <- fun _ -> Task.CompletedTask
-                    fixture.OnTerminalStored <- fun () -> Task.CompletedTask
+                    do! stopApply fixture (stop = "first Reference")
 
                     let setReferences () =
                         fixture.Stored
@@ -3116,48 +3123,45 @@ type BranchMarkForRecomputeSiloTests() =
         )
 
     /// An Apply stops after its terminal Reference, and the receiving Branch advances before the retry. The resumed Apply
-    /// rechecks the receiving Promotion and recomputes against the newer one (Decision 34D), so nothing is published
-    /// against the old base and the set no longer stays Running. This fixture cannot compute the new steps.
+    /// rechecks the receiving Promotion and recomputes against the newer one (Decision 34D). It then starts again and
+    /// publishes a new terminal based on the newer Promotion; the old terminal stays only as history.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.StoppedApplyRecomputesAgainstANewerReceivingPromotion() =
-        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.Overlap <- true
 
         fixture.Run(
-            TimeSpan.FromSeconds 30.,
+            responseTimeout,
             gateLimit,
             applyCorrelation,
             fun fixture ->
                 task {
-                    let mutable stopped = false
+                    do! stopApply fixture false
+                    let stale = fixture.AppliedTerminal()
+                    let stoppedEvents = fixture.StoredEvents
 
-                    fixture.Storage.BeforeWrite <-
-                        fun id ->
-                            if stopped && id = fixture.AppliedGrainId then
-                                invalidOp "The applying process stopped."
+                    let! before =
+                        (Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "before").Get "before"
 
-                    fixture.OnTerminalStored <-
-                        fun () ->
-                            stopped <- true
-                            Task.CompletedTask
-
-                    let! _ =
-                        task {
-                            try
-                                let! result = fixture.Apply()
-                                return Choice1Of2 result
-                            with ex ->
-                                return Choice2Of2 ex
-                        }
-
-                    fixture.Storage.BeforeWrite <- ignore
-                    fixture.OnTerminalStored <- fun () -> Task.CompletedTask
                     do! fixture.CollectIdleActivations()
-                    let terminal = fixture.AppliedTerminal()
+
+                    // A newer Promotion with the earlier tree, so the set's steps can be computed against it.
                     let later = fixture.AdvanceBranch()
+                    let earlierRoot = fixture.Versions[fixture.Earlier.DirectoryId].DirectoryVersion
+
+                    let laterRoot =
+                        DirectoryVersion(
+                            DirectoryVersionId = later.DirectoryId,
+                            RepositoryId = fixture.RepositoryId,
+                            RelativePath = Grace.Shared.Constants.RootDirectoryPath,
+                            Sha256Hash = later.Sha256Hash,
+                            Blake3Hash = later.Blake3Hash
+                        )
+
+                    laterRoot.Files.AddRange earlierRoot.Files
+                    fixture.Versions[later.DirectoryId] <- { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = laterRoot }
                     do! fixture.Branch("advance").MarkForRecompute "advance"
-                    let! current = fixture.Branch("advance").Get "advance"
-                    Assert.That(current.LatestPromotion.ReferenceId, Is.EqualTo(later.ReferenceId))
-                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "r"
+                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "retry"
                     let! reloaded = set.Get "reloaded"
                     Assert.That(reloaded.Status, Is.EqualTo(PromotionSetStatus.Running))
 
@@ -3166,21 +3170,175 @@ type BranchMarkForRecomputeSiloTests() =
                             (PromotionSetCommand.Apply([], Option.None))
                             { EventMetadata.New "retry" "apply-reviewer" with Timestamp = later.CreatedAt.Plus(Duration.FromSeconds 1L) }
 
-                    Assert.That(Result.isError retry, Is.True, string retry)
+                    match retry with
+                    | Error error -> Assert.Fail(error.Error)
+                    | Ok _ -> ()
+
                     let! final = set.Get "final"
+                    let applied = fixture.AppliedEvents() |> Seq.exactlyOne
+
+                    let terminal =
+                        match applied.Event with
+                        | Applied id -> fixture.Stored |> Array.find (fun reference -> reference.ReferenceId = id)
+                        | other -> failwith $"Expected Applied, not {other}"
+
+                    let retried = fixture.StoredEvents |> Array.skip stoppedEvents.Length
+
+                    Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That(final.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
+                    Assert.That(final.StepsComputationAttempt, Is.GreaterThan(before.StepsComputationAttempt))
+                    Assert.That(terminal.ReferenceId, Is.Not.EqualTo(stale.ReferenceId))
+                    Assert.That(terminal.Links, Does.Contain(ReferenceLinkType.BasedOn later.ReferenceId))
+
+                    Assert.That(retried |> Array.filter (fun e -> e = ApplyStarted) |> Array.length, Is.EqualTo(1), "The recomputed Apply starts once.")
+
+                    Assert.That(Array.last retried, Is.EqualTo(Applied terminal.ReferenceId))
                     let! branch = fixture.Branch("final").Get "final"
                     let! latest = fixture.Branch("final-latest").GetLatestPromotion "final-latest"
-                    Assert.That(final.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some later.ReferenceId))
-                    Assert.That(final.Status, Is.Not.EqualTo(PromotionSetStatus.Running))
-                    Assert.That(fixture.AppliedEvents(), Is.Empty)
-                    Assert.That(fixture.TerminalCount, Is.EqualTo(1), "Nothing new is published against the old base.")
-                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(later.ReferenceId))
-                    Assert.That(latest.ReferenceId, Is.EqualTo(later.ReferenceId))
-                    Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
+                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                    Assert.That(latest.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                    TestContext.Out.WriteLine($"set={fixture.AppliedSetId} stale={stale.ReferenceId} later={later.ReferenceId} terminal={terminal.ReferenceId}")
+                }
+        )
 
-                    TestContext.Out.WriteLine(
-                        $"set={fixture.AppliedSetId} stale terminal={terminal.ReferenceId} later={later.ReferenceId} status={final.Status}"
+    /// Approval changes between the stop and the retry, so the resumed Apply is refused. It records ApplyFailed instead of
+    /// leaving the set Running, publishes nothing, and a later Apply, once approval allows it, reuses the saved References.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResumedApplyRefusedByApprovalFailsAndCanBeAppliedLater() =
+        let fixture = Fixture.Create(ownerId, organizationId, start, threeSteps = true)
+
+        fixture.Run(
+            TimeSpan.FromSeconds 30.,
+            gateLimit,
+            applyCorrelation,
+            fun fixture ->
+                task {
+                    do! stopApply fixture true
+                    let stoppedEvents = fixture.StoredEvents
+                    let saved = fixture.Stored |> Array.map (fun reference -> reference.ReferenceId)
+                    do! fixture.CollectIdleActivations()
+
+                    // Two enabled policies now match the receiving Branch, and Apply requires exactly one.
+                    let policy id =
+                        { PromotionSetApprovalPolicySnapshot.Default with
+                            ApprovalPolicyId = id
+                            Version = 1
+                            Subject = "promotion"
+                            OwnerId = ownerId
+                            OrganizationId = organizationId
+                            RepositoryId = fixture.RepositoryId
+                            TargetBranchId = fixture.BranchId
+                            RequiredResponder = "role:ApprovalResponder"
+                        }
+
+                    fixture.ApprovalPolicies <- [ policy (Guid.NewGuid()); policy (Guid.NewGuid()) ]
+                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "retry"
+                    let! refused = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "refused" "apply-reviewer")
+
+                    let message =
+                        match refused with
+                        | Error error -> error.Error
+                        | Ok result -> failwith $"Expected the approval refusal, not {result.ReturnValue}"
+
+                    Assert.That(message, Does.Contain("Multiple enabled approval policies"))
+                    let! failed = set.Get "failed"
+                    Assert.That(failed.Status, Is.EqualTo(PromotionSetStatus.Failed))
+                    Assert.That(fixture.StoredEvents, Is.EqualTo(Array.append stoppedEvents [| ApplyFailed message |]))
+                    Assert.That(fixture.Stored |> Array.map (fun reference -> reference.ReferenceId), Is.EqualTo(saved), "A refusal publishes nothing.")
+                    let! branch = fixture.Branch("refused").Get "refused"
+                    Assert.That(branch.LatestPromotion.ReferenceId, Is.EqualTo(fixture.Earlier.ReferenceId))
+                    Assert.That(fixture.Queued(), Is.EqualTo([ fixture.AppliedSetId; fixture.OtherSetId ]))
+
+                    fixture.ApprovalPolicies <- []
+                    let! applied = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "approved" "apply-reviewer")
+
+                    match applied with
+                    | Error error -> Assert.Fail(error.Error)
+                    | Ok _ -> ()
+
+                    let terminal = fixture.AppliedTerminal()
+                    let! final = set.Get "final"
+                    Assert.That(final.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That((fixture.AppliedEvents() |> Seq.exactlyOne).Event, Is.EqualTo(Applied terminal.ReferenceId))
+
+                    Assert.That(
+                        fixture.Stored
+                        |> Array.filter (fun reference ->
+                            reference.Links
+                            |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet fixture.AppliedSetId))
+                        |> Array.map (fun reference -> reference.ReferenceId)
+                        |> Array.distinct
+                        |> Array.head,
+                        Is.EqualTo(saved |> Array.last),
+                        "The saved first step Reference ID is reused."
                     )
+
+                    let! after = fixture.Branch("after").Get "after"
+                    Assert.That(after.LatestPromotion.ReferenceId, Is.EqualTo(terminal.ReferenceId))
+                    TestContext.Out.WriteLine($"set={fixture.AppliedSetId} refused={message} terminal={terminal.ReferenceId}")
+                }
+        )
+
+    /// The real Reference actor stores a Promotion's Created event once when an interrupted Apply resumes, under the stopped
+    /// Apply's own correlation or a new one. This silo has no Service Bus, so each publication fails after the Created event
+    /// is stored; that failure ends each Apply, and only what the Reference grain stores is compared.
+    [<TestCase("original"); TestCase("new"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ResumedApplyReusesTheSavedReferenceInTheRealReferenceActor(correlation: string) =
+        let fixture = Fixture.Create(ownerId, organizationId, start)
+        fixture.PersistPrivateReferences <- true
+
+        fixture.Run(
+            responseTimeout,
+            gateLimit,
+            applyCorrelation,
+            fun fixture ->
+                task {
+                    // Stop right after ApplyStarted is stored: the set's grain stores nothing more.
+                    let mutable stopped = false
+
+                    fixture.Storage.AfterWrite <-
+                        fun id ->
+                            if id = fixture.AppliedGrainId then
+                                stopped <- true
+
+                    fixture.Storage.BeforeWrite <-
+                        fun id ->
+                            if stopped && id = fixture.AppliedGrainId then
+                                invalidOp "The applying process stopped."
+
+                    try
+                        let! _ = fixture.Apply()
+                        ()
+                    with _ ->
+                        ()
+
+                    fixture.Storage.AfterWrite <- ignore
+                    fixture.Storage.BeforeWrite <- ignore
+                    Assert.That(Array.last fixture.StoredEvents, Is.EqualTo(ApplyStarted))
+                    do! fixture.CollectIdleActivations()
+
+                    let set = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy fixture.AppliedSetId fixture.RepositoryId "retry"
+
+                    let created () =
+                        fixture.StoredReferenceEvents()
+                        |> Array.filter (fun e ->
+                            match e.Event with
+                            | ReferenceEventType.Created(id, _, _, _, _, _, _, _, _, _, _, _) -> id = fixture.TerminalPromotionId
+                            | _ -> false)
+                        |> Array.length
+
+                    Assert.That(created (), Is.EqualTo(1))
+
+                    let correlationId = if correlation = "original" then applyCorrelation else "retry"
+                    let! result = set.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New correlationId "apply-reviewer")
+
+                    match result with
+                    | Ok _ -> Assert.Fail("Publication cannot succeed without Service Bus.")
+                    | Error error -> Assert.That(error.Exception.Message, Does.Contain("Reference Created publication requires Azure Service Bus"), error.Error)
+
+                    Assert.That(created (), Is.EqualTo(1), "The resumed Apply reuses the saved Created event.")
+                    Assert.That(fixture.AppliedEvents(), Is.Empty)
+                    TestContext.Out.WriteLine($"correlation={correlation} terminal={fixture.TerminalPromotionId} created={created ()}")
                 }
         )
 

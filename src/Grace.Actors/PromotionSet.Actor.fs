@@ -3567,6 +3567,18 @@ module PromotionSet =
                         return this.BuildError("The PromotionSet publication outcome is unknown.", metadata.CorrelationId)
             }
 
+        /// Returns an Apply refusal. When it refuses a resumed Apply (Decision 34R1A), it first stores ApplyFailed, as an
+        /// uninterrupted Apply does when it fails after ApplyStarted, so the set leaves Running. Other refusals store nothing.
+        member private this.RefuseApply(refusal: GraceResult<string>, metadata: EventMetadata) =
+            task {
+                match refusal with
+                | Error error when (interruptedApply state.State promotionSetDto).IsSome ->
+                    match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed error.Error; Metadata = metadata } with
+                    | Error failure -> return Error failure
+                    | Ok _ -> return refusal
+                | _ -> return refusal
+            }
+
         /// Applies promotion set changes to the PromotionSet actor state.
         member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, callerUserId: UserId option, metadata: EventMetadata) =
             task {
@@ -3574,12 +3586,18 @@ module PromotionSet =
                     return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
                 else
                     match! this.GetCurrentTerminalPromotion() with
-                    | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    | Option.None ->
+                        return!
+                            this.RefuseApply(this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId), metadata)
                     | Some(_, _, createdAt) when
                         promotionSetDto.Visibility = ResourceVisibility.Public
                         && metadata.Timestamp < createdAt
                         ->
-                        return this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId)
+                        return!
+                            this.RefuseApply(
+                                this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId),
+                                metadata
+                            )
                     | Some(currentTerminalReferenceId, currentRoot, _) ->
 
                         let needsRecompute =
@@ -3625,7 +3643,7 @@ module PromotionSet =
                             | Error graceError -> preconditionError <- Option.Some graceError
 
                         if preconditionError.IsSome then
-                            return Error preconditionError.Value
+                            return! this.RefuseApply(Error preconditionError.Value, metadata)
                         else
                             // Decision 34R1A: a resumed Apply keeps its stored start. A Recompute above replaced it.
                             let! started =

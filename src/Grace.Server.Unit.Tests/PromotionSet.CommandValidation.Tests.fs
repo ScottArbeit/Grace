@@ -378,9 +378,33 @@ type PromotionSetCommandValidationTests() =
         | Ok _ -> Assert.Fail("Only the stopped Apply may repeat its correlation.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
 
-        match validate PromotionSetStatus.Running StepsComputationStatus.Computing apply "corr-resume" with
-        | Ok _ -> Assert.Fail("A Running set without computed steps must not be applied again.")
-        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
+        // An interrupted Recompute ends with RecomputeStarted and leaves its steps Computing.
+        let recomputing: PromotionSet.StoredPromotionSetEvent list =
+            started
+            @ [
+                {
+                    Event = PromotionSetEventType.RecomputeStarted(Guid.NewGuid())
+                    Metadata = createMetadata "corr-recompute"
+                    RecomputeIdentity = System.Text.Json.Serialization.Skippable.Skip
+                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                }
+            ]
+
+        let interruptedRecompute = existingPromotionSet PromotionSetStatus.Running StepsComputationStatus.Computing
+
+        for correlationId in [ "corr-resume"; "corr-recompute" ] do
+            match PromotionSet.validateCommandForState recomputing interruptedRecompute apply (createMetadata correlationId) with
+            | Ok _ -> Assert.Fail($"{correlationId}: an interrupted Recompute must not be applied again.")
+            | Error graceError ->
+                Assert.That(
+                    graceError.Error,
+                    Is.EqualTo(
+                        if correlationId = "corr-resume" then
+                            "PromotionSet is already running."
+                        else
+                            "Duplicate correlation ID for PromotionSet command."
+                    )
+                )
 
     /// Verifies that approval Policy Selection Uses Deterministic Matching Order.
     [<Test>]
