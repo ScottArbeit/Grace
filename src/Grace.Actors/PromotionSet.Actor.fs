@@ -1036,7 +1036,11 @@ module PromotionSet =
                 if matches then
                     Ok promotionSetCommand
                 else
-                    Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
+                    Error(
+                        GraceError.Create
+                            $"Decisions do not match the current blocked step. Inspect conflicts again. Run grace promotion-set conflicts show --promotion-set {currentPromotionSetDto.PromotionSetId}"
+                            eventMetadata.CorrelationId
+                    )
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             // InputPromotionsUpdated clears Computing before starting another Recompute.
