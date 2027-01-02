@@ -843,9 +843,7 @@ module DirectoryVersion =
             with ex ->
                 return!
                     context
-                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                        ex
-                        (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                    |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
         }
 
     /// Run a single-ID query after its validations pass.
@@ -1173,12 +1171,13 @@ module DirectoryVersion =
 
                         graceError.Properties.Add("Path", context.Request.Path.Value)
                         return! context |> result400BadRequest graceError
-                with ex ->
+                with
+                | :? QueryUnavailableException as ex ->
+                    return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+                | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Coordinates add grace ids processing for Grace Server.
@@ -1259,12 +1258,13 @@ module DirectoryVersion =
                         return!
                             context
                             |> result400BadRequest (directoryVersionHashError context (DirectoryVersionError.getErrorMessage error))
-                with ex ->
+                with
+                | :? QueryUnavailableException as ex ->
+                    return! returnResult StatusCodes.Status503ServiceUnavailable (GraceError.Create ex.Message correlationId) context
+                | ex ->
                     return!
                         context
-                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
-                            ex
-                            (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
+                        |> QueryFailure.answer "/directory" ex (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" correlationId)
             }
 
     /// Get the Uri of the zip file for a directory version.

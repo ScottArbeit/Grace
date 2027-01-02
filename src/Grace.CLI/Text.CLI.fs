@@ -126,9 +126,6 @@ module Text =
         let NewName = "--new-name"
 
         [<Literal>]
-        let Offline = "--offline"
-
-        [<Literal>]
         let OrganizationId = "--organization-id"
 
         [<Literal>]

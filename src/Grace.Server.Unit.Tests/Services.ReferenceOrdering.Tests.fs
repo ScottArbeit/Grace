@@ -23,6 +23,7 @@ type ServicesReferenceOrderingTests() =
 
     let repositoryId = Guid.Parse("11111111-1237-4444-8888-111111111111")
     let branchId = Guid.Parse("22222222-1237-4444-8888-222222222222")
+    let promotionId = Guid.Parse("77777777-1237-4444-8888-777777777777")
 
     let createdAt = Instant.FromUtc(2026, 12, 4, 10, 15, 5).PlusNanoseconds(123_456_700L)
 
@@ -41,7 +42,7 @@ type ServicesReferenceOrderingTests() =
         }
 
     /// Serializes Reference state exactly as the Cosmos grain storage client does, so query paths are checked against the stored shape.
-    let storedReferenceDocument () =
+    let storedReferenceDocument referenceType (basedOn: ReferenceId option) =
         let created =
             ReferenceEventType.Created(
                 Guid.Parse("33333333-1237-4444-8888-333333333333"),
@@ -52,21 +53,25 @@ type ServicesReferenceOrderingTests() =
                 Guid.Parse("66666666-1237-4444-8888-666666666666"),
                 Sha256Hash "abcdef0123456789",
                 Blake3Hash "0123456789abcdef",
-                ReferenceType.Save,
+                referenceType,
                 ReferenceText "stored shape",
-                [
-                    ReferenceLinkType.BasedOn(Guid.Parse("77777777-1237-4444-8888-777777777777"))
-                ],
+                [ ReferenceLinkType.BasedOn promotionId ],
                 System.Text.Json.Serialization.Skippable.Skip
             )
 
         let linkAdded = ReferenceEventType.LinkAdded(ReferenceLinkType.BasedOn(Guid.Parse("88888888-1237-4444-8888-888888888888")))
 
+        let first = referenceEvent created createdAt
+
+        // Both Rebases link to a Promotion. Only an explicit Rebase also records BasedOn in the event metadata.
+        basedOn
+        |> Option.iter (fun id -> first.Metadata.Properties["BasedOn"] <- string id)
+
         let state = ReferenceEventValue()
 
         state.State <-
             [|
-                referenceEvent created createdAt
+                first
                 referenceEvent linkAdded (createdAt.Plus(Duration.FromSeconds(30L)))
             |]
 
@@ -136,10 +141,19 @@ type ServicesReferenceOrderingTests() =
 
         document.GetProperty("Metadata").GetProperty("Timestamp").GetString()
 
-    /// Verifies every newest-first Reference query sorts by a property the stored Reference document has, holding the Created event's timestamp.
+    /// Checks the unordered existence and whole-set reads separately from readers that need the newest Reference first.
     [<Test>]
     member _.NewestFirstReferenceQueriesOrderByTheStoredCreatedEventTimestamp() =
-        let document = storedReferenceDocument ()
+        let document = storedReferenceDocument ReferenceType.Save None
+
+        // Cosmos can stop at any qualifying Reference because the caller needs only a yes or no.
+        let existenceQueries, historyQueries =
+            referenceQueries ()
+            |> Array.partition (fun query -> query.FunctionName = "repositoryHasContent")
+
+        let existence = Array.exactlyOne existenceQueries
+        Assert.That(existence.QueryText, Does.Match(@"(?i)^\s*SELECT\s+TOP\s+1\s+VALUE\s+1\s+FROM\b"))
+        Assert.That(existence.QueryText, Does.Not.Match(@"(?i)\b(ORDER\s+BY|OFFSET|LIMIT)\b"))
 
         // Whole-set reads return every match unordered, and their callers sort on the parsed creation time (#1197).
         let unorderedReaders =
@@ -156,7 +170,7 @@ type ServicesReferenceOrderingTests() =
         let anyRowReaders = set [ "scanReferencesOnDirectoryVersions" ]
 
         for query in
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query -> anyRowReaders.Contains query.FunctionName) do
             Assert.That(
                 Regex.IsMatch(query.QueryText, @"\b(TOP|OFFSET|LIMIT)\b", RegexOptions.IgnoreCase),
@@ -166,14 +180,14 @@ type ServicesReferenceOrderingTests() =
 
         // Boundary-second reads are unordered; they are checked against their top query separately.
         let queries =
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query ->
                 not (query.QueryText.Contains("STARTSWITH(c.State[0].Metadata.Timestamp", StringComparison.Ordinal))
                 && not (unorderedReaders.Contains query.FunctionName)
                 && not (anyRowReaders.Contains query.FunctionName))
 
         let unorderedQueries =
-            referenceQueries ()
+            historyQueries
             |> Array.filter (fun query -> unorderedReaders.Contains query.FunctionName)
 
         Assert.That(unorderedQueries |> Array.map (fun query -> query.FunctionName), Is.EquivalentTo(unorderedReaders))
@@ -195,6 +209,10 @@ type ServicesReferenceOrderingTests() =
             Assert.That(start.Success, Is.True, $"Services defines {name}.")
             let next = Regex.Match(servicesSource.Substring(start.Index + 1), @"\n    (?:let|///)\s")
             servicesSource.Substring(start.Index, (if next.Success then next.Index + 1 else servicesSource.Length - start.Index))
+
+        // The existence reader returns an integer, so the ReferenceEventValue iterator checks do not cover it.
+        let contentReader = functionBody existence.FunctionName
+        Assert.That(contentReader, Does.Contain("requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId"))
 
         let sharedReader = functionBody "queryReferences"
         let loops = Regex.Matches(sharedReader, @"while\s+([^\r\n]+?)\s+do\b")
@@ -272,12 +290,11 @@ type ServicesReferenceOrderingTests() =
     /// Verifies the partition, grain, and filter paths each Reference query uses still exist in the stored Reference document.
     [<Test>]
     member _.ReferenceQueriesKeepPartitionScopeAndFilterOnStoredProperties() =
-        let document = storedReferenceDocument ()
+        let document = storedReferenceDocument ReferenceType.Save None
+        let automaticRebase = storedReferenceDocument ReferenceType.Rebase None
+        let explicitRebase = storedReferenceDocument ReferenceType.Rebase (Some promotionId)
+        let basedOnPath = "c.State[0].Metadata.Properties.BasedOn"
         let queries = referenceQueries ()
-
-        // The DirectoryVersion visibility walk reads References by root across Branches; it confirms every row through its
-        // own Branch and Reference before the row counts.
-        let crossBranchReaders = set [ "scanReferencesOnDirectoryVersions" ]
 
         Assert.Multiple(
             Action(fun () ->
@@ -285,18 +302,34 @@ type ServicesReferenceOrderingTests() =
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey = @partitionKey"), $"{query.FunctionName} must stay in the Repository.")
                     Assert.That(query.QueryText, Does.Contain("c.PartitionKey2 = @grainType"), $"{query.FunctionName} must stay on Reference documents.")
 
-                    if not (crossBranchReaders.Contains query.FunctionName) then
+                    match query.FunctionName with
+                    | "repositoryHasContent" ->
+                        Assert.That(query.QueryText, Does.Not.Match(@"(?i)BranchId"))
+                        Assert.That(query.QueryText, Does.Contain("STRINGEQUALS(c.State[0].Event.created.ReferenceType, @rebase, true)"))
+                        Assert.That(query.QueryText, Does.Contain($"NOT IS_DEFINED({basedOnPath})"))
+                        Assert.That((tryResolve automaticRebase basedOnPath).IsNone, Is.True)
+
+                        let storedId =
+                            tryResolve explicitRebase basedOnPath
+                            |> Option.map (fun value -> value.GetGuid())
+
+                        Assert.That(storedId, Is.EqualTo(Some promotionId))
+                    // The visibility walk checks each match against its own Branch and Reference.
+                    | "scanReferencesOnDirectoryVersions" -> ()
+                    | _ ->
                         Assert.That(
                             query.QueryText,
                             Does.Contain("STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)"),
                             $"{query.FunctionName} must stay on one branch."
                         )
 
+                    let stored = if query.FunctionName = "repositoryHasContent" then explicitRebase else document
+
                     for path in
                         Regex.Matches(query.QueryText, @"c\.State\[0\][\w\.\[\]]*")
                         |> Seq.map (fun m -> m.Value)
                         |> Seq.distinct do
-                        Assert.That((tryResolve document path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))
+                        Assert.That((tryResolve stored path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))
         )
 
     /// Verifies the visibility facts the DirectoryVersion walk's grant-free filter reads exist where it reads them in a

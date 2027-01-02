@@ -41,16 +41,8 @@ pub struct CreateApprovalPolicyParameters {
     pub subject: Option<String>,
     #[serde(rename = "RequiredResponder", skip_serializing_if = "Option::is_none")]
     pub required_responder: Option<String>,
-    #[serde(rename = "NotificationUrl", skip_serializing_if = "Option::is_none")]
-    pub notification_url: Option<String>,
-    #[serde(rename = "NotificationUrlSafety", skip_serializing_if = "Option::is_none")]
-    pub notification_url_safety: Option<models::OutboundUrlSafety>,
-    #[serde(rename = "AcknowledgeUnsafeLocalDevelopment", skip_serializing_if = "Option::is_none")]
-    pub acknowledge_unsafe_local_development: Option<bool>,
     #[serde(rename = "TimeoutSeconds", skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<i32>,
-    #[serde(rename = "OnTimeout", skip_serializing_if = "Option::is_none")]
-    pub on_timeout: Option<models::ApprovalTimeoutAction>,
 }
 
 impl CreateApprovalPolicyParameters {
@@ -69,11 +61,7 @@ impl CreateApprovalPolicyParameters {
             name: None,
             subject: None,
             required_responder: None,
-            notification_url: None,
-            notification_url_safety: None,
-            acknowledge_unsafe_local_development: None,
             timeout_seconds: None,
-            on_timeout: None,
         }
     }
 }

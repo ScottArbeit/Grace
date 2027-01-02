@@ -44,10 +44,7 @@ module Validations =
             task {
                 let mutable ownerGuid = Guid.Empty
                 //logToConsole $"In ownerIdDoesNotExist: ownerId: {ownerId}; correlationId: {correlationId}"
-                if
-                    (not <| String.IsNullOrEmpty(ownerId))
-                    && Guid.TryParse(ownerId, &ownerGuid)
-                then
+                if (not <| String.IsNullOrEmpty(ownerId)) && Guid.TryParse(ownerId, &ownerGuid) then
                     let ownerActorProxy = Owner.CreateActorProxy ownerGuid correlationId
                     //logToConsole $"In ownerIdDoesNotExist: ownerActorProxy: {serialize ownerActorProxy}"
                     let! exists = ownerActorProxy.Exists correlationId
@@ -76,14 +73,8 @@ module Validations =
                     match value with
                     | MemoryCache.DoesNotExist -> return Ok()
                     | MemoryCache.Exists -> return Error error
-                    | _ ->
-                        return!
-                            ownerIsDeleted graceIds.OwnerIdString correlationId
-                            |> optionToResult error
-                | None ->
-                    return!
-                        ownerIsDeleted graceIds.OwnerIdString correlationId
-                        |> optionToResult error
+                    | _ -> return! ownerIsDeleted graceIds.OwnerIdString correlationId |> optionToResult error
+                | None -> return! ownerIsDeleted graceIds.OwnerIdString correlationId |> optionToResult error
             }
             |> ValidationResult
 
@@ -115,7 +106,7 @@ module Validations =
                     | Ok isUnique -> if isUnique then return Ok() else return Error error
                     | Error internalError ->
                         logToConsole internalError
-                        return Error error
+                        return raise (QueryUnavailableException(System.InvalidOperationException internalError))
                 else
                     return Ok()
             }
@@ -136,18 +127,11 @@ module Validations =
                             match value with
                             | MemoryCache.Exists -> return Ok()
                             | MemoryCache.DoesNotExist -> return Error error
-                            | _ ->
-                                return!
-                                    organizationExists organizationId correlationId
-                                    |> optionToResult error
-                        | None ->
-                            return!
-                                organizationExists organizationId correlationId
-                                |> optionToResult error
+                            | _ -> return! organizationExists organizationId correlationId |> optionToResult error
+                        | None -> return! organizationExists organizationId correlationId |> optionToResult error
                     else
                         return Error error
-                with
-                | ex ->
+                with ex ->
                     log.LogError(ex, "{CurrentInstant}: Exception in Grace.Server.Validations.organizationExists.", getCurrentInstantExtended ())
 
                     return Error error
@@ -272,7 +256,7 @@ module Validations =
                     | Ok isUnique -> if isUnique then return Ok() else return Error error
                     | Error internalError ->
                         logToConsole internalError
-                        return Error error
+                        return raise (QueryUnavailableException(System.InvalidOperationException internalError))
                 else
                     return Ok()
             }
@@ -294,7 +278,7 @@ module Validations =
                     | Ok isUnique -> if isUnique then return Ok() else return Error error
                     | Error internalError ->
                         logToConsole internalError
-                        return Error error
+                        return raise (QueryUnavailableException(System.InvalidOperationException internalError))
                 else
                     return Ok()
             }

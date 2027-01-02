@@ -33,11 +33,14 @@ class GeneratedEnumDecodeTests(unittest.TestCase):
             RepositoryVisibility("Private")
 
     def test_approval_policy(self):
-        """Decode the timeout action, status and nested URL safety."""
+        """Decode the policy timeout in seconds and its status."""
         policy = decode(VECTORS["ApprovalPolicy"])
-        self.assertEqual(policy.on_timeout.value, "reject")
+        self.assertEqual(policy.timeout_seconds, 60)
         self.assertEqual(policy.status.value, "disabled")
-        self.assertEqual(policy.notification_url.safety.value, "publicHttps")
+
+    def test_webhook_rule(self):
+        """Decode nested URL safety on a webhook rule."""
+        self.assertEqual(decode(VECTORS["WebhookRule"]).url.safety.value, "publicHttps")
 
     def test_file_version(self):
         """Decode the content reference on a nonempty binary file."""
@@ -59,9 +62,8 @@ class GeneratedEnumDecodeTests(unittest.TestCase):
             ("Repository", "ObjectStorageProvider", "AzureBlobStorage"),
             ("S3Repository", "ObjectStorageProvider", "AWSS3"),
             ("Repository", "RepositoryStatus", "Active"),
-            ("ApprovalPolicy", "OnTimeout", "Reject"),
             ("ApprovalPolicy", "Status", "Disabled"),
-            ("ApprovalPolicy", "NotificationUrl.Safety", "PublicHttps"),
+            ("WebhookRule", "Url.Safety", "PublicHttps"),
             ("FileVersion", "ContentReference.ReferenceType", "WholeFileContent"),
             ("UploadSession", "LifecycleState", "Finalized"),
         ]:

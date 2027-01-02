@@ -30,9 +30,6 @@ class ApprovalRequestStatus(str, Enum):
     PENDING = 'pending'
     APPROVED = 'approved'
     REJECTED = 'rejected'
-    EXPIRED = 'expired'
-    CANCELLED = 'cancelled'
-    SUPERSEDED = 'superseded'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:
