@@ -113,6 +113,16 @@ module PromotionSet =
         else
             canObservePromotionSet context promotionSet
 
+    /// Review, Queue and WorkItem treat missing, out-of-scope and hidden PromotionSets alike.
+    let internal observableRequestedPromotionSet context repositoryId (promotionSet: PromotionSetDto) =
+        task {
+            if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                return Option.None
+            else
+                let! visible = canObserveRequestedPromotionSet context repositoryId promotionSet
+                return if visible then Some promotionSet else Option.None
+        }
+
     /// Builds the stable route-equivalent missing DTO for unused and hidden private PromotionSet ids.
     let internal missingPromotionSetDtoForRoute () = PromotionSetDto.Default
 
